@@ -1,0 +1,65 @@
+# serve.local.toml — your machine or pair of machines. Copy this file to serve.local.toml (git ignores it) and fill it
+# in. One machine (TP1): set paths.weights and start with ./start-tp1.sh — that is all; the worker lines are not read.
+# Only what differs from serve.toml / serve.model.toml goes here; ./start.sh check tells you what is missing. They
+# hold every setting with its default and explanation; a value here wins over them (and MG15_<SECTION>_<KEY> or
+# --set wins over all).
+
+[cluster]
+# One machine (TP1): ./start-tp1.sh (= ./start.sh at world 1), or world = 1 here with ./start.sh — the whole model on
+# this node, no worker, no cable, no ssh; worker and worker_addr below are then not read (weights_on "worker" is
+# refused). Default 2 (two machines, TP2).
+# world = 1
+# Required for two machines. How the head node reaches the worker by ssh (key login, no password): "user@host" or a
+# ~/.ssh/config name.
+worker = "user@192.0.2.12"
+# The worker's address on the direct CX7 cable. The interface, this node's address, the RDMA device, the GID index
+# and the second rail are read from the route to this address at every start.
+worker_addr = ["10.0.0.2"]
+# Where the checkpoint's weight files are: "both" (the default) = a copy on each node, at the same path; "head" = on the
+# head only — the worker reads its half from it over the cable while loading and keeps only the small files
+# (config.json, the tokenizer files, the template, the index) at the same path. The DFlash-2 drafter stays on each node.
+# weights_on = "head"
+# TCP ports on the CX7 addresses, if these are taken (the RDMA all-reduce also uses nccl_port + 1; weights_port only
+# while weights_on is "head" / "worker").
+# nccl_port = 29611
+# link_port = 29650
+# weights_port = 29651
+
+[paths]
+# Required. The checkpoint's folder (meta-models/Muse-Glimmer-1.5-30B-NVFP4) — with two machines the same path on both
+# nodes (./start.sh download fills it). The DFlash-2 drafter (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) goes in
+# the folder beside it, ../Muse-Glimmer-1.5-30B-NVFP4-assistant (./start.sh download fetches it there too).
+weights = "/data/models/Muse-Glimmer-1.5-30B-NVFP4"
+# dflash2 = "/elsewhere/model.safetensors"           # the drafter's files elsewhere (default: the folder beside it)
+# dflash2_config = "/elsewhere/config.json"
+
+# ---- Often changed: uncomment what you need (the values shown are the defaults) ----
+
+# [server]
+# port = 8888                       # HTTP port
+# api_key = ""                      # clients send "Authorization: Bearer <key>" for /v1/* (/health, /metrics stay open)
+# served_name = "meta-models/Muse-Glimmer-1.5"   # the model name in the API
+# slots = 16                        # requests served at the same time (one machine: 8)
+# context = 1048576                 # tokens a request at most (prompt + output; the model's limit)
+# max_tokens = 131072               # reply tokens of a request that sends no max_tokens (0 = all the room left)
+# kv_pool_gib = 81                  # the shared KV pool, GiB a node (one machine: 72; 0 = all the room)
+# memory_free_gib = 20              # memory left free on each machine after the KV pool
+# memory_floor_gib = 3              # below this on a node new requests wait, then get HTTP 503
+# memory_hard_floor_gib = 2.0       # below this 503 at once and no new step graphs; also the start check after the pool
+
+# [model]
+# kv_dtype = "fp8"                  # the KV cache: "fp8" (E4M3, unit scales) or "bf16" (the official default: twice
+#                                   # the bytes a token, half the tokens in the pool)
+
+# [decode]
+# draft = true                      # speculative decoding with the DFlash-2 drafter (false = plain decoding, not loaded)
+# copy = true                       # copy drafts when a reply repeats text of its history (file rewrites, echoed code)
+# copy_rows = 64                    # tokens a copy round verifies at most
+# prediction = true                 # a request's OpenAI `prediction` text as a source of copy drafts
+
+# [thinking]
+# budget_low = 0                    # thinking-token budget per effort level (0 = none); a request's thinking_budget wins
+# budget_medium = 0
+# budget_high = 0
+# budget_xhigh = 0
+# loop_guard = true                 # close a looping thinking once per reply

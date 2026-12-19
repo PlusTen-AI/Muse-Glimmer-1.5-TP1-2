@@ -1,0 +1,268 @@
+// model.h — Muse Glimmer 1.5 30B (NVFP4) on this rank, the target model on the frame (core/program + core/cache +
+// core/spec): world 1 (one GB10: every tensor whole) or world 2 (TP2: heads, FFN columns and the vocabulary split —
+// tools/tensor_table.py --world 1|2). Math: docs/model.md (SGLang PR #59492 @871b8b40 the numerics; vLLM PR #75696,
+// transformers muse_glimmer the structure). Load: model/load.h. This file: the engine's API; layer.h: the step's buffers;
+// layer.cc: the op table; model.cc: the step, caches, speculative target, drafter, vision, memory.
+//
+// The forward (per step: rows m < M of B sequences, each sequence's rows consecutive positions from its slot's history;
+// 52 layers [S S S G] × 13 — S: sliding window 2048 + RoPE, G: global NoPE; the residual h one bf16 stream):
+//   pre    the step's RoPE table (attn_rope) · the NVFP4 embedding (this rank's vocabulary rows, 0 elsewhere → bf16
+//          all-reduce at world 2: one rank's row + zeros, exact; media rows: the vision tower's rows on the tower's rank,
+//          zeros on the other) → h = bf16(rms(e)) (weightless embed_norm; media rows as they are) → x = layer 0's
+//          input_layernorm
+//   layer  q ‖ k ‖ v ‖ gate = one W4A16 Lin (this rank's heads) → attention (kernels/attn: qk-norm, RoPE on S, the KV
+//          row in [model] kv_dtype's form, window / global softmax, σ(gate)) → o_proj W4A16 (this rank's K columns: a
+//          partial → bf16 all-reduce at world 2) → boundary (post-attention norm (1 + w, ε 1e-8), + h, pre-FFN norm → x)
+//          → gate ‖ up W4A4 (x quantized NVFP4 with the weight's G; SwiGLU quantized for down in the epilogue: kEpiGluQ)
+//          → down W4A4 (this rank's K columns: a partial → bf16 all-reduce) → boundary (post-FFN norm, + h, the next
+//          input_layernorm — or the final norm after layer 51 → x = the head's input; after layers 1 / 13 / 25 / 37 / 49
+//          the new h also into the drafter's taps)
+//   post   the drafter's context rows from the taps (DFlash-2: fc → hidden_norm → each draft layer's K / V into its ring)
+//          · the head: the logit rows of x → lm_head W4A16 (this rank's vocabulary rows, fp32) → × 0.196 → 20·tanh(·/20)
+//          → all-gather of the vocabulary halves at world 2 → [R][202048] fp32 on every rank
+// All-reduces bf16 (two ranks: order-free). Every kernel deterministic and batch-invariant; a step's kind (prompt chunk
+// vs decode / verify) is the caller's flag (iface kinds: PROMPT / LAST / INJECT prefill-kind, DECODE / VERIFY decode-kind),
+// never inferred from M. Prefill-kind and decode-kind attention differ in the last bits (one pass vs chunk partials).
+// Caches (core/cache): G layers' KV rows by position (pos kind, one page a slot), S layers' rings of kAttnRing rows (ring
+// kind), the drafter's rings (ring kind) — every row positional: a rejected verify row is rewritten before it is read,
+// nothing rolls back (commit moves the history only).
+#pragma once
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/cache.h"
+#include "core/comm.h"
+#include "core/common.h"
+#include "core/kv_pool.h"
+#include "core/lanes.h"
+#include "core/program.h"
+#include "core/spec.h"
+#include "core/step.h"
+#include "core/weights.h"
+#include "kernels/attn/attn.h"
+#include "kernels/gemm/gemm.h"
+#include "kernels/glue/glue.h"
+#include "kernels/linear/linear.h"
+#include "model/dfl_len.h"
+#include "model/dflash.h"
+#include "model/load.h"
+#include "model/vision.h"
+
+namespace PLUS_NS {
+
+// rows of one sequence in a verify step at most: a P168 copy round's (server decode.copy_rows ≤ 64 — the last token + 63
+// copied; DeepSeek-V4.1's kSpecRows, ERNIE's 64 beside a 16-row drafter); a DFlash-2 round verifies ≤ kDflBlock (16) of
+// them. Every cache already holds one such step past its window (the S layers' rings kAttnWindow + 64, the drafter's
+// window + block + 64: core/drafter.h ring_rows), the attention takes kAttnSpecRows a sequence — no state grows with it
+constexpr int kMaxSeqRows = kAttnSpecRows;
+static_assert(kMaxSeqRows == 64 && kDflBlock <= kMaxSeqRows && kAttnRing >= kAttnWindow + kMaxSeqRows,
+              "server/model.py VERIFY_ROWS names this value (64)");
+constexpr int kGraphRows = 256;    // decode-path steps (P201 graphs, P530 concurrent rows; 128 with P4730 off)
+constexpr int kRowSlack = 64;      // activation rows past max_rows (P261 Lanes::odd_last: the last rank's part of an odd
+                                   // last lane runs past the step)
+constexpr int kMaxLanes = 8;
+constexpr int kTapsW = kDflTaps * kHidden;  // the drafter's taps a row: [5][6656] bf16
+
+struct EngineCfg {
+  std::string model_dir, table;
+  int world = 2;  // 2: the pair (TP2), 1: one GPU (the table's --world 1)
+  int rank = 0;
+  std::string head_ip;
+  int port = 29611;
+  std::string links;      // this rank's rails (iface cfg.links; core/transport.h parse_links)
+  int slots = 4;          // sequences with resident caches
+  long ctx = 32768;       // positions a slot holds at most
+  int max_rows = 8192;    // rows a step (the prefill chunk)
+  int logit_rows = 64;    // rows a step may return logits for (decode / verify: slots × 16)
+  bool draft = false;     // make the DFlash-2 drafter (init's cfg.draft and P3301 dflash2; its files readable)
+  std::string draft_dir;  // its folder (cfg.extra draft_dir; empty: MG15_DFLASH2's folder, /draft, beside the checkpoint)
+  int kv_fmt = kAttnKvFp8;  // [model] kv_dtype: kAttnKvFp8 (default) | kAttnKvBf16 — the target's and the drafter's KV
+  // step graphs kept with P531 graph_cache (least recently used out; serve.model.toml [model] graph_cap)
+  int graph_cap = 128;
+  // [model] ablit (cfg.extra ablit): OpenUncensored's edit file as this rank sees it — empty: off (the forward as
+  // always); else model/load.h load_ablit and the boundaries' a − s·v·(vᵀa) (kernels/glue post_add_norm)
+  std::string ablit;
+  // the server's memory floors (cfg.extra): the hard floor (below it: no new step graphs; the post-load check), rank
+  // 0's HTTP process growth, a dip
+  double mem_hard_gib = 0, mem_rank0_gib = 0, mem_dip_gib = 0;
+};
+
+class Engine {
+ public:
+  explicit Engine(const EngineCfg& c);
+  ~Engine();
+  Engine(const Engine&) = delete;
+  Engine& operator=(const Engine&) = delete;
+
+  // One step. ids / pos [M] (positions consecutive per sequence, the first at the slot's history), slot [B],
+  // seq_start [B + 1] (host). prefill: the step's kind (prefill-kind kernels) — false for decode-kind rows (decode,
+  // verify; each sequence ≤ kAttnSpecRows rows). Logit rows: every row (all_logits), else `rows` (step rows, any order)
+  // if not empty, else the last row of each sequence. Returns device fp32 [R][kVocab] on every rank (valid until the
+  // next step). verify: a decode-kind step whose rows commit() may cut (histories only).
+  const float* step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                    const std::vector<int>& seq_start, bool all_logits, const std::vector<int>& rows, bool prefill,
+                    bool verify = false);
+  int logit_rows_last() const { return R_; }
+  const float* step_logits() const { return LOG_; }
+  // the last decode-kind step: keep[b] of its rows of sequence b (≥ 1)
+  void commit(const std::vector<int>& slots, const std::vector<int>& keep);
+  void reset(int slot);
+  long history(int slot) const { return hist_.at(slot); }
+  void set_history(int slot, long n);  // tests: back to n positions (rows past n are rewritten by the next steps)
+  // the round loop's target (core/spec.h): reserve / verify / commit, the DFlash-2 drafts and the verify lengths
+  // (model/dfl_len.h: the 12-13 drafter rule over draft_init's round-cost table)
+  SpecTarget target();
+  bool drafter() const { return dfl_ != nullptr; }
+  int drafts() const { return dfl_ ? dfl_->d.drafts() : 0; }
+  Dflash2* dflash() { return dfl_.get(); }
+  void set_cost(const DflCost& c) { cost_ = c; }  // draft_init's round-cost table (empty: per-sequence rule)
+  dsk::Switches sw() const;                       // P751 / P3108 / P3110 / P3109 / P684 / P809
+  Spec* spec = nullptr;  // the binding's round loop
+
+  // P146 prefix checkpoints (core/cache.h: the rings are ring kinds — their rows below q copied)
+  bool ckpt_on() const { return cache_->ckpt_on(); }
+  void ckpt_init(int n) { cache_->ckpt_init(n, s_); }
+  bool ckpt_save(int slot, int id) { return cache_->ckpt_save(slot, id, hist_.at(slot), s_); }
+  long ckpt_restore(int slot, int id);
+  long ckpt_share(int dst, int id);
+  void ckpt_drop(int id) { cache_->ckpt_drop(id); }
+  long ckpt_pos(int id) const { return cache_->ckpt_pos(id); }
+  int ckpt_slot(int id) const { return cache_->ckpt_slot(id); }
+  size_t ckpt_need(long q) const { return cache_->ckpt_need(q); }
+  size_t ckpt_chunks(int id) const { return cache_->ckpt_chunks(id); }
+
+  // vision (model/vision.h): the tower on the rank that holds it (null on the other); set_input_embeds: the next
+  // step's rows whose input is the given row, emb device bf16 [rows][6656] on the tower's rank (the staging rows), null
+  // on the other (zeros: the embedding's all-reduce gives the rows exactly). The next step() only (a prompt step: eager,
+  // no lanes, never a graph). The rows replace h after embed_norm (no norm on them: TF :885, VL :1878).
+  Vision* vision() { return vis_.get(); }
+  void set_input_embeds(const std::vector<int>& rows, const bf16* emb);
+
+  // ---- memory (DeepSeek-V4.1 / Mistral 5 Nano's form) --------------------------------------------------------------
+  size_t kv_pool_init(double reserve_gib, double max_gib);  // P125: the pool after the warm-up, then the post-load check
+  void warm();                       // the serving decode / verify shapes' eager runs and graph captures
+  void warm_end(double rounds_gib, long draft_made);  // the warm-up's graphs: the kept set (model.h of Nano)
+  std::vector<double> mem_free();    // MemAvailable GiB of every rank (a collective); below the hard floor: no new graphs
+  double mem_reclaim(const std::function<void()>& also = {});
+  size_t kv_free() const { return cache_->free_chunks(); }
+  size_t kv_total() const { return cache_->total_chunks(); }
+  size_t kv_held(int slot) const { return cache_->held(slot); }
+  size_t kv_need(long tokens) const { return cache_->need(tokens); }
+  size_t kv_sole(int slot) const { return cache_->sole(slot); }
+  size_t kv_shared(long q) const { return cache_->share_maps(q); }
+  size_t kv_copies(long q) const { return cache_->share_copies(q); }
+  size_t weight_bytes() const { return W_.bytes; }
+
+  Comm& comm() { return *comm_; }
+  int world() const { return c_.world; }
+  int rank() const { return c_.rank; }
+  cudaStream_t stream() const { return s_; }
+  Caches& caches() { return *cache_; }
+  const EngineCfg& cfg() const { return c_; }
+  const bf16* hidden() const;  // the last step's final-norm rows [M][6656] (the head's input)
+  std::string plan_info(bool full) const { return info_ + (full ? "\n" + desc_ : std::string()); }
+  std::string table() const { return prog_.table(); }
+
+  // ---- tests ------------------------------------------------------------------------------------------------------
+  // taps (eager steps only): rows of the step (empty: off) → after each step the reference's keys
+  // (tools/ref/mg15_ref.py): embed_raw, embed, L<l>.a / .y / .h1 / .m / .z / .h, hN — every row's [6656] bf16
+  void set_taps(const std::vector<int>& rows);
+  struct TapOut {
+    std::string name;
+    const void* d;
+    std::vector<long> shape;  // [rows, …]
+    int dtype;                // 0 bf16, 1 fp32
+  };
+  std::vector<TapOut> taps();
+
+  struct Bufs;  // layer.h
+  // (layer.cc's op lambdas) ld: the source's row stride in bytes, 0 = row_bytes
+  void tap(const std::string& name, const void* src, size_t row_bytes, std::vector<long> shape, int dtype,
+           cudaStream_t s, size_t ld = 0);
+  bool tapping(const PCtx& c) const { return !tap_rows_.empty() && c.lane < 0 && c.sid == 0; }
+
+ private:
+  EngineCfg c_;
+  int kvh_ = 1, qcols_ = 2048, qkvg_ = 4352, ffn_r_ = kFfn / 2, vocab_r_ = kVocab / 2, row_kv_ = 256;
+  std::unique_ptr<Weights> w_;
+  std::unique_ptr<Comm> comm_;
+  std::unique_ptr<PComm> pc_;
+  cudaStream_t s_ = nullptr;
+  ModelW W_;
+  float* inv_freq_ = nullptr;  // RoPE [64] (attn_inv_freq)
+  float* emb_g_ = nullptr;     // the embedding's weight_scale_2 on the device [1] (kernels/glue EmbW::g)
+  std::unique_ptr<Vision> vis_;
+  std::unique_ptr<KvPool> pool_;
+  std::unique_ptr<Caches> cache_;
+  int k_glob_ = -1, k_ring_ = -1, k_dfl_ = -1, ws_attn_ = -1, ws_kvw_ = -1;
+  int dec_rows_ = 0;                   // decode-kind rows a step at most (the attention workspace)
+  const uint8_t** glob_tbl_ = nullptr; // G layers' KV: device [13][slots] slot bases (PageView, one page a slot)
+  long long glob_stride_ = 0;          // … bytes a slot
+  Program prog_;
+  GraphCache graphs_;
+  StepInputs si_;
+  Lanes lanes_;
+  GemmWs gws_;
+  std::unique_ptr<Bufs> b_;
+  size_t buf_bytes_ = 0;
+  float* LOG_ = nullptr;
+  // the drafter
+  std::unique_ptr<Dflash2> dfl_;
+  DflCost cost_;
+  // the step's device inputs (StepInputs blocks)
+  int *d_ids_ = nullptr, *d_pos_ = nullptr, *d_rslot_ = nullptr, *d_ss_ = nullptr, *d_lr_ = nullptr, *d_lss_ = nullptr;
+  dsk::CtxRow* d_meta_ = nullptr;      // the drafter's context rows of the step (the ctx op)
+  int* d_vmap_ = nullptr;              // vision: per step row its tower row's index into E (−1: none) [max_rows]
+  int* d_vrows_ = nullptr;             // vision: the given rows [max_rows]
+  int nv_ = 0;
+  const bf16* vemb_ = nullptr;
+  std::vector<int> vrows_;
+  // the step (host)
+  int M_ = 0, B_ = 0, R_ = 0;
+  int pmax_ = 0;  // the step's largest position (attention's long-context decode form: attn_dec_long)
+  bool prefill_ = false, verify_ = false;
+  std::vector<int> lmax_;
+  struct Seg {  // the ctx op's pieces: taps rows [row, row + n) with meta rows [meta, meta + n)
+    int row, meta, n;
+  };
+  std::vector<Seg> segs_;
+  std::vector<long> hist_;
+  std::vector<int> vslots_, vp0_, vn_;  // the last decode-kind step's sequences (commit)
+  std::string info_, desc_;
+  // memory: the warm-up's graphs and what they took
+  size_t warm_graphs_ = 0;
+  double warm_graph_gib_ = 0;
+  size_t warm_draft_graphs_ = 0;
+  double draft_graph_gib_ = 0;
+  bool warm_pinned_ = false;
+  long graphs_said_ = 0;
+  // taps
+  std::vector<int> tap_rows_;
+  int* d_tap_rows_ = nullptr;
+  int tap_cap_ = 0;
+  struct Tap {
+    void* d = nullptr;
+    size_t row = 0, cap = 0;
+    std::vector<long> shape;
+    int dtype = 0;
+    bool fresh = false;
+  };
+  std::map<std::string, Tap> taps_;
+
+  void build_program();  // layer.cc
+  void alloc_buffers();
+  void draft_load();
+  void run_step();
+  double graph_budget_gib() const;
+  double draft_budget_gib() const;
+  std::vector<int> spec_lengths(const std::vector<SpecSeq*>& q) const;
+  struct View;  // one kernel call's rows and sequence views (layer.cc)
+  View view(const PCtx& c) const;
+  AttnRows attn_rows(const View& v) const;
+  AttnKv attn_kv(int layer) const;
+};
+
+}  // namespace PLUS_NS

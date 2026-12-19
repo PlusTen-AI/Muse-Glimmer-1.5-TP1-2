@@ -1,0 +1,660 @@
+// model.cc — the Muse Glimmer 1.5 engine on this rank (contract: model.h): weights, buffers, caches (core/cache), the
+// step's host inputs and scheduling (eager base; derived: the decode path's step graph with prefetches and parts,
+// prefill lanes + SP at world 2), the speculative target with the DFlash-2 drafter, the vision rows, the memory bounds.
+// Starting points: Mistral 5 Nano's model.cc (world 1 | 2, the memory form of DeepSeek-V4.1 1.0.2: warm-up graphs,
+// post-load check, hard floor; vision rows; taps) and Ergo's (the positional / ring caches of a window + global GQA, a
+// core/drafter drafter's caches, hooks and context rows, commit by history only).
+//
+// Decided here (S3, 12-19):
+//   · caches: G layers' KV rows by position (pos kind, split 1 — the heads are split, not the positions: each rank holds
+//     its KV heads of every position), one page a slot (PageView pages 1); S layers' rings of kAttnRing (2112) rows
+//     (ring kind); the drafter's 5 rings of ring_rows() (2176) rows (ring kind). Row bytes by [model] kv_dtype:
+//     attn_row_bytes(kvh, fmt) — fp8 world 1 512 B, world 2 256 B (bf16 twice). Nothing rolls back: commit moves the
+//     history (Ergo's rule).
+//   · lm_head logits fp32 (W4A16, the reference's fp32 head), × 0.196 → soft cap on each rank's part, then the
+//     all-gather (world 2) — the drafter's head hook takes the raw logits of the same Lin.
+//   · o_proj / down partials bf16 → bf16 all-reduce (the reference's --tp 2 rounding: tools/ref/mg15_ref.py).
+//   · the drafter's context rows: every row of a decode-kind step, a prompt chunk's last ring_rows() rows a sequence
+//     (the ring keeps the newest: earlier rows are never read), from the taps (h after layers 1, 13, 25, 37, 49).
+//   · memory: step graphs at most graph_cap (LRU; none below the hard floor), the warm-up's graphs counted and the rest
+//     reserved by the post-load check, the drafter's graphs (≤ 32, core/drafter) at the warm-up's size each; every
+//     workspace, ring and the drafter's buffers made at start; taps (tests) only beyond that.
+#include "model/model.h"
+
+#include <fcntl.h>
+#include <malloc.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+
+#include "core/iface.h"
+#include "core/log.h"
+#include "core/mem.h"
+#include "core/stage.h"
+#include "kernels/misc/misc.h"
+#include "model/layer.h"
+#include "model/patches.h"
+
+namespace PLUS_NS {
+
+namespace {
+constexpr long kSlack = 64;  // positions mapped past a reservation (core/cache.h)
+constexpr int kDraftGraphCap = 32;  // core/drafter.cc: the draft graphs a drafter keeps (LRU)
+template <class T>
+T* dmalloc(size_t n) {
+  void* p = nullptr;
+  CUDA_CHECK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
+  CUDA_CHECK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
+  return static_cast<T*>(p);
+}
+bool readable(const std::string& f) { return !f.empty() && ::access(f.c_str(), R_OK) == 0; }
+std::string dir_of(const std::string& f) {
+  const size_t s = f.rfind('/');
+  return s == std::string::npos ? "." : f.substr(0, s);
+}
+}  // namespace
+
+Engine::Engine(const EngineCfg& c) : c_(c) {
+  if (c_.slots < 1 || c_.ctx < 64 || c_.max_rows < 1 || c_.logit_rows < 1 || c_.max_rows > kMaxRows)
+    qlog::fail("model", "config: %d slots, ctx %ld, %d rows (≤ %d), %d logit rows", c_.slots, c_.ctx, c_.max_rows,
+               kMaxRows, c_.logit_rows);
+  if (c_.world != 1 && c_.world != 2) qlog::fail("model", "world %d (2: the pair, 1: one GPU)", c_.world);
+  if (c_.kv_fmt != kAttnKvFp8 && c_.kv_fmt != kAttnKvBf16) qlog::fail("model", "kv format %d", c_.kv_fmt);
+  const int W = c_.world;
+  kvh_ = kKvHeads / W, qcols_ = attn_qcols(kvh_), qkvg_ = 2 * qcols_ + 2 * kAttnHd * kvh_;
+  ffn_r_ = kFfn / W, vocab_r_ = kVocab / W, row_kv_ = attn_row_bytes(kvh_, c_.kv_fmt);
+  c_.logit_rows = std::max(c_.logit_rows, c_.slots);
+  const double mem0 = mem_available_gib(false);
+  CUDA_CHECK(cudaSetDevice(0));
+  {
+    int lo = 0, hi = 0;  // compute one priority below the comm stream's (Ergo)
+    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&s_, cudaStreamNonBlocking, hi < lo ? hi + 1 : lo));
+  }
+  qlog::info("model", "rank %d · world %d · KV %s · patches: %s", c_.rank, W, c_.kv_fmt == kAttnKvFp8 ? "fp8" : "bf16",
+             patch::active().c_str());
+  w_ = std::make_unique<Weights>(c_.model_dir, c_.table, c_.rank, W);
+  {  // (world 2: the pair's bootstrap and transport; world 1: no bootstrap, the collectives pass through)
+    Topo t;
+    t.world = W, t.rank = c_.rank, t.head_ip = c_.head_ip, t.port = c_.port;
+    std::string err;
+    if (W > 1 && !c_.links.empty() && !parse_links(c_.links, t, &err)) qlog::fail("model", "links: %s", err.c_str());
+    comm_ = std::make_unique<Comm>(t);
+  }
+  pc_ = std::make_unique<CommP>(*comm_);
+  W_ = load_model(*w_);
+  if (!c_.ablit.empty()) load_ablit(W_, c_.ablit);  // [model] ablit (off: nothing loaded, every boundary as always)
+  emb_g_ = dmalloc<float>(1);
+  CUDA_CHECK(cudaMemcpy(emb_g_, &W_.embed.g, 4, cudaMemcpyHostToDevice));
+  {
+    float f[kAttnFreqs];
+    attn_inv_freq(f);
+    inv_freq_ = dmalloc<float>(kAttnFreqs);
+    CUDA_CHECK(cudaMemcpy(inv_freq_, f, sizeof f, cudaMemcpyHostToDevice));
+  }
+  if (c_.draft) draft_load();
+
+  // ---- workspaces (load time, whatever the patch state): the FFN's activations are quantized into the step's own
+  // buffers (gemm_act_quant_nv4) — the format library's workspace holds nothing for them (glim-s2a §8)
+  const int MR = c_.max_rows, R = MR + kRowSlack;
+  gws_ = gemm_ws_alloc(0, 0, 0);
+  // decode-kind rows a step at most: a verify of every slot (logit rows), each sequence ≤ kAttnSpecRows
+  dec_rows_ = std::min({MR, std::max(c_.logit_rows, kAttnSpecRows), c_.slots * kAttnSpecRows});
+
+  // ---- caches
+  if (patch::on(patch::kv_pool)) pool_ = std::make_unique<KvPool>(1);
+  cache_ = std::make_unique<Caches>(c_.slots, c_.ctx, kSlack, pool_.get(), c_.rank, W);
+  k_glob_ = cache_->pos_kind("kv.glob", size_t(row_kv_), kLayers / 4);
+  k_ring_ = cache_->ring_kind("kv.ring", size_t(row_kv_), kLayers - kLayers / 4, kAttnRing);
+  if (dfl_) k_dfl_ = cache_->ring_kind("dfl.ring", dfl_->d.row_bytes(), kDflLayers, dfl_->d.ring_rows());
+  ws_attn_ = cache_->workspace("attn.dec", attn_ws_bytes(dec_rows_, kvh_), 1);
+  ws_kvw_ = cache_->workspace("attn.kvw", size_t(row_kv_), R);
+  if (pool_) {  // the slots' whole contexts when they fit (tests), else a warm-up's room — the same on every rank;
+                // kv_pool_init sizes it by the free memory (the server)
+    const auto f = all_ranks(*comm_, float(mem_available_gib(false)), s_);
+    size_t want = cache_->need(c_.ctx) * c_.slots + 16;
+    if (double(want) * 2 / 1024 > *std::min_element(f.begin(), f.end()) - 20.0)
+      want = cache_->need(std::min<long>(c_.ctx, c_.max_rows + 2L * c_.logit_rows + 128)) * c_.slots + 16;
+    if (!pool_->resize(want)) qlog::fail("kv pool", "%zu chunks", want);
+  }
+  cache_->ready(s_);
+  {  // G layers: one page a slot (its rows contiguous: PageView pages 1, page_rows = the slot stride's rows)
+    const int G = kLayers / 4;
+    std::vector<const uint8_t*> t(size_t(G) * c_.slots);
+    for (int l = 0; l < G; l++) {
+      const PosView v = cache_->pos(k_glob_, l);
+      glob_stride_ = v.stride;
+      for (int s = 0; s < c_.slots; s++) t[size_t(l) * c_.slots + s] = v.base + size_t(v.stride) * s;
+    }
+    if (c_.slots == 1) glob_stride_ = (c_.ctx + kSlack) * row_kv_;  // (one slot: the rows a slot maps)
+    glob_tbl_ = dmalloc<const uint8_t*>(t.size());
+    CUDA_CHECK(cudaMemcpy(glob_tbl_, t.data(), t.size() * sizeof(void*), cudaMemcpyHostToDevice));
+  }
+  if (dfl_) {
+    dsk::Cache v[kDflLayers];
+    for (int l = 0; l < kDflLayers; l++) {
+      const RingView r = cache_->ring(k_dfl_, l);
+      v[l] = dsk::Cache{r.base, r.stride, r.rows};
+    }
+    dfl_->d.caches(v);
+  }
+  d_vrows_ = dmalloc<int>(R), d_vmap_ = dmalloc<int>(R);
+  hist_.assign(c_.slots, 0);
+  alloc_buffers();
+  if (Vision::present(*w_)) {  // (TP2: rank 0 — the table's own:0; world 1: here) its call buffers in step activations
+                               // free between steps (nothing reads them after a step: the drafter's context rows are in
+                               // its rings, the logits in LOG)
+    Bufs& b = *b_;
+    Vision::Init vi;
+    vi.w = w_.get(), vi.s = s_, vi.stage_rows = MR;
+    vi.donors = {{b.QKVG, size_t(R) * qkvg_ * 2}, {b.E, size_t(R) * kHidden * 2}, {b.PART, size_t(R) * kHidden * 2},
+                 {b.Z, size_t(R) * kHidden * 2}, {b.Y, size_t(R) * qcols_ * 2}};
+    vis_ = std::make_unique<Vision>(vi);
+  }
+  weights_done(w_);  // (the shards' pages dropped: GB10's device memory comes out of the same pool)
+  build_program();
+  prog_.init(pc_.get(), s_, {16, 16, 3, 230});  // P350 windows (MiB): after the attention's all-reduce, after the FFN's
+  cache_->streams({s_});
+  CUDA_CHECK(cudaDeviceSynchronize());
+  qlog::ok("model", "rank %d ready · world %d · weights %.2f GiB · %d slots × %ld positions · %d rows a step · %d logit "
+           "rows · %d decode-kind rows · KV %s (%d B a row) · KV pool %zu chunks · vision %s · DFlash-2 %s · "
+           "MemAvailable %.2f → %.2f GiB", c_.rank, W, W_.bytes / double(1 << 30), c_.slots, c_.ctx, MR, c_.logit_rows,
+           dec_rows_, c_.kv_fmt == kAttnKvFp8 ? "fp8" : "bf16", row_kv_, cache_->total_chunks(),
+           vis_ ? "here" : "rank 0", dfl_ ? "on" : "off", mem0, mem_available_gib(false));
+}
+
+Engine::~Engine() {
+  cudaDeviceSynchronize();
+  graphs_.clear();
+  prog_.destroy();
+  dfl_.reset();
+  vis_.reset();
+  cache_.reset();
+  pool_.reset();
+  si_.destroy();
+  free_model(W_);
+  gemm_ws_free(gws_);
+  for (void* p : {(void*)emb_g_, (void*)inv_freq_, (void*)glob_tbl_, (void*)d_vrows_, (void*)d_vmap_,
+                  (void*)d_tap_rows_})
+    if (p) cudaFree(p);
+  if (b_) {
+    Bufs& b = *b_;
+    for (void* p : {(void*)b.CS, (void*)b.E, (void*)b.H, (void*)b.X, (void*)b.QKVG, (void*)b.Y, (void*)b.PART,
+                    (void*)b.FQ, (void*)b.FQS, (void*)b.HQ, (void*)b.HS, (void*)b.Z, (void*)b.TAP, (void*)b.HR,
+                    (void*)b.LOGP, (void*)b.LOG})
+      if (p) cudaFree(p);
+  }
+  for (auto& [n, t] : taps_) cudaFree(t.d);
+  pc_.reset();
+  comm_.reset();
+  if (s_) cudaStreamDestroy(s_);
+}
+
+void Engine::alloc_buffers() {
+  b_ = std::make_unique<Bufs>();
+  Bufs& b = *b_;
+  const size_t R = size_t(c_.max_rows) + kRowSlack, LR = c_.logit_rows, H = kHidden;
+  auto mk = [this](auto*& p, size_t n) {
+    p = dmalloc<std::remove_reference_t<decltype(*p)>>(n);
+    buf_bytes_ += std::max<size_t>(n, 1) * sizeof(*p);
+  };
+  b.TAP = nullptr, b.LOGP = nullptr;
+  mk(b.CS, R * kAttnFreqs), mk(b.E, R * H), mk(b.H, R * H), mk(b.X, R * H), mk(b.QKVG, R * qkvg_);
+  mk(b.Y, R * qcols_), mk(b.PART, R * H), mk(b.FQ, R * kFq), mk(b.FQS, R * kFqs);
+  mk(b.HQ, R * (ffn_r_ / 2)), mk(b.HS, R * (ffn_r_ / 16)), mk(b.Z, R * H);
+  if (dfl_) mk(b.TAP, R * kTapsW);
+  mk(b.HR, LR * H);
+  if (c_.world > 1) mk(b.LOGP, LR * vocab_r_);  // (world 1: the head writes LOG itself)
+  mk(b.LOG, LR * kVocab);
+  LOG_ = b.LOG;
+  // the step's inputs: the decode-size arrays first (a graph step copies one prefix), then the prefill-size ones
+  const size_t S = c_.slots, D = std::min<size_t>(kGraphRows, R), CR = sizeof(dsk::CtxRow);
+  si_.init({D * 4, D * 4, D * 4, (S + 1) * 4, LR * 4, D * CR, R * 4, R * 4, R * 4, kMaxLanes * 2 * 4, R * CR});
+  d_ss_ = reinterpret_cast<int*>(si_.at(3));
+  d_lr_ = reinterpret_cast<int*>(si_.at(4));
+  d_lss_ = reinterpret_cast<int*>(si_.at(9));
+  qlog::info("model", "rank %d · step buffers %.2f GiB (%zu rows, %zu logit rows)", c_.rank,
+             buf_bytes_ / double(1 << 30), R, LR);
+}
+
+const bf16* Engine::hidden() const { return b_->X; }
+
+// ---- the drafter (model/dflash.h: the checkpoint's DFlash-2 assistant on core/drafter.h) ------------------------------
+// Its folder: init's draft_dir, else the folder of MG15_DFLASH2 (the launcher's mount of server/model.py EXTRA_FILES),
+// else /draft (the dev tools' MODELS_DRAFT mount), else beside the checkpoint. Every rank must have it (each reads the
+// whole file and cuts its part): decided with all ranks, else the engine runs without a drafter. Hooks: the target's
+// NVFP4 embedding rows raw (this rank's vocabulary rows + the bf16 all-reduce at world 2: exact) and this rank's
+// vocabulary part of the head's raw logits (fp32, no soft cap) — the drafter runs on the steps' stream between steps.
+void Engine::draft_load() {
+  std::string dir = c_.draft_dir;
+  if (dir.empty()) {
+    const char* f = std::getenv(PLUS_ENV("DFLASH2"));
+    if (f && *f) dir = dir_of(f);
+    else if (readable("/draft/model.safetensors")) dir = "/draft";
+    else dir = c_.model_dir + "/../Muse-Glimmer-1.5-30B-NVFP4-assistant";
+  }
+  const std::string file = dir + "/model.safetensors";
+  const bool have = readable(file) && readable(dir + "/config.json");
+  const auto all = all_ranks(*comm_, have ? 1.f : 0.f, s_);
+  if (*std::min_element(all.begin(), all.end()) < 0.5) {
+    qlog::warn("dflash", "rank %d · DFlash-2 asked but %s on %s — plain decoding", c_.rank,
+               have ? "another rank lacks its files" : (dir + "/{model.safetensors,config.json} not readable").c_str(),
+               have ? "a rank" : "this rank");
+    return;
+  }
+  dfl_ = std::make_unique<Dflash2>();
+  Dflash2::Init in;
+  in.file = file, in.rank = c_.rank, in.world = c_.world, in.comm = pc_.get(), in.slots = c_.slots;
+  in.ctx_rows = kDflCtxRows, in.kv_fp8 = c_.kv_fmt == kAttnKvFp8;
+  dsk::Hooks hk;
+  hk.embed = [this](const int* tok, int B, bf16* out, cudaStream_t s) {
+    EmbW e;
+    e.codes = W_.embed.codes, e.scales = W_.embed.scales, e.g = emb_g_, e.v0 = W_.embed.row0, e.nv = W_.embed.rows;
+    embed_gather(tok, B, e, out, kHidden, true, s);
+    if (c_.world > 1) pc_->all_reduce(out, size_t(B) * kHidden, false, s, false);
+  };
+  hk.head = [this](const bf16* h, int M, float* out, cudaStream_t s) { lin_forward_f32(W_.head, h, out, M, s); };
+  dfl_->load(in, hk, s_);
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  {  // its file was read whole (dsk::st_source, 1.9 GB): its pages out of the page cache, as weights_done does for the
+     // shards — cached pages past the low watermark cost MemAvailable, which sizes the KV pool (P125)
+    const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED), ::close(fd);
+  }
+  qlog::ok("dflash", "rank %d · DFlash-2 %s · weights %.2f GiB (linears %.2f · convs %.2f · selector %.2f) · buffers "
+           "%.3f GiB · ring %d rows × %zu B · KV %s · context %s", c_.rank, dir.c_str(), dfl_->d.weight_gib(),
+           dfl_->d.part_gib(0), dfl_->d.part_gib(1), dfl_->d.part_gib(2), dfl_->d.buffer_gib(), dfl_->d.ring_rows(),
+           dfl_->d.row_bytes(), in.kv_fp8 ? "fp8" : "bf16", dfl_->d.ctx_by_layer() ? "by layer" : "fused");
+}
+
+dsk::Switches Engine::sw() const {
+  dsk::Switches w;
+  w.graph = patch::on(patch::draft_graph), w.pdl = patch::on(patch::dsp_pdl);
+  w.agree = patch::on(patch::draft_agree) && c_.world > 1, w.ctx_pin = patch::on(patch::dsp_ctx_pin);
+  w.lengths = patch::on(patch::spec_adapt);  // (the round's verify rows: model/dfl_len.h — every draft kept here)
+  w.greedy = patch::on(patch::spec_greedy), w.adapt = false;
+  return w;
+}
+
+// the verify rows of each sequence of a round (SpecTarget::lengths; model/dfl_len.h): host fp32 on the drafts' q
+// probabilities, which every rank holds alike (P3110 draft_agree: rank 0's), and draft_init's table — the same lengths
+// on every rank
+std::vector<int> Engine::spec_lengths(const std::vector<SpecSeq*>& q) const {
+  std::vector<DflLenSeq> v(q.size());
+  for (size_t b = 0; b < q.size(); b++) {
+    v[b].qp = q[b]->qp.data(), v[b].drafts = int(std::min(q[b]->drafts.size(), q[b]->qp.size()));
+    v[b].cap = q[b]->cap, v[b].prob = q[b]->temp > 0.f;
+  }
+  const bool th = patch::on(patch::spec_adapt) && spec, thg = th && patch::on(patch::spec_greedy);
+  return dfl_lengths(v, cost_, th ? spec->rule.th : nullptr, thg ? spec->rule.thg : nullptr);
+}
+
+// ---- the step ---------------------------------------------------------------------------------------------------
+const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                          const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows, bool prefill,
+                          bool verify) {
+  const int B = int(slot.size()), M = int(ids.size()), S = c_.slots;
+  if (B < 1 || B > S || int(ss.size()) != B + 1 || ss[0] != 0 || ss[B] != M || int(pos.size()) != M)
+    qlog::fail("step", "%d sequences, %d rows, %zu starts, %zu positions", B, M, ss.size(), pos.size());
+  if (M > c_.max_rows || (!prefill && M > dec_rows_) || (verify && prefill))
+    qlog::fail("step", "%d rows (%s%s; decode-kind ≤ %d)", M, prefill ? "prefill" : "decode", verify ? ", verify" : "",
+               dec_rows_);
+  std::vector<char> seen(S, 0);
+  std::vector<long> end(B);
+  std::vector<int> rslot(M);
+  for (int b = 0; b < B; b++) {
+    const int sl = slot[b], n = ss[b + 1] - ss[b];
+    if (sl < 0 || sl >= S || seen[sl] || n < 1 || (!prefill && n > kAttnSpecRows))
+      qlog::fail("step", "sequence %d: slot %d, %d rows", b, sl, n);
+    seen[sl] = 1;
+    const int p0 = pos[ss[b]];
+    if (p0 != hist_[sl]) qlog::fail("step", "slot %d: first position %d, history %ld", sl, p0, hist_[sl]);
+    for (int j = 0; j < n; j++) {
+      if (pos[ss[b] + j] != p0 + j) qlog::fail("step", "slot %d: positions not consecutive", sl);
+      rslot[ss[b] + j] = sl;
+    }
+    if (p0 + n > c_.ctx) qlog::fail("step", "slot %d: position %d past the context %ld", sl, p0 + n - 1, c_.ctx);
+    end[b] = p0 + n;
+  }
+  for (int r : vrows_)  // vision: given rows in prompt steps, rows of this step
+    if (!prefill || r < 0 || r >= M) qlog::fail("step", "given embedding row %d (M %d, prefill %d)", r, M, prefill);
+  std::vector<int> lr;
+  if (all_logits) {
+    for (int m = 0; m < M; m++) lr.push_back(m);
+  } else if (!rows.empty()) {
+    for (int r : rows)
+      if (r < 0 || r >= M) qlog::fail("step", "logit row %d of %d", r, M);
+    lr = rows;
+  } else {
+    for (int b = 0; b < B; b++) lr.push_back(ss[b + 1] - 1);
+  }
+  if (int(lr.size()) > c_.logit_rows) qlog::fail("step", "%zu logit rows > %d", lr.size(), c_.logit_rows);
+  cache_->reserve(slot, end, s_);  // (KvFull before anything changed)
+  M_ = M, B_ = B, R_ = int(lr.size()), prefill_ = prefill, verify_ = verify;
+  pmax_ = int(*std::max_element(end.begin(), end.end()) - 1);
+  // the drafter's context rows: a decode-kind step's every row (one piece); a prefill-kind step's last ring_rows()
+  // rows of each sequence (a piece each)
+  std::vector<dsk::CtxRow> meta;
+  segs_.clear();
+  if (dfl_) {
+    const int tail = dfl_->d.ring_rows();
+    std::vector<int> sp, ssl;
+    for (int b = 0; b < B; b++) {
+      const int n = ss[b + 1] - ss[b], t = prefill ? std::min(n, tail) : n, r0 = ss[b + 1] - t;
+      // (contiguous pieces merged: a decode-kind step — and a prompt step whose sequences are all within the tail — is
+      // one piece of every row, so a graph keyed by M bakes the same call)
+      if (!segs_.empty() && segs_.back().row + segs_.back().n == r0 && segs_.back().n + t <= kDflCtxRows)
+        segs_.back().n += t;
+      else
+        segs_.push_back(Seg{r0, int(sp.size()), t});
+      for (int m = r0; m < ss[b + 1]; m++) sp.push_back(pos[m]), ssl.push_back(rslot[m]);
+    }
+    meta = dsk::Drafter::ctx_meta(sp, ssl);
+  }
+  // inputs: the decode-size row arrays for M ≤ kGraphRows, else the prefill-size ones
+  const bool small = M <= std::min<int>(kGraphRows, c_.max_rows + kRowSlack);
+  d_ids_ = reinterpret_cast<int*>(si_.at(small ? 0 : 6));
+  d_pos_ = reinterpret_cast<int*>(si_.at(small ? 1 : 7));
+  d_rslot_ = reinterpret_cast<int*>(si_.at(small ? 2 : 8));
+  d_meta_ = reinterpret_cast<dsk::CtxRow*>(si_.at(small ? 5 : 10));
+  // the scheduling: decode path (graph parts, prefetch), prefill lanes (world 2), else the eager table
+  enum { kEager, kDec, kLanes } mode = kEager;
+  PMode pm;
+  std::vector<int> lss;
+  lanes_.clear();
+  if (tap_rows_.empty() && !sync_mode() && !nv_) {
+    const int gr = patch::on(patch::conc_rows256) ? kGraphRows : 128;  // (P4730)
+    if (decode_path(M, !prefill, 64, patch::on(patch::conc_rows), std::min(c_.logit_rows, gr)) && M <= gr) {
+      mode = kDec;
+      pm.l2pf = patch::on(patch::l2pf);
+      if (pm.l2pf) prog_.l2().configure(std::getenv(PLUS_ENV("L2PF")));  // "attn,ffn MiB[,delay µs[,GB/s]]"
+      if (patch::on(patch::graph_split)) pm.cuts = prog_.auto_cuts(2, 3.0);
+    } else if (c_.world > 1 && prefill && B == 1 && M >= 2048 && patch::on(patch::pf_lanes)) {
+      // (world 1: no collectives to hide — the eager table; Ergo's rule: four lanes from 4096 rows, two below)
+      const char* e = std::getenv(PLUS_ENV("PF_LANES"));
+      const int want = std::clamp(e && *e ? std::atoi(e) : (M >= 4096 ? 4 : 2), 2, kMaxLanes);
+      lanes_.plan(M, want, 64);
+      lanes_.odd_last = true;  // (P261: the last lane's rows need not split evenly; kRowSlack rows past the step)
+      if (lanes_.n() >= 2) {
+        mode = kLanes, pm.lanes = &lanes_, pm.sp = patch::on(patch::pf_sp);
+        if (patch::on(patch::pf_wave)) {  // (P713: the wavefront order — lane k XX_PF_WAVE segments, default 1, behind k − 1)
+          const char* w = std::getenv(PLUS_ENV("PF_WAVE"));
+          pm.wave = std::clamp(w && *w ? std::atoi(w) : 1, 1, 4);
+        }
+        for (int k = 0; k < lanes_.n(); k++) lss.push_back(0), lss.push_back(lanes_.rows(k));
+      } else {
+        lanes_.clear();
+      }
+    }
+  }
+  const StepInputs::Up up[] = {{d_ids_, ids.data(), size_t(M) * 4},
+                               {d_pos_, pos.data(), size_t(M) * 4},
+                               {d_rslot_, rslot.data(), size_t(M) * 4},
+                               {d_ss_, ss.data(), size_t(B + 1) * 4},
+                               {d_lr_, lr.data(), lr.size() * 4},
+                               {d_meta_, meta.data(), meta.size() * sizeof(dsk::CtxRow)},
+                               {d_lss_, lss.data(), lss.size() * 4}};
+  const bool graph = mode == kDec && patch::on(patch::step_graph);
+  if (graph) si_.send_pinned(up, 6, size_t(si_.at(6) - si_.base()), s_);
+  else si_.send(up, int(sizeof up / sizeof up[0]), s_);
+  if (nv_) {  // vision: the given rows, and per step row its row of E (itself) or −1
+    std::vector<int> vm(M, -1);
+    for (int r : vrows_) vm[r] = r;
+    CUDA_CHECK(cudaMemcpyAsync(d_vrows_, vrows_.data(), size_t(nv_) * 4, cudaMemcpyHostToDevice, s_));
+    CUDA_CHECK(cudaMemcpyAsync(d_vmap_, vm.data(), size_t(M) * 4, cudaMemcpyHostToDevice, s_));
+  }
+  for (auto& [n, t] : taps_) t.fresh = false;  // (stale taps: not returned)
+  chk_begin(s_);
+  const auto& P = prog_.plan(M, pm);
+  if (graph) {
+    // (+ attention's long-context bit: the G layers' decode form follows the step's largest position — glim-u2)
+    prog_.run(P, &graphs_, {long(prefill), M, B, R_, long(attn_dec_long(pmax_, kvh_, c_.kv_fmt))},
+              patch::on(patch::graph_cache) ? size_t(c_.graph_cap) : size_t(32));
+  } else {
+    prog_.exec(P);
+  }
+  if (nv_) CUDA_CHECK(cudaStreamSynchronize(s_));  // (the host vectors of the vision rows)
+  const auto cnt = prog_.count(P);
+  char bf[256];
+  std::snprintf(bf, sizeof bf, "M %d · %s · %d parts · %d runs · %d collectives (%d async)", M,
+                mode == kDec ? (graph ? "decode path, graph" : "decode path") : mode == kLanes ? "lanes" : "eager",
+                cnt.parts, cnt.runs, cnt.colls, cnt.async);
+  info_ = bf;
+  if (std::getenv(PLUS_ENV("PLAN_DESC"))) desc_ = prog_.describe(P);
+  nv_ = 0, vemb_ = nullptr, vrows_.clear();
+  if (verify) {  // commit() keeps a prefix of each sequence's rows (histories only)
+    vslots_ = slot, vp0_.assign(B, 0), vn_.assign(B, 0);
+    for (int b = 0; b < B; b++) vp0_[b] = pos[ss[b]], vn_[b] = ss[b + 1] - ss[b];
+  } else {
+    for (int b = 0; b < B; b++) hist_[slot[b]] = end[b];
+  }
+  return b_->LOG;
+}
+
+void Engine::commit(const std::vector<int>& slots, const std::vector<int>& keep) {
+  if (slots.size() != keep.size()) qlog::fail("commit", "%zu slots, %zu counts", slots.size(), keep.size());
+  for (size_t i = 0; i < slots.size(); i++) {
+    const auto it = std::find(vslots_.begin(), vslots_.end(), slots[i]);
+    if (it == vslots_.end()) qlog::fail("commit", "slot %d was not in the last verify", slots[i]);
+    const size_t b = size_t(it - vslots_.begin());
+    if (keep[i] < 0 || keep[i] > vn_[b]) qlog::fail("commit", "slot %d keeps %d of %d rows", slots[i], keep[i], vn_[b]);
+    hist_[slots[i]] = vp0_[b] + keep[i];  // every cache row is positional: the rejected rows are rewritten later
+  }
+}
+
+void Engine::reset(int slot) {
+  if (slot < 0 || slot >= c_.slots) qlog::fail("reset", "slot %d", slot);
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  cache_->reset(slot, s_);
+  hist_[slot] = 0;
+  vslots_.clear();
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+}
+
+void Engine::set_history(int slot, long n) {
+  if (slot < 0 || slot >= c_.slots || n < 0 || n > hist_[slot]) qlog::fail("history", "slot %d to %ld", slot, n);
+  hist_[slot] = n;
+  vslots_.clear();
+}
+
+SpecTarget Engine::target() {
+  SpecTarget t;
+  t.reserve = [this](const std::vector<int>& sl, const std::vector<long>& end) { cache_->reserve(sl, end, s_); };
+  t.verify = [this](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& sl,
+                    const std::vector<int>& ss, bool) { return step(ids, pos, sl, ss, true, {}, false, true); };
+  t.commit = [this](const std::vector<SpecSeq*>& q, const std::vector<int>&, const std::vector<int>&,
+                    const std::vector<int>& keep) {
+    std::vector<int> sl(q.size());
+    for (size_t b = 0; b < q.size(); b++) sl[b] = q[b]->slot;
+    commit(sl, keep);
+  };
+  if (dfl_) {
+    t.draft = [this](const std::vector<SpecSeq*>& q) { dfl_->d.draft(q, spec, c_.ctx, s_, sw()); };
+    t.lengths = [this](const std::vector<SpecSeq*>& q) { return spec_lengths(q); };
+  }
+  return t;
+}
+
+long Engine::ckpt_restore(int slot, int id) {
+  const long q = cache_->ckpt_restore(slot, id, hist_.at(slot), s_);
+  if (q < 0) return q;
+  hist_[slot] = q;
+  vslots_.clear();
+  return q;
+}
+long Engine::ckpt_share(int dst, int id) {
+  const int src = cache_->ckpt_slot(id);
+  if (src < 0 || src >= c_.slots || src == dst) qlog::fail("ckpt", "share to slot %d from buffer %d (slot %d)", dst, id, src);
+  if (hist_.at(dst)) qlog::fail("ckpt", "share: slot %d holds %ld positions (reset it first)", dst, hist_[dst]);
+  const long q = cache_->ckpt_share(dst, id, hist_.at(src), s_);
+  if (q >= 0) hist_[dst] = q;
+  return q;
+}
+
+// ---- memory (DeepSeek-V4.1 1.0.2 / Mistral 5 Nano's form) -------------------------------------------------------------
+std::vector<double> Engine::mem_free() {
+  auto f = PLUS_NS::mem_free(*comm_, s_);
+  if (c_.mem_hard_gib > 0) {  // below the hard floor on any rank: no new step graphs (every rank: the same values)
+    const bool hold = *std::min_element(f.begin(), f.end()) < c_.mem_hard_gib;
+    if (hold != graphs_.holding())
+      qlog::warn("graphs", "rank%d · %s (server.memory_hard_floor_gib %.1f)", c_.rank,
+                 hold ? "below the hard floor: no new step graphs, new shapes run eagerly" : "above the hard floor: "
+                 "step graphs captured again", c_.mem_hard_gib);
+    graphs_.hold(hold);
+  }
+  if (graphs_.made() >= graphs_said_ + 16) {  // every 16 captures: the cache's count against its cap
+    graphs_said_ = graphs_.made();
+    qlog::info("graphs", "rank%d · %zu step graphs kept (cap %d) · %ld captured · %ld let go", c_.rank, graphs_.held(),
+               patch::on(patch::graph_cache) ? c_.graph_cap : 32, graphs_.made(), graphs_.made() - long(graphs_.held()));
+  }
+  return f;
+}
+
+double Engine::mem_reclaim(const std::function<void()>& also) {
+  // the step graphs outside the warm-up set and every draft graph let go (captured again at their next use: the same
+  // kernels, the same bits), the binding's also, then the heap's free pages (malloc_trim)
+  return PLUS_NS::mem_reclaim([this] {
+    if (warm_pinned_) graphs_.drop_unpinned();
+    else graphs_.clear();
+    if (dfl_) dfl_->d.drop_graphs();
+  }, [&] {
+    if (also) also();
+    malloc_trim(0);
+  });
+}
+
+// the serving decode / verify shapes the warm-up runs (eager, then the graph captured and launched): B = 1, 4 and every
+// slot, one row a sequence (plain decoding) and the drafter's full verify (16 rows a sequence), and a lone request's
+// P168 copy rounds past it (B 1 × 32 and × 64 rows: copy widths 8 → 16 → 32 → 64 rows up to decode.copy_rows) — within
+// the decode path's rows; the rest of the shapes up to graph_cap are reserved at the warm-up's size a graph (post-load
+// check)
+void Engine::warm() {
+  const auto t0 = std::chrono::steady_clock::now();
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const double m0 = mem_available_gib();
+  int steps = 0;
+  double took[2] = {0, 0};
+  std::vector<int> Bs{1};
+  for (int b : {4, c_.slots})
+    if (b > Bs.back() && b <= c_.slots) Bs.push_back(b);
+  for (int B : Bs) {
+    std::vector<int> Ns{1};
+    if (dfl_) Ns.push_back(kDflBlock);
+    if (dfl_ && B == 1) Ns.insert(Ns.end(), {kMaxSeqRows / 2, kMaxSeqRows});  // (copy rounds: one request alone)
+    for (int rows : Ns) {
+      const bool ver = rows > 1;
+      if (B * rows > std::min(c_.logit_rows, kGraphRows) || B * rows > dec_rows_) continue;
+      for (int rep = 0; rep < 2; rep++) {
+        std::vector<int> ids, pos, slot, ss{0};
+        for (int b = 0; b < B; b++) {
+          for (int j = 0; j < rows; j++) ids.push_back(1000 + 7 * b + j), pos.push_back(j);
+          slot.push_back(b), ss.push_back(ss.back() + rows);
+        }
+        const double a = mem_available_gib();
+        step(ids, pos, slot, ss, ver, {}, false, ver);
+        for (int b = 0; b < B; b++) reset(b);
+        took[rep] += a - mem_available_gib();
+        steps++;
+      }
+    }
+  }
+  CUDA_CHECK(cudaDeviceSynchronize());
+  warm_graphs_ = graphs_.held(), warm_graph_gib_ = std::max(0.0, took[1]), graphs_said_ = graphs_.made();
+  qlog::ok("engine", "rank%d · warm-up · %d decode / verify steps · %.1f s · MemAvailable %.1f → %.1f GiB (eager runs "
+           "%.2f · %zu graphs, %zu nodes %.2f)", c_.rank, steps,
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m0, mem_available_gib(), took[0],
+           graphs_.held(), graphs_.nodes(), took[1]);
+}
+
+void Engine::warm_end(double rounds_gib, long draft_made) {
+  const size_t n0 = warm_graphs_;
+  graphs_.pin();
+  warm_graphs_ = graphs_.held();  // (the serving rounds' steps may have captured shapes the warm-up loop had not)
+  if (n0 > 0) warm_graph_gib_ *= double(warm_graphs_) / double(n0);  // (the same size a graph)
+  warm_draft_graphs_ = size_t(std::max(0L, draft_made));
+  draft_graph_gib_ = draft_made > 0 ? std::max(0.0, rounds_gib) / double(draft_made) : 0.0;
+  // the sizes as the rank that read the most (the same graphs on every rank)
+  const auto g = all_ranks(*comm_, float(warm_graph_gib_), s_);
+  const auto d = all_ranks(*comm_, float(draft_graph_gib_), s_);
+  warm_graph_gib_ = *std::max_element(g.begin(), g.end()), draft_graph_gib_ = *std::max_element(d.begin(), d.end());
+  warm_pinned_ = true;
+  graphs_said_ = graphs_.made();
+}
+
+double Engine::draft_budget_gib() const {  // every draft graph up to the drafter's cap (mem_reclaim drops them all)
+  if (dfl_ && patch::on(patch::draft_graph)) return double(kDraftGraphCap) * draft_graph_gib_;
+  return 0.0;
+}
+
+double Engine::graph_budget_gib() const {  // (core/post_load.h; no graphs or no warm-up: 0)
+  return PLUS_NS::graph_budget_gib(patch::on(patch::step_graph), patch::on(patch::graph_cache) ? c_.graph_cap : 32,
+                                   long(warm_graphs_), warm_graph_gib_);
+}
+
+size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {
+  const size_t n = PLUS_NS::kv_pool_init(*comm_, *cache_, pool_.get(), reserve_gib, max_gib, c_.ctx, s_);
+  // the post-load check (the server's hard floor): what this rank still takes after start — its step graphs up to the
+  // cap at the warm-up's measured size each, the draft graphs, rank 0's HTTP process, a dip (cfg.extra)
+  std::vector<std::pair<std::string, double>> takes{
+      {"step graphs " + std::to_string(warm_graphs_) + " → " +
+           std::to_string(patch::on(patch::graph_cache) ? c_.graph_cap : 32), graph_budget_gib()}};
+  if (dfl_ && warm_pinned_) takes.push_back({"draft graphs → " + std::to_string(kDraftGraphCap), draft_budget_gib()});
+  takes.push_back({"rank 0 server", c_.rank == 0 ? c_.mem_rank0_gib : 0.0});
+  takes.push_back({"dip", c_.mem_dip_gib});
+  post_load_check(*comm_, c_.mem_hard_gib, takes, s_);
+  return n;
+}
+
+// ---- vision -----------------------------------------------------------------------------------------------------------
+void Engine::set_input_embeds(const std::vector<int>& rows, const bf16* emb) {
+  if (rows.size() > size_t(c_.max_rows)) qlog::fail("step", "%zu given embedding rows > %d", rows.size(), c_.max_rows);
+  if (emb && vis_ && rows.size() > size_t(vis_->stage_rows()))
+    qlog::fail("step", "%zu given embedding rows > %d staging rows", rows.size(), vis_->stage_rows());
+  vrows_ = rows, nv_ = int(rows.size()), vemb_ = emb;
+}
+
+// ---- taps (tests) -------------------------------------------------------------------------------------------------------
+void Engine::set_taps(const std::vector<int>& rows) {
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  for (int r : rows)
+    if (r < 0 || r >= c_.max_rows) qlog::fail("taps", "row %d", r);
+  tap_rows_ = rows;
+  if (rows.empty()) return;
+  if (int(rows.size()) > tap_cap_) {
+    if (d_tap_rows_) CUDA_CHECK(cudaFree(d_tap_rows_));
+    tap_cap_ = std::max<int>(int(rows.size()), 256);
+    d_tap_rows_ = dmalloc<int>(tap_cap_);
+  }
+  CUDA_CHECK(cudaMemcpy(d_tap_rows_, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice));
+}
+
+void Engine::tap(const std::string& k, const void* src, size_t row, std::vector<long> shape, int dtype, cudaStream_t s,
+                 size_t ld) {
+  const size_t n = tap_rows_.size();
+  Tap& t = taps_[k];
+  if (t.row != row || t.cap < n) {
+    if (t.d) CUDA_CHECK(cudaFree(t.d));
+    t.cap = std::max<size_t>(n, 64), t.row = row;
+    CUDA_CHECK(cudaMalloc(&t.d, t.cap * row));
+  }
+  t.shape = shape, t.dtype = dtype, t.fresh = true;
+  gather_rows(src, long(ld ? ld : row), d_tap_rows_, int(n), t.d, long(row), int(row), s);
+}
+
+std::vector<Engine::TapOut> Engine::taps() {
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  const long n = long(tap_rows_.size());
+  std::vector<TapOut> v;
+  for (auto& [name, t] : taps_) {
+    if (!t.fresh) continue;
+    std::vector<long> sh{n};
+    sh.insert(sh.end(), t.shape.begin(), t.shape.end());
+    v.push_back(TapOut{name, t.d, sh, t.dtype});
+  }
+  return v;
+}
+
+}  // namespace PLUS_NS
