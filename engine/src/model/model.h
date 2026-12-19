@@ -46,6 +46,7 @@
 #include "kernels/gemm/gemm.h"
 #include "kernels/glue/glue.h"
 #include "kernels/linear/linear.h"
+#include "kernels/lp/lp.h"
 #include "model/dfl_len.h"
 #include "model/dflash.h"
 #include "model/load.h"
@@ -163,6 +164,10 @@ class Engine {
   Caches& caches() { return *cache_; }
   const EngineCfg& cfg() const { return c_; }
   const bf16* hidden() const;  // the last step's final-norm rows [M][6656] (the head's input)
+  // the optional iface call prompt_lp (docs/iface.md §1.2; model/lp.cc on kernels/lp): the log-probabilities of the
+  // last step's rows row0 … under the head, as the step's head op runs it (every prompt step computes every row's
+  // final-norm row: no prompt_lp_next)
+  LpOut prompt_lp(int row0, const std::vector<int>& targets, int top);
   std::string plan_info(bool full) const { return info_ + (full ? "\n" + desc_ : std::string()); }
   std::string table() const { return prog_.table(); }
 
@@ -209,6 +214,7 @@ class Engine {
   std::unique_ptr<Bufs> b_;
   size_t buf_bytes_ = 0;
   float* LOG_ = nullptr;
+  std::unique_ptr<Lp> lp_;  // prompt_lp's pass (made by warm() before the pool is sized, else at its first call)
   // the drafter
   std::unique_ptr<Dflash2> dfl_;
   DflCost cost_;
