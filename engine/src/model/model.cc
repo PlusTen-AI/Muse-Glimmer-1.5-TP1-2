@@ -535,6 +535,8 @@ void Engine::warm() {
   const auto t0 = std::chrono::steady_clock::now();
   CUDA_CHECK(cudaDeviceSynchronize());
   const double m0 = mem_available_gib();
+  // prompt_lp's tile (kernels/lp: [128][this rank's vocabulary part] fp32) now, before the pool takes the room left
+  if (!lp_) lp_ = std::make_unique<Lp>(*comm_, kVocab, vocab_r_, c_.rank * vocab_r_);
   int steps = 0;
   double took[2] = {0, 0};
   std::vector<int> Bs{1};

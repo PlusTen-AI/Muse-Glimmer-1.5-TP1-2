@@ -50,7 +50,7 @@ cp serve.local.toml.example serve.local.toml   # the checkpoint's folder; two Sp
 ./stop.sh          # drains, stops the server running here (TP1 or TP2), reports that nothing is left behind
 ```
 
-**Engine: Plus 1.0.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -162,8 +162,9 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 `./start.sh --ablit` (`./start-tp1.sh --ablit`) serves the [uncensored variant](#weights): the same as `[model] ablit
 = "on"`, and the start fetches the 7 MB edit file into the checkpoint's `ablit/` when it is missing. `--set` still wins.
 
-API: `/v1/chat/completions` (streaming, thinking, tools, images, video), `/v1/completions`, `/v1/models`, `/tokenize`,
-`/detokenize`, `/version`, `/health`, `/metrics` (vLLM's names). Design and checks: [docs/design.md](docs/design.md),
+API: `/v1/chat/completions` (streaming, thinking, tools, images, video), `/v1/completions` (prompt log-probabilities:
+`echo` + `logprobs`, `prompt_logprobs`, up to 20 a position), `/v1/models`, `/tokenize`, `/detokenize`, `/version`,
+`/health`, `/metrics` (vLLM's names). Design and checks: [docs/design.md](docs/design.md),
 the model's math: [docs/model.md](docs/model.md).
 
 ## Credits
