@@ -1,0 +1,117 @@
+// Test binding for the attention family (engine/src/kernels/attn/attn.cu): every entry of attn.h on caller-owned
+// tensors (empty tensor = null pointer), both worlds (kvh 1 / 2) and both kv_dtype forms (fmt 0 bf16, 1 fp8). Caches:
+// G = a page pool [pages, page_rows, row] + a page table [slots, np] (int64 device addresses); S = a ring [slots,
+// kAttnRing, row] (rows as uint8); row = attn_row_bytes(kvh, fmt): 256·kvh (fp8) or 512·kvh (bf16) bytes.
+#include <c10/cuda/CUDAStream.h>
+#include <torch/extension.h>
+
+#include "kernels/attn/attn.h"
+#include "model/patches.h"
+
+namespace PLUS_NS {
+extern int g_attn_dec_nw;  // attn.cu: test override of P2910's warps (0: the rule)
+}
+
+namespace {
+namespace E = PLUS_NS;
+using E::bf16;
+cudaStream_t st() { return c10::cuda::getCurrentCUDAStream().stream(); }
+bool has(const torch::Tensor& t) { return t.defined() && t.numel(); }
+bf16* B(const torch::Tensor& t) { return has(t) ? reinterpret_cast<bf16*>(t.data_ptr()) : nullptr; }
+long L(const torch::Tensor& t) { return has(t) ? long(t.stride(0)) : 0; }
+uint8_t* U(const torch::Tensor& t) { return has(t) ? reinterpret_cast<uint8_t*>(t.data_ptr()) : nullptr; }
+float* F(const torch::Tensor& t) { return has(t) ? t.data_ptr<float>() : nullptr; }
+
+int g_pmax = -1;  // the rows' pmax (attn_dec_long; −1: not given — the long-context form), set by pmax()
+E::AttnRows rows_of(const torch::Tensor& pos, const torch::Tensor& slot, const torch::Tensor& seq, int est = 0) {
+  TORCH_CHECK(pos.dtype() == torch::kInt32 && slot.dtype() == torch::kInt32 && seq.dtype() == torch::kInt32);
+  E::AttnRows r;
+  r.pos = pos.data_ptr<int>(), r.slot = slot.data_ptr<int>(), r.seq = seq.data_ptr<int>();
+  r.M = int(pos.numel()), r.B = int(seq.numel()) - 1, r.est = est, r.pmax = g_pmax;
+  return r;
+}
+E::AttnKv kv_of(const torch::Tensor& table, int page_rows, const torch::Tensor& ring, int kvh, int fmt) {
+  E::AttnKv kv;
+  kv.fmt = fmt;
+  const int rb = E::attn_row_bytes(kvh, fmt);
+  if (has(table)) {
+    TORCH_CHECK(table.dtype() == torch::kInt64 && table.dim() == 2);
+    kv.pages.table = reinterpret_cast<const uint8_t* const*>(table.data_ptr());
+    kv.pages.pages = int(table.size(1)), kv.pages.page_rows = page_rows, kv.pages.row = rb;
+    kv.pages.page_bytes = (long long)page_rows * rb;
+  }
+  if (has(ring)) {
+    TORCH_CHECK(ring.dim() == 3 && ring.size(1) == E::kAttnRing && ring.size(2) == rb);
+    kv.ring = U(ring), kv.ring_stride = ring.stride(0);
+  }
+  return kv;
+}
+
+torch::Tensor inv_freq() {
+  auto t = torch::empty({E::kAttnFreqs}, torch::TensorOptions().dtype(torch::kFloat32));
+  E::attn_inv_freq(t.data_ptr<float>());
+  return t;
+}
+
+void rope(torch::Tensor pos, torch::Tensor slot, torch::Tensor seq, torch::Tensor invf, torch::Tensor cs, int kind) {
+  TORCH_CHECK(cs.dtype() == torch::kFloat32 && cs.numel() >= pos.numel() * 2 * E::kAttnFreqs);
+  E::attn_rope(rows_of(pos, slot, seq), F(invf), reinterpret_cast<float2*>(cs.data_ptr()), E::AttnKind(kind), st());
+}
+
+// q, k, v: bf16 views with row strides; qo may alias q
+void prep(torch::Tensor pos, torch::Tensor slot, torch::Tensor seq, torch::Tensor q, torch::Tensor k, torch::Tensor v,
+          bool full, int kvh, int fmt, torch::Tensor table, int page_rows, torch::Tensor ring, torch::Tensor cs,
+          torch::Tensor qo, torch::Tensor kvw, int kind) {
+  E::AttnIn in;
+  in.q = B(q), in.ldq = L(q), in.k = B(k), in.ldk = L(k), in.v = B(v), in.ldv = L(v);
+  E::AttnW w;
+  w.full = full, w.kvh = kvh;
+  E::attn_prep(rows_of(pos, slot, seq), in, w, kv_of(table, page_rows, ring, kvh, fmt),
+               has(cs) ? reinterpret_cast<const float2*>(cs.data_ptr()) : nullptr, B(qo), L(qo), U(kvw),
+               E::AttnKind(kind), st());
+}
+
+int64_t ws_bytes(int M, int kvh) { return int64_t(E::attn_ws_bytes(M, kvh)); }
+
+void core(torch::Tensor pos, torch::Tensor slot, torch::Tensor seq, int est, torch::Tensor q, torch::Tensor g, bool full,
+          int kvh, int fmt, torch::Tensor table, int page_rows, torch::Tensor ring, torch::Tensor kvw, torch::Tensor ws,
+          torch::Tensor y, int kind) {
+  E::AttnW w;
+  w.full = full, w.kvh = kvh;
+  E::attn_core(rows_of(pos, slot, seq, est), B(q), L(q), B(g), L(g), w, kv_of(table, page_rows, ring, kvh, fmt), U(kvw),
+               has(ws) ? ws.data_ptr() : nullptr, B(y), L(y), E::AttnKind(kind), st());
+}
+
+void ring_store(torch::Tensor pos, torch::Tensor slot, torch::Tensor seq, int kvh, int fmt, torch::Tensor ring,
+                torch::Tensor kvw) {
+  E::AttnW w;
+  w.kvh = kvh;
+  E::attn_ring_store(rows_of(pos, slot, seq), w, kv_of({}, 0, ring, kvh, fmt), U(kvw), st());
+}
+
+// an L2 flush for cold timings: read + write a 64 MiB buffer
+torch::Tensor g_flush;
+void flush() {
+  if (!g_flush.defined()) g_flush = torch::empty({64 << 20}, torch::TensorOptions().device(torch::kCUDA).dtype(torch::kUInt8));
+  g_flush.add_(1);
+}
+void patch(std::string name, bool on) { E::patch::set(name, on); }
+void dec_nw(int nw) { E::g_attn_dec_nw = nw; }
+void pmax(int p) { g_pmax = p; }
+}  // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("inv_freq", &inv_freq);
+  m.def("rope", &rope);
+  m.def("prep", &prep);
+  m.def("ws_bytes", &ws_bytes);
+  m.def("core", &core);
+  m.def("ring_store", &ring_store);
+  m.def("flush", &flush);
+  m.def("patch", &patch);
+  m.def("dec_nw", &dec_nw);
+  m.def("pmax", &pmax);
+  m.attr("DEC_LONG_BF16_W2") = E::kAttnDecLongBf16W2;
+  m.attr("RING") = E::kAttnRing;
+  m.attr("MAXCH") = E::kAttnMaxCh;
+}

@@ -1,0 +1,4 @@
+{
+ "note": "prose (RigMark prose task, Mistral 5 Nano's engine/tests/prose_prompt.json), thinking on (the template's default effort), the serving sampling; filler: --prompts' doc_long",
+ "request": "Write a thoughtful internal engineering memo of roughly 700 words. A small team must decide whether to buy more local AI hardware or improve utilisation of what it owns. Weave cost, latency, reliability, opportunity cost, and reversibility into natural prose. Make a clear recommendation, acknowledge uncertainty, and avoid lists."
+}
