@@ -11,6 +11,8 @@
 
 namespace PLUS_NS {
 extern int g_attn_dec_nw;  // attn.cu: test override of P2910's warps (0: the rule)
+extern int g_attn_dec_cl;  // attn.cu: test override of P2931's cluster form (0: the rule, 1: always, −1: never)
+int attn_dec_cl_max();        // attn.cu: the cluster form's resident clusters (cudaOccupancyMaxActiveClusters)
 }
 
 namespace {
@@ -98,6 +100,8 @@ void flush() {
 }
 void patch(std::string name, bool on) { E::patch::set(name, on); }
 void dec_nw(int nw) { E::g_attn_dec_nw = nw; }
+void dec_cl(int cl) { E::g_attn_dec_cl = cl; }
+int cl_max() { return E::attn_dec_cl_max(); }
 void pmax(int p) { g_pmax = p; }
 }  // namespace
 
@@ -111,6 +115,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("flush", &flush);
   m.def("patch", &patch);
   m.def("dec_nw", &dec_nw);
+  m.def("dec_cl", &dec_cl);
+  m.def("cl_max", &cl_max);
   m.def("pmax", &pmax);
   m.attr("DEC_LONG_BF16_W2") = E::kAttnDecLongBf16W2;
   m.attr("RING") = E::kAttnRing;

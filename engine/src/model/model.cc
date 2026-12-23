@@ -36,6 +36,7 @@
 #include "core/log.h"
 #include "core/mem.h"
 #include "core/stage.h"
+#include "kernels/gemm/mx8pf.h"
 #include "kernels/misc/misc.h"
 #include "model/layer.h"
 #include "model/patches.h"
@@ -187,7 +188,7 @@ Engine::~Engine() {
   if (b_) {
     Bufs& b = *b_;
     for (void* p : {(void*)b.CS, (void*)b.E, (void*)b.H, (void*)b.X, (void*)b.QKVG, (void*)b.Y, (void*)b.PART,
-                    (void*)b.FQ, (void*)b.FQS, (void*)b.HQ, (void*)b.HS, (void*)b.Z, (void*)b.TAP, (void*)b.HR,
+                    (void*)b.FQ, (void*)b.FQS, (void*)b.XQ, (void*)b.XQS, (void*)b.HQ, (void*)b.HS, (void*)b.Z, (void*)b.TAP, (void*)b.HR,
                     (void*)b.LOGP, (void*)b.LOG})
       if (p) cudaFree(p);
   }
@@ -209,6 +210,8 @@ void Engine::alloc_buffers() {
   mk(b.CS, R * kAttnFreqs), mk(b.E, R * H), mk(b.H, R * H), mk(b.X, R * H), mk(b.QKVG, R * qkvg_);
   mk(b.Y, R * qcols_), mk(b.PART, R * H), mk(b.FQ, R * kFq), mk(b.FQS, R * kFqs);
   mk(b.HQ, R * (ffn_r_ / 2)), mk(b.HS, R * (ffn_r_ / 16)), mk(b.Z, R * H);
+  b.XQ = b.XQS = nullptr;
+  if (patch::on(patch::proj_mx8)) mk(b.XQ, R * H), mk(b.XQS, R * (H / 32));  // P4734 (qkvg's k = H ≥ o's k)
   if (dfl_) mk(b.TAP, R * kTapsW);
   mk(b.HR, LR * H);
   if (c_.world > 1) mk(b.LOGP, LR * vocab_r_);  // (world 1: the head writes LOG itself)
@@ -297,6 +300,10 @@ std::vector<int> Engine::spec_lengths(const std::vector<SpecSeq*>& q) const {
 }
 
 // ---- the step ---------------------------------------------------------------------------------------------------
+int Engine::mx8_rows() const {
+  return !patch::on(patch::proj_mx8) ? 1 << 30 : patch::on(patch::proj_mx8_small) ? kMx8PfSmallRows : kMx8PfMinRows;
+}
+
 const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                           const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows, bool prefill,
                           bool verify) {
@@ -338,6 +345,10 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   if (int(lr.size()) > c_.logit_rows) qlog::fail("step", "%zu logit rows > %d", lr.size(), c_.logit_rows);
   cache_->reserve(slot, end, s_);  // (KvFull before anything changed)
   M_ = M, B_ = B, R_ = int(lr.size()), prefill_ = prefill, verify_ = verify;
+  // P4735 qkvg_inq (with P4734's copies): a prompt step of ≥ mx8_rows() rows, no taps (they read x as bf16) — the
+  // FFN boundaries hand layers 1 … 51 their q ‖ k ‖ v ‖ gate activation as MXFP8 in X's rows (layer.cc)
+  xq_ = prefill && M >= mx8_rows() && tap_rows_.empty() && b_->XQ && !W_.L.empty() && W_.L[0].qkvg8.w &&
+        patch::on(patch::qkvg_inq);
   pmax_ = int(*std::max_element(end.begin(), end.end()) - 1);
   // the drafter's context rows: a decode-kind step's every row (one piece); a prefill-kind step's last ring_rows()
   // rows of each sequence (a piece each)
@@ -414,8 +425,10 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   chk_begin(s_);
   const auto& P = prog_.plan(M, pm);
   if (graph) {
-    // (+ attention's long-context bit: the G layers' decode form follows the step's largest position — glim-u2)
-    prog_.run(P, &graphs_, {long(prefill), M, B, R_, long(attn_dec_long(pmax_, kvh_, c_.kv_fmt))},
+    // (+ attention's long-context bit: the G layers' decode form follows the step's largest position — glim-u2; and
+    // P2931's halves from kAttnSplitPos — glspeed4)
+    prog_.run(P, &graphs_, {long(prefill), M, B, R_, long(attn_dec_long(pmax_, kvh_, c_.kv_fmt)),
+                            long(attn_dec_split(pmax_, kvh_))},
               patch::on(patch::graph_cache) ? size_t(c_.graph_cap) : size_t(32));
   } else {
     prog_.exec(P);

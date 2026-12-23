@@ -9,7 +9,8 @@
 // A program layer = a decoder layer (52). Kinds: S / G (the attention's cache: ring / positional rows) × the drafter's
 // tap index (layers 1 / 13 / 25 / 37 / 49 write h into TAP at their FFN boundary) × last (layer 51: its boundary's next
 // norm is the final norm — x = the head's input). Ops a layer:
-//   attn.qkvg  (heads)   q ‖ k ‖ v ‖ gate of x: W4A16 (decode-kind), MXFP8 (prefill-kind: lin_forward_mx8)
+//   attn.qkvg  (heads)   q ‖ k ‖ v ‖ gate of x: W4A16 (decode-kind), MXFP8 (prefill-kind: lin_forward_mx8; P4734
+//                        mx8pf_forward from 513 rows, P4736 below too — the same bits)
 //   attn.core  (heads, causal)  kernels/attn prep (qk-norm, RoPE on S, the KV row) + core (window / global, σ(gate))
 //              + (prefill-kind S) the ring store — one op: kvw (the chunk's own S rows) is its private workspace
 //   attn.o     (cols)    o_proj (as attn.qkvg: W4A16 | MXFP8) → bf16 all-reduce of PART (world 2)
@@ -18,7 +19,9 @@
 //   ffn.gu     (heads)   x → NVFP4 (gate ‖ up's G; P4733: already) → gate ‖ up W4A4, SwiGLU quantized for down in the
 //                        epilogue
 //   ffn.down   (cols)    down W4A4 → bf16 all-reduce of Z (world 2)
-//   ffn.out    (rep, SP) post-FFN norm + h + the next input_layernorm (last: the final norm) → x (+ the tap)
+//   ffn.out    (rep, SP) post-FFN norm + h + the next input_layernorm (last: the final norm) → x (+ the tap); P4735
+//                        qkvg_inq (prompt steps of ≥ 513 rows — P4736: any —, not last): x written into X's rows as the next attn.qkvg's
+//                        MXFP8 activation (glue post_add_norm_mx8: mx8pf_act's bytes), which reads it there (mx8pf_gemm)
 // pre: attn.rope (the step's RoPE table) · embed (this rank's vocabulary rows → bf16 all-reduce; media rows) · embed.out
 // (embed_norm, media rows as they are, layer 0's input_layernorm). post: draft.ctx (the drafter's context rows from the
 // taps; the prompt chunk's last ring rows a sequence) · head (the logit rows of x → lm_head → soft cap → all-gather).
@@ -27,6 +30,7 @@
 #include <algorithm>
 
 #include "core/log.h"
+#include "kernels/gemm/mx8pf.h"
 #include "kernels/glue/glue.h"
 #include "kernels/misc/misc.h"
 #include "kernels/vision/tower.h"
@@ -112,6 +116,15 @@ void Engine::build_program() {
     o.coll.kind = PColl::kAllReduce, o.coll.buf = buf, o.coll.window = window;
   };
   auto tl = [](const PCtx& c, const char* k) { return "L" + std::to_string(c.layer) + "." + k; };
+  // prompt rows' projections (muse-inference's MXFP8 route, --nvfp4-attn-act mxfp8_prefill): P4734 proj_mx8 from
+  // kMx8PfMinRows rows when the load made its copies (mx8pf.h: lin_forward_mx8's bits), else lin_forward_mx8
+  auto mx8 = [this](const Lin& L, const GemmLin& G, const bf16* x, bf16* y, int M, cudaStream_t s) {
+    Bufs& b = *b_;
+    if (G.w && b.XQ && M >= mx8_rows())
+      mx8pf_forward(G, x, L.k, y, L.n, M, b.XQ, b.XQS, gws_, s);
+    else
+      lin_forward_mx8(L, x, y, M, s);
+  };
 
   // ---- attention
   POp qkvg = op("attn.qkvg", {b.bX}, {b.bQKVG}, Rows::kHeads);
@@ -119,8 +132,14 @@ void Engine::build_program() {
     Bufs& b = *b_;
     if (tapping(c)) tap(tl(c, "a"), b.X, H * 2, {H}, 0, c.s);
     // prefill-kind steps: muse-inference's MXFP8 route (--nvfp4-attn-act mxfp8_prefill); decode-kind: W4A16
-    if (prefill_) lin_forward_mx8(LW(c).qkvg, R0(c, b.X, H), R0(c, b.QKVG, qkvg_), c.n, c.s);
-    else lin_forward(LW(c).qkvg, R0(c, b.X, H), R0(c, b.QKVG, qkvg_), c.n, c.s);
+    if (prefill_ && xq_ && c.layer > 0) {  // P4735: the previous FFN boundary wrote X's rows as this MXFP8 activation
+      const uint8_t* q = reinterpret_cast<const uint8_t*>(R0(c, b.X, H));
+      mx8pf_gemm(LW(c).qkvg8, q, H * 2, q + H, H * 2 / 4, R0(c, b.QKVG, qkvg_), qkvg_, c.n, gws_, c.s);
+    } else if (prefill_) {
+      mx8(LW(c).qkvg, LW(c).qkvg8, R0(c, b.X, H), R0(c, b.QKVG, qkvg_), c.n, c.s);
+    } else {
+      lin_forward(LW(c).qkvg, R0(c, b.X, H), R0(c, b.QKVG, qkvg_), c.n, c.s);
+    }
   };
   qkvg.weights = [this](int L, std::vector<L2Range>& v) { lw(W_.L[L].qkvg, v); };
   auto core = [&](bool glob) {
@@ -151,7 +170,7 @@ void Engine::build_program() {
   POp wo = op("attn.o", {b.bY}, {b.bPART}, Rows::kCols);
   wo.run = [=](const PCtx& c) {
     Bufs& b = *b_;
-    if (prefill_) lin_forward_mx8(LW(c).o, R0(c, b.Y, qcols_), R0(c, b.PART, H), c.n, c.s);  // (as attn.qkvg)
+    if (prefill_) mx8(LW(c).o, LW(c).o8, R0(c, b.Y, qcols_), R0(c, b.PART, H), c.n, c.s);  // (as attn.qkvg)
     else lin_forward(LW(c).o, R0(c, b.Y, qcols_), R0(c, b.PART, H), c.n, c.s);
   };
   wo.weights = [this](int L, std::vector<L2Range>& v) { lw(W_.L[L].o, v); };
@@ -209,8 +228,14 @@ void Engine::build_program() {
       const float* wn = last ? W_.norm : W_.L[c.layer + 1].n_in;
       if (tapping(c)) tap(tl(c, "z"), b.Z, H * 2, {H}, 0, c.s);
       bf16* tp = tap_i >= 0 ? b.TAP + size_t(tap_i) * H + size_t(c.r0) * kTapsW : nullptr;
-      post_add_norm(R0(c, b.Z, H), H, w.n_pff, R0(c, b.H, H), H, wn, R0(c, b.X, H), H, tp, kTapsW, c.n, !prefill_, c.s,
-                    w.ab_pff, w.ab_s_pff);  // ([model] ablit: down_proj's edit; null when off)
+      if (xq_ && !last) {  // P4735: x as the next q ‖ k ‖ v ‖ gate's MXFP8 activation in X's rows (e4m3 6656 · ue8m0 208)
+        uint8_t* q = reinterpret_cast<uint8_t*>(R0(c, b.X, H));
+        post_add_norm_mx8(R0(c, b.Z, H), H, w.n_pff, R0(c, b.H, H), H, wn, tp, kTapsW, q, H * 2, q + H, H * 2, c.n,
+                          !prefill_, c.s, w.ab_pff, w.ab_s_pff);
+      } else {
+        post_add_norm(R0(c, b.Z, H), H, w.n_pff, R0(c, b.H, H), H, wn, R0(c, b.X, H), H, tp, kTapsW, c.n, !prefill_, c.s,
+                      w.ab_pff, w.ab_s_pff);  // ([model] ablit: down_proj's edit; null when off)
+      }
       if (tapping(c)) {
         tap(tl(c, "h"), b.H, H * 2, {H}, 0, c.s);
         if (last) tap("hN", b.X, H * 2, {H}, 0, c.s);

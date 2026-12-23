@@ -128,6 +128,18 @@ class Engine {
   bool ckpt_on() const { return cache_->ckpt_on(); }
   void ckpt_init(int n) { cache_->ckpt_init(n, s_); }
   bool ckpt_save(int slot, int id) { return cache_->ckpt_save(slot, id, hist_.at(slot), s_); }
+  // server.checkpoint_last (the binding's ckpt_save_at): right after a prompt's last step that read past q, the slot's
+  // state at q — the rings' rows a later step from q reads are the ones a step ending at q leaves (each ring keeps
+  // kAttnRing − kAttnWindow = 64 rows beyond its window, the drafter's more: a row past q lands in the slot of position
+  // q − ring rows, outside every later window). More rows past q than that: false, the buffer emptied
+  bool ckpt_save_at(int slot, int id, long q) {
+    const long h = hist_.at(slot);
+    if (q < 1 || q > h || h - q > kAttnRing - kAttnWindow) {
+      cache_->ckpt_drop(id);
+      return false;
+    }
+    return cache_->ckpt_save(slot, id, q, s_);
+  }
   long ckpt_restore(int slot, int id);
   long ckpt_share(int dst, int id);
   void ckpt_drop(int id) { cache_->ckpt_drop(id); }
@@ -232,6 +244,10 @@ class Engine {
   int M_ = 0, B_ = 0, R_ = 0;
   int pmax_ = 0;  // the step's largest position (attention's long-context decode form: attn_dec_long)
   bool prefill_ = false, verify_ = false;
+  // P4734 proj_mx8's rows (mx8pf.h): a prompt step's projections take the MXFP8 copies from this many rows (P4736
+  // proj_mx8_small: kMx8PfSmallRows, else kMx8PfMinRows; P4734 off: never)
+  int mx8_rows() const;
+  bool xq_ = false;  // P4735 qkvg_inq: this prompt step's FFN boundaries write X's rows as the next q ‖ k ‖ v ‖ gate's MXFP8
   std::vector<int> lmax_;
   struct Seg {  // the ctx op's pieces: taps rows [row, row + n) with meta rows [meta, meta + n)
     int row, meta, n;

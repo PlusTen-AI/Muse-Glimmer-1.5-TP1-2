@@ -7,6 +7,10 @@
 // launches, P2900 / P2902 / P2910) and Inkling's (kv_dtype as a run-time form, the gate in the policy's out step and
 // fold, the fold's PRE form). P2928 sets the library's decode item order (core.cuh pv 64), P2929 runs
 // the 8-warp G-layer decode-kind core as the library's decode turns kernel (kernels/gqa/dec_turns.cuh) — glim-u2 12-19.
+// P4738 runs the G layers' prefill-kind core as kernels/attn/pf_g2.cuh (the turns kernel, one 64-step stream a turn).
+// P2931 gives the G layers' decode-kind chunks at kvh 1 (TP2's rank) the library's halves (core.cuh kDecSplit: each
+// chunk two halves merged — the policy GlimGqa<1, true>), a 1-sequence step of ≤ 8 rows on the decode turns kernel's
+// cluster form (dec_turns.cuh CL 2: a chunk's halves on a cluster's two CTAs) — glspeed4 12-23.
 #include "kernels/attn/attn.h"
 
 #include <algorithm>
@@ -19,12 +23,14 @@
 #include "kernels/gqa/core.cuh"
 #include "kernels/gqa/dec_turns.cuh"
 #include "kernels/gqa/pf_turns.cuh"
+#include "kernels/attn/pf_g2.cuh"
 #include "kernels/misc/p380_pdl.cuh"
 #include "model/patches.h"
 
 namespace PLUS_NS {
 
 int g_attn_dec_nw = 0;  // test override of P2910's warps (0: the rule; tests/bind/attn.cpp only)
+int g_attn_dec_cl = 0;  // test override of P2931's cluster form (0: the rule, 1: every step, −1: never)
 
 namespace {
 
@@ -176,6 +182,7 @@ struct CoreArgs {
   const uint8_t* kvw;
   int local;
   float *po, *pml;  // decode-kind partials: o [kAttnMaxCh][M][QH][128], (m, l) [kAttnMaxCh][M][QH][2]
+  float* px;        // P2931: the halves' stash / exchange rows (after pml; core.cuh dec_x_bytes)
   bf16* y;
   int pv;  // patch bits: 1 P2900 attn_dec_pre, 8 P2902 attn_kv_addr, 16 P2912 attn_pf_lean (the turns kernel),
           // 64 P2928 attn_dec_rowin (the decode item order)
@@ -188,10 +195,12 @@ struct CoreArgs {
 // (Ergo's sliding layers), NVFP4 converted to bf16 rows after the tile's barrier (Inkling's INT4 record form, muse's
 // exact read-back: dev.cuh nv4_group); stages 2 prefill-kind, 3 decode-kind (Ergo's); no L2 prefetch ahead of the
 // ring (Ergo's)
-template <int KVH>
+// SPL (P2931, G layers at kvh 1): decode-kind chunks as the library's two halves (kDecSplit 2)
+template <int KVH, bool SPL = false>
 struct GlimGqa {
   using Args = CoreArgs;
   static constexpr int kG = kAttnGqa, kKvH = KVH, kTile = kAttnTile, kMaxCh = kAttnMaxCh;
+  static constexpr int kDecSplit = SPL ? 2 : 0, kDecSplitMin = kAttnSplitUnits;
   static constexpr int kWindow = kAttnWindow, kRing = kAttnRing;
   static constexpr bool kLocalBf16 = false, kRel = false;
   static constexpr int kDRel = 0, kRelExtent = 0, kDecPf = 0;
@@ -241,18 +250,37 @@ struct GlimGqa {
 using gqa::num_sms;
 static_assert(int(kAttnKvBf16) == gqa::kFmtBf16 && int(kAttnKvNvfp4) == gqa::kFmtNvfp4, "AttnKvFmt = the library's row codes");
 
+template <class Pol, int KVH, int KF>
+void dec_kvh(const AttnRows& rows, CoreArgs& a, bool full, cudaStream_t s);
+
 template <int KVH, int KF>
 void core_kvh(const AttnRows& rows, CoreArgs& a, bool full, AttnKind kind, cudaStream_t s) {
   using Pol = GlimGqa<KVH>;
-  constexpr int QH = attn_qheads(KVH);
   const int M = rows.M, B = rows.B;
   if (kind == kAttnPrefill) {
     const int grid = ((kAttnGqa * M + 127) / 128 + B) * KVH;
     a.pv |= patch::on(patch::attn_pf_lean) ? 16 : 0;  // P2912 (in P2911's kernel)
-    if (patch::on(patch::attn_pf_pvqk)) gqa::pft::launch_turns<Pol, KF>(a, grid, s);  // P2911
+    // P4738 attn_pf_g2 (G layers): the turns kernel with each turn one stream of 64 steps, fragments PD steps ahead —
+    // PD 3 at kvh 1, 1 at kvh 2 (test_attn --pf-g2, B 12-23: the faster of 1 / 2 / 3 at each world)
+    if (full && patch::on(patch::attn_pf_pvqk) && patch::on(patch::attn_pf_g2))
+      gqa::pfg2::launch<Pol, KF, KVH == 1 ? 3 : 1>(a, grid, s);
+    else if (patch::on(patch::attn_pf_pvqk)) gqa::pft::launch_turns<Pol, KF>(a, grid, s);  // P2911
     else gqa::launch_core<Pol, 8, 64, KF, true, false>(a, grid, s);
     return;
   }
+  // P2931 attn_dec_split: the G layers' decode-kind chunks at kvh 1 of ≥ kAttnSplitUnits units as two halves, on the
+  // steps whose largest position reaches kAttnSplitPos (shorter steps: no chunk that long — the base policy and
+  // kernels); TP1's two KV heads give a 1-sequence step its 48 CTAs already: no halves there
+  if constexpr (KVH == 1) {
+    if (full && attn_dec_split(rows.pmax, KVH)) return dec_kvh<GlimGqa<1, true>, KVH, KF>(rows, a, full, s);
+  }
+  dec_kvh<Pol, KVH, KF>(rows, a, full, s);
+}
+
+template <class Pol, int KVH, int KF>
+void dec_kvh(const AttnRows& rows, CoreArgs& a, bool full, cudaStream_t s) {
+  constexpr int QH = attn_qheads(KVH);
+  const int M = rows.M, B = rows.B;
   const bool pdl = p380::on(M), pre = pdl && patch::on(patch::attn_dec_pre);
   // P2910 attn_dec_tile: the row tile from the step's rows a sequence (⌈M / B⌉, or rows.est when B is padded) — a row
   // is 16 (token, head) rows = one warp: ≤ 4 → 4 warps, 5 → 5, more → 8 (1 CTA an SM); S layers keep 4
@@ -266,6 +294,13 @@ void core_kvh(const AttnRows& rows, CoreArgs& a, bool full, AttnKind kind, cudaS
   // (P2928 / P2929 / P2930: attn_dec_long — bf16 KV at kvh 1 from the step's largest position 64K, else every step)
   const bool lng = full && attn_dec_long(rows.pmax, KVH, KF == gqa::kFmtNvfp4 ? kAttnKvNvfp4 : kAttnKvBf16);
   if (lng && patch::on(patch::attn_dec_rowin)) a.pv |= 64;
+  // P2931's cluster form (with P2929): a 1-sequence step of ≤ 8 rows (one 8-warp row tile: ≤ 24 chunks, 24 CTAs of
+  // 48 SMs) — each chunk's halves on a cluster's two CTAs, whatever the context or P2910's warps (the same partials
+  // as every other form); NVFP4 rows two tiles a turn with P2930
+  bool cl = false;
+  if constexpr (gqa::split_of<Pol>::v != 0) {
+    cl = (g_attn_dec_cl ? g_attn_dec_cl > 0 : B == 1 && M <= 8) && patch::on(patch::attn_dec_turns);
+  }
   auto go = [&](auto w) {
     constexpr int NW = decltype(w)::value;
     pdl ? gqa::launch_core<Pol, NW, 32, KF, false, true>(a, grid, s)
@@ -275,7 +310,17 @@ void core_kvh(const AttnRows& rows, CoreArgs& a, bool full, AttnKind kind, cudaS
   // P2930 attn_dec_pair: two 32-key tiles a turn — converted rows only (compute-bound: e4m3 rows 5–11 % at 128K / 1M,
   // node C 12-19; NVFP4 rows, fewer bytes still: estimate, not measured yet; bf16 rows are at the bytes floor already
   // and lost 0–5 % with it)
-  if (lng && nw == 8 && patch::on(patch::attn_dec_turns)) {
+  if (cl) {
+    if constexpr (gqa::split_of<Pol>::v != 0) {
+      // clusters: as many as the step's jobs can use (≥ its jobs: every row tile × 24 chunks), one an SM pair at most
+      const long jobs = long((kAttnGqa * M + 127) / 128 + B) * KVH * kAttnMaxCh;
+      const int g2 = 2 * int(std::min<long>(jobs, num_sms() / 2));  // (≤ dec_x_bytes' clusters)
+      if (KF == gqa::kFmtNvfp4 && patch::on(patch::attn_dec_pair))
+        pdl ? gqa::dtn::launch<Pol, KF, true, 2, 2>(a, g2, s) : gqa::dtn::launch<Pol, KF, false, 2, 2>(a, g2, s);
+      else
+        pdl ? gqa::dtn::launch<Pol, KF, true, 1, 2>(a, g2, s) : gqa::dtn::launch<Pol, KF, false, 1, 2>(a, g2, s);
+    }
+  } else if (lng && nw == 8 && patch::on(patch::attn_dec_turns)) {
     if (KF == gqa::kFmtNvfp4 && patch::on(patch::attn_dec_pair))
       pdl ? gqa::dtn::launch<Pol, KF, true, 2>(a, grid, s) : gqa::dtn::launch<Pol, KF, false, 2>(a, grid, s);
     else
@@ -337,8 +382,18 @@ void attn_prep(const AttnRows& rows, const AttnIn& in, const AttnW& w, const Att
 
 int attn_dec_warps(int est) { return !patch::on(patch::attn_dec_tile) || est <= 4 ? 4 : est <= 5 ? 5 : 8; }
 
+bool attn_dec_split(int pmax, int kvh) {
+  return kvh == 1 && patch::on(patch::attn_dec_split) && (pmax < 0 || pmax >= kAttnSplitPos);
+}
+
+// P2931's rows beyond the partials: launches of ≤ 2·SMs CTAs of ≤ 160 threads (core_k 4 / 5 warps) or SMs of 256, the
+// cluster form ≤ SMs / 2 clusters
+static size_t attn_x_bytes() { return gqa::dec_x_bytes(2 * num_sms() * 160, num_sms() / 2); }
+
+int attn_dec_cl_max() { return gqa::dtn::max_clusters<GlimGqa<1, true>, gqa::kFmtNvfp4, 2>(); }
+
 size_t attn_ws_bytes(int M, int kvh) {
-  return size_t(kAttnMaxCh) * M * attn_qheads(kvh) * (kAttnHd + 2) * sizeof(float);
+  return size_t(kAttnMaxCh) * M * attn_qheads(kvh) * (kAttnHd + 2) * sizeof(float) + attn_x_bytes();
 }
 
 void attn_core(const AttnRows& rows, const bf16* q, long ldq, const bf16* g, long ldg, const AttnW& w, const AttnKv& kv,
@@ -351,6 +406,7 @@ void attn_core(const AttnRows& rows, const bf16* q, long ldq, const bf16* g, lon
   a.kv = kv, a.kvw = kind == kAttnPrefill && !w.full ? kvw : nullptr, a.local = !w.full, a.y = y;
   a.po = static_cast<float*>(ws);
   a.pml = a.po ? a.po + size_t(kAttnMaxCh) * M * attn_qheads(w.kvh) * kAttnHd : nullptr;
+  a.px = a.pml ? a.pml + size_t(kAttnMaxCh) * M * attn_qheads(w.kvh) * 2 : nullptr;  // (16-B aligned: 24·16·130·4·M B)
   a.pv = patch::on(patch::attn_kv_addr) ? 8 : 0;
   if (kind == kAttnPrefill && !w.full && !kvw) qlog::fail("attn", "prefill-kind S core needs kvw");
   if (kind == kAttnDec && !ws) qlog::fail("attn", "decode-kind core needs its workspace");

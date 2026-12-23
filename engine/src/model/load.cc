@@ -9,6 +9,8 @@
 
 #include "core/drafter.h"  // StFile (load_ablit's side file)
 #include "core/log.h"
+#include "kernels/gemm/mx8pf.h"
+#include "model/patches.h"
 
 namespace PLUS_NS {
 
@@ -236,6 +238,11 @@ ModelW load_model(const Weights& W) {
     if (B.qkvg.n != 2 * qr + 2 * kvr || B.qkvg.k != kHidden || B.o.n != kHidden || B.o.k != qr)
       qlog::fail("load", "%s: attention shapes q‖k‖v‖gate %d×%d, o %d×%d (world %d)", a.c_str(), B.qkvg.n, B.qkvg.k,
                  B.o.n, B.o.k, world);
+    if (patch::on(patch::proj_mx8)) {  // P4734: the MXFP8 copies of the prompt rows' projections (same bytes as
+                                       // lin_forward_mx8's conversion)
+      B.qkvg8 = mx8pf_pack(B.qkvg, 0), B.o8 = mx8pf_pack(B.o, 0);
+      ld.bytes += (size_t(B.qkvg8.npad) * B.qkvg8.k + size_t(B.o8.npad) * B.o8.k) * 33 / 32;
+    }
     B.gu = ld.a4({p + "mlp.gate_proj", p + "mlp.up_proj"}, 1);
     B.down = ld.a4({p + "mlp.down_proj"}, 0);
     if (B.gu.n != 2 * fr || B.gu.k != kHidden || B.down.n != kHidden || B.down.k != fr)
@@ -310,6 +317,7 @@ void free_model(ModelW& M) {
     for (float* p : {B.n_in, B.n_pa, B.n_pf, B.n_pff})
       if (p) cudaFree(p);
     lin_free(B.qkvg), lin_free(B.o);
+    gemm_free(B.qkvg8), gemm_free(B.o8);
     gemm_free(B.gu), gemm_free(B.down);
   }
   M.L.clear();

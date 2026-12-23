@@ -7,10 +7,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 #include "core/log.h"
 #include "kernels/expert/fmt_nvfp4_a4.cuh"  // block_scale(_div) / e2m1x2: gemm_act_quant_nv4's (P4733)
 #include "kernels/gemm/gemm_prim.cuh"
+#include "kernels/linear/linear_mx8.cuh"  // mx8::ceil_log2 / pow2neg / e4m3x4: mx8pf_act's (P4735)
 #include "kernels/misc/p380_pdl.cuh"
 
 namespace PLUS_NS {
@@ -174,6 +176,55 @@ __global__ void __launch_bounds__(NT) bndq_k(const bf16* a, long lda, const floa
   }
 }
 
+// P4735: bnd_k's arithmetic, then x (as stored: bf16) to the next q ‖ k ‖ v ‖ gate's MXFP8 activation — mx8pf_act's
+// bytes (linear_mx8.cuh mx8::xload / xput): thread t's 8 columns of half p (c = 3328·p + 8·t + j) are k 8·(t & 3) … +7 of
+// the 32-column block 104·p + t / 4; the block's amax over its 4 threads by two shuffles (fmaxf: exact in any order, a
+// NaN counts 0 as in xload), e = ceil_log2(fl(amax / 448)), each thread its 8 bytes e4m3(x · 2^-e) as word t & 3 of the
+// block (k 6, 4, 2, 0, 7, 5, 3, 1 of its 8: xput's slot order), the first one the ue8m0 byte. AB: bnd_k's ablit edit
+template <bool PDL, bool AB>
+__global__ void __launch_bounds__(NT) bndm_k(const bf16* a, long lda, const float* w_post, bf16* h, long ldh,
+                                             const float* w_next, bf16* tap, long ldt, uint8_t* q, long ldq,
+                                             uint8_t* qs, long ldqs, const float* ab_v, float ab_s) {
+  if constexpr (PDL) p380::enter();
+  __shared__ float red[NWARP];
+  const int m = blockIdx.x, t = threadIdx.x;
+  float av[16], hv[16], wp[16];
+  load16(a + m * lda, t, av);
+  if constexpr (AB) ab_edit(av, ab_v, ab_s, t, red);
+  const float ra = row_rstd(av, kGluePostEps, red);
+  loadw(w_post, t, wp);
+  load16(h + m * ldh, t, hv);
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const float z = gk::bf16r(__fmul_rn(__fmul_rn(av[i], ra), wp[i]));  // (bnd_k's)
+    hv[i] = gk::bf16r(__fadd_rn(hv[i], z));
+  }
+  store16(h + m * ldh, t, hv);
+  if (tap) store16(tap + m * ldt, t, hv);
+  const float rh = row_rstd(hv, kGlueEps, red);
+  float wv[16], y[16];
+  loadw(w_next, t, wv);
+#pragma unroll
+  for (int i = 0; i < 16; ++i) y[i] = gk::bf16r(__fmul_rn(__fmul_rn(hv[i], rh), wv[i]));  // x as norm_out stores it
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    const float* v = y + 8 * p;
+    float am = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) am = fmaxf(am, fabsf(v[j]));
+    am = fmaxf(am, __shfl_xor_sync(~0u, am, 1));
+    am = fmaxf(am, __shfl_xor_sync(~0u, am, 2));
+    const int e = mx8::ceil_log2(__fdiv_rn(am, 448.f));
+    const float mm = mx8::pow2neg(e);
+    uint2 o;
+    o.x = mx8::e4m3x4(__fmul_rn(v[6], mm), __fmul_rn(v[4], mm), __fmul_rn(v[2], mm), __fmul_rn(v[0], mm));
+    o.y = mx8::e4m3x4(__fmul_rn(v[7], mm), __fmul_rn(v[5], mm), __fmul_rn(v[3], mm), __fmul_rn(v[1], mm));
+    const int blk = (HALF / 32) * p + (t >> 2);
+    *reinterpret_cast<uint2*>(q + m * ldq + 32 * blk + 8 * (t & 3)) = o;
+    if (!(t & 3)) qs[m * ldqs + blk] = uint8_t(e + 127);
+  }
+}
+
 template <bool PDL>
 __global__ void __launch_bounds__(NT) norm_k(const bf16* hin, long ldh, const float* w, bf16* x, long ldx) {
   if constexpr (PDL) p380::enter();
@@ -297,6 +348,20 @@ void post_add_norm_q(const bf16* a, long lda, const float* w_post, bf16* h, long
   else
     row_launch(bndq_k<true, false>, bndq_k<false, false>, M, dec, s, a, lda, w_post, h, ldh, w_next, x, ldx, gs, rgs,
                div, q, ldq, qs, ldqs, ab_v, ab_s);
+}
+
+void post_add_norm_mx8(const bf16* a, long lda, const float* w_post, bf16* h, long ldh, const float* w_next, bf16* tap,
+                       long ldt, uint8_t* q, long ldq, uint8_t* qs, long ldqs, int M, bool dec, cudaStream_t s,
+                       const float* ab_v, float ab_s) {
+  if (M <= 0) return;
+  if (ldq % 8 || ldq < H || ldqs < H / 32 || reinterpret_cast<uintptr_t>(q) % 8)
+    qlog::fail("glue", "post_add_norm_mx8: ldq %ld, ldqs %ld", ldq, ldqs);
+  if (ab_v)
+    row_launch(bndm_k<true, true>, bndm_k<false, true>, M, dec, s, a, lda, w_post, h, ldh, w_next, tap, ldt, q, ldq, qs,
+               ldqs, ab_v, ab_s);
+  else
+    row_launch(bndm_k<true, false>, bndm_k<false, false>, M, dec, s, a, lda, w_post, h, ldh, w_next, tap, ldt, q, ldq,
+               qs, ldqs, ab_v, ab_s);
 }
 
 void rms_norm(const bf16* h, long ldh, const float* w, bf16* x, long ldx, int M, bool dec, cudaStream_t s) {

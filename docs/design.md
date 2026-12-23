@@ -19,7 +19,7 @@ recomputed from the stored bf16 amax as the reference's converter does (`amax = 
 | tensors | stored | how they run |
 |---|---|---|
 | FFN `gate_proj`, `up_proj`, `down_proj` (52 × 3) | NVFP4: e2m1 codes, e4m3 scales per 16, F32 global scale, F32 static `input_scale` | **NVFP4 W4A4** — the common `kernels/gemm` library (`kGemmNv4A4`): x quantized to NVFP4 by the static `gs = 1 / input_scale` with the multiplier `gs / bs` (`GemmLin::os_div`), FP4 MMA with fp32 accumulate, α = `fl(1 / gs) · pts`; gate‖up one GEMM whose epilogue takes SwiGLU on the unrounded fp32 halves (`GemmLin::glu_f32`) and writes it already quantized for down. Decode, verify and prefill alike |
-| attention `q_proj`, `k_proj`, `v_proj`, `gate_proj` (one GEMM), `o_proj` — prompt rows | NVFP4 (`W4A16_NVFP4`), no input scale | **MXFP8** — the common `kernels/linear` `lin_forward_mx8` on prefill-kind steps: activations e4m3 per 32 with a ue8m0 scale `ceil(log2(amax / 448))`, the NVFP4 weights converted to MXFP8 per 32 inside the kernel (no copy), block-scaled FP8 MMA, fp32 accumulate, one bf16 rounding |
+| attention `q_proj`, `k_proj`, `v_proj`, `gate_proj` (one GEMM), `o_proj` — prompt rows | NVFP4 (`W4A16_NVFP4`), no input scale | **MXFP8** — the common `kernels/linear` `lin_forward_mx8` on prefill-kind steps: activations e4m3 per 32 with a ue8m0 scale `ceil(log2(amax / 448))`, the NVFP4 weights converted to MXFP8 per 32 (P4734, on: once at load into a second copy — 2.13 GiB a rank at TP2, ≈ 4.3 at TP1 — and read by the format library's MXFP8 tiles; off: inside the kernel, no copy; the same operands, scales and k chain, the same bits), block-scaled FP8 MMA, fp32 accumulate, one bf16 rounding |
 | the same — generated and verify rows; `lm_head` | NVFP4 (`W4A16_NVFP4`) | **NVFP4 W4A16** — the common `kernels/linear` in its 16-bit decode form (`lin_nvfp4_muse`): weights `bf16(e2m1 · e4m3 / gs)`, bf16 activations, fp32 accumulate, the sums not scaled; decode, mid-M (P2924) and prefill paths with the same operands |
 | `embed_tokens` | NVFP4 (`W4A16_NVFP4`) | gathered and dequantized per element, `bf16(e2m1 · (e4m3 / gs))` (`kernels/glue`) |
 | norms (4 a layer, the final one, the embedding's weightless norm) | BF16 | fp32 math in a fixed order; the sandwich norms' gain `bf16(1 + w)` (both references fold the +1 into the bf16 weight) |
@@ -58,8 +58,8 @@ over the whole vocabulary, the vision tower, the drafter. The step program carri
 layer passes through, with no NCCL, no cable and no transport. Prefill lanes (P260) still split a step; the
 sequence-parallel projections (P261) need two ranks and are off. The sums a TP2 rank splits in two partials run whole
 here, so TP1 is its own engine to the last bits — deterministic and batch-invariant like TP2, held to the same
-reference gate and to its own stage hashes (`golden/golden-tp1.json`). The engine takes about 23 GiB of the node
-before its caches (measured at an 8,192-row chunk); TP1 serves 8 slots and a 72 GiB pool (`serve.model.toml`
+reference gate and to its own stage hashes (`golden/golden-tp1.json`). The engine took about 23 GiB of the node
+before its caches at 1.0.0 (measured at an 8,192-row chunk; 1.1.0's MXFP8 copy of the prompt projections adds ≈ 4.3); TP1 serves 8 slots and a 72 GiB pool (`serve.model.toml`
 `[world.1.server]`). The drafter's verify lengths use a round-cost table measured at world 1.
 
 ## The layer
@@ -132,10 +132,10 @@ output passes a weightless RMSNorm first (media rows are taken as they come from
 
 - The growing caches — the 13 global layers' K / V rows, by position — are counted by P125 `kv_pool` in 2 MiB chunks:
   1,872 B a token on each node at TP2 (one KV head a rank), 3,744 B at TP1 (NVFP4; `kv_dtype` bf16 6,656 / 13,312 B).
-  The pool is a GiB budget, served fixed at 81 / 72 GiB (`serve.model.toml` `[world.N.server]`, 1.0.x's measurement at
-  `memory_free_gib 20`; the window and drafter rings come out of it too, so the memory left after start is unchanged by
-  the KV form) so every node gets the same pool, shared by the 16 (TP1 8) slots — ≈ 44.1M tokens at TP2 and ≈ 19.4M at
-  TP1 (measured at the 1.1.0 start). A request is placed when the pool holds its prompt and its
+  The pool is a GiB budget, at most 81 / 72 GiB (`serve.model.toml` `[world.N.server]`; the start also keeps
+  `memory_free_gib 20` free, and the window and drafter rings come out of the pool too, so the memory left after start
+  is unchanged by the KV form) so every node gets the same pool, shared by the 16 (TP1 8) slots — 80.0 GiB ≈ 43.6M
+  tokens at TP2 and 70.3 GiB ≈ 19.0M at TP1 (measured at the 1.1.0 start, with P4734's weight copy loaded). A request is placed when the pool holds its prompt and its
   output reservation.
 - What only moves forward has a fixed size, mapped at a slot's first step: the 39 window layers' bf16 rings (2,048 + 64
   rows: 40.2 MiB a slot a rank at TP2, 80.4 at TP1) and the drafter's five bf16 rings (2,048 + 16 + 64 rows: 21.3 /
@@ -185,8 +185,8 @@ copy rounds of up to 64 tokens — the same tokens.
 
 | family | what |
 |---|---|
-| `attn` | the attention of both layer kinds on the common `kernels/gqa` library: the step's RoPE table, prep (qk-norm, q × 3.87, RoPE, the KV row — window bf16, global NVFP4 by muse's quantizer or bf16 — into the ring or the pages), the core (window and global, decode and prefill kinds: P2900 / P2902 / P2910, the decode turns P2928–P2930, the prefill turns P2911 / P2912), the fold with the sigmoid gate |
-| `gemm` | this model's build of the common format GEMM library: NVFP4 W4A4 for the FFN (decode, the dec route past 128 rows P2923, the prefill tiles P2920–P2922) and MXFP8 W8A8 for the tower (P2941 at k ≥ 4096) |
+| `attn` | the attention of both layer kinds on the common `kernels/gqa` library: the step's RoPE table, prep (qk-norm, q × 3.87, RoPE, the KV row — window bf16, global NVFP4 by muse's quantizer or bf16 — into the ring or the pages), the core (window and global, decode and prefill kinds: P2900 / P2902 / P2910, the decode turns P2928–P2930, the prefill turns P2911 / P2912, the global layers' prefill stream P4738), the key split of a long decode chunk (P2931, TP2), the fold with the sigmoid gate |
+| `gemm` | this model's build of the common format GEMM library: NVFP4 W4A4 for the FFN (decode, the dec route past 128 rows P2923, the prefill tiles P2920–P2922), MXFP8 W8A8 for the tower (P2941 at k ≥ 4096) and for the prompt rows' attention projections (`mx8pf`: P4734 the load-time MXFP8 copy and the row kernel quantizing the activation once a call, P4735 the FFN boundary writing the next layer's q‖k‖v‖gate input, P4736 the same for prompts under 513 rows) |
 | `glue` | the NVFP4 embedding, the weightless embedding norm, the sandwich boundary (with P4733 the FFN's NVFP4 input by the quotient multiplier), the logit scale and soft cap |
 | `vision` | the tower's ops: patch embedding, position lookup, 2D rope (P2938), LayerNorm into MXFP8 (P2936), fc1 W4A16 (P2935 / P2937), pixel shuffle, video pooling, adapter; attention in the common `kernels/vision` vit at head dim 96 (P2934, P2939, P2940) |
 | common `linear`, `dsk`, `sample`, `comm`, `misc` | bf16 / NVFP4 linears (the 16-bit decode form, mid-M P2924, the MXFP8 prefill GEMM `lin_forward_mx8`), the DFlash-2 drafter library (`Config::muse_round`), sampling and `spec_accept` (P016), the RDMA collectives, decode PDL and small glue |
@@ -199,8 +199,9 @@ stays; a patch adds a variant and has an off switch: `[patches] name = false` in
 against its base kernel bit for bit in its unit test, and the whole default set against recorded stage hashes
 ([patch_check.py](../engine/tests/patch_check.py), `golden/`). Patches that change only the drafts or how many are
 verified keep the output distribution. Patch numbers are one list across the plus engines (common 1–999, formats
-1000s, blocks 2000s, drafters 3000s, model-only 4000s); this engine's own are its blocks' (P2920–P2924, P2928–P2930,
-P2934–P2941), the drafter's P3301 and P3340, and the model-only P4730.
+1000s, blocks 2000s, drafters 3000s, model-only 4000s); this engine's own are its blocks' (P2920–P2924, P2928–P2931,
+P2934–P2941), the drafter's P3301 and P3340, and the model-only P4730, P4733–P4736 and P4738; P900 (the tune table)
+picks the same-bits tiles of the W4A16 mid-M linears from this model's table.
 
 ## Communication
 

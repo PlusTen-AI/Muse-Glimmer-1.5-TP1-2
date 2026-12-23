@@ -19,6 +19,8 @@ struct Engine::Bufs {
   bf16* PART;            // o_proj's output 13 KiB (a partial, then its all-reduce)
   uint8_t *FQ, *FQS;     // x's NVFP4 bytes for gate ‖ up: codes 3328 · ue4m3 scales 416 (P4733: written by attn.out)
   uint8_t *HQ, *HS;      // the SwiGLU rows' NVFP4 bytes for down: codes [9984 / 4992] · scales [1248 / 624]
+  uint8_t *XQ, *XQS;     // P4734 proj_mx8 (null when off at load): a prompt projection's MXFP8 activation, private to
+                         // the op's call (q‖k‖v‖gate's x, o's y): e4m3 [6656] · ue8m0 [208] a row
   bf16* Z;               // down's output 13 KiB (a partial, then its all-reduce)
   bf16* TAP;             // the drafter's taps [5][6656] 65 KiB: h after layers 1, 13, 25, 37, 49 (null: no drafter)
   bf16* HR;              // the logit rows' x [logit_rows][6656]
