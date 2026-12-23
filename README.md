@@ -23,23 +23,23 @@ cores as the checkpoint labels it (W4A4), not widened.
 > **Installing this with an AI agent?** Point it at [AGENTS.md](AGENTS.md): every step, how to check it, and when to
 > stop and ask you. Agents: start there.
 
-<!-- NUMBERS: server/bench_lite.py --std, served defaults, effort max. TP2 and TP1: engine 1.0.0 (2026-12-19). A new
-     version adds a column and keeps the earlier ones. -->
-| Decode (8K context · effort max · T 1.0 · 2,048 tokens) | TP2 · 1 agent | TP2 · 4 at once (total) | TP1 · 1 agent | TP1 · 4 at once (total) |
-| :--- | ---: | ---: | ---: | ---: |
-| code | 80.4 tok/s | 287.2 tok/s | 47.2 tok/s | 173.7 tok/s |
-| JSON | **84.3 tok/s** | **310.9 tok/s** | **62.0 tok/s** | **210.4 tok/s** |
-| prose | 63.0 tok/s | 271.4 tok/s | 45.6 tok/s | 138.1 tok/s |
+<!-- NUMBERS: server/bench_lite.py --std, served defaults, effort max. 1.0.0: engine 1.0.0 (2026-12-19). 1.1.1: engine 1.1.1
+     (2026-12-24, plus main 24c694a2; TP2 on A–B, TP1 on A). A new version adds a column and keeps the earlier ones. -->
+| Decode tok/s (8K context · effort max · T 1.0 · 2,048 tokens) | TP2 · 1 agent · 1.1.1 | TP2 · 1 agent · 1.0.0 | TP2 · 4 at once (total) · 1.1.1 | TP2 · 4 at once · 1.0.0 | TP1 · 1 agent · 1.1.1 | TP1 · 1 agent · 1.0.0 | TP1 · 4 at once (total) · 1.1.1 | TP1 · 4 at once · 1.0.0 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| code | 84.0 | 80.4 | 287.9 | 287.2 | 48.5 | 47.2 | 170.8 | 173.7 |
+| JSON | **101.4** | **84.3** | **309.9** | **310.9** | **64.6** | **62.0** | **193.0** | **210.4** |
+| prose | 83.2 | 63.0 | 257.0 | 271.4 | 45.4 | 45.6 | 155.2 | 138.1 |
 
-| Prefill (a cold prompt · one request) | TP2 · tok/s | TP2 · first token | TP1 · tok/s | TP1 · first token |
-| :--- | ---: | ---: | ---: | ---: |
-| 16K | **5,156** | 3.8 s | **3,085** | 6.3 s |
-| 32K | 5,026 | 7.8 s | 2,955 | 13.2 s |
-| 64K | 4,619 | 14.1 s | 2,683 | 24.2 s |
-| 128K | 3,784 | 34.5 s | 2,190 | 59.6 s |
+| Prefill (a cold prompt · one request) | TP2 · tok/s · 1.1.1 | TP2 · tok/s · 1.0.0 | TP2 · first token · 1.1.1 | TP2 · first token · 1.0.0 | TP1 · tok/s · 1.1.1 | TP1 · tok/s · 1.0.0 | TP1 · first token · 1.1.1 | TP1 · first token · 1.0.0 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16K | **5,646** | **5,156** | 3.5 s | 3.8 s | **3,595** | **3,085** | 5.4 s | 6.3 s |
+| 32K | 5,169 | 5,026 | 7.6 s | 7.8 s | 3,350 | 2,955 | 11.7 s | 13.2 s |
+| 64K | 4,812 | 4,619 | 13.5 s | 14.1 s | 3,010 | 2,683 | 21.6 s | 24.2 s |
+| 128K | 3,998 | 3,784 | 32.6 s | 34.5 s | 2,405 | 2,190 | 54.2 s | 59.6 s |
 
-**1M context per request · two Sparks: 16 requests at once, a shared KV pool of ≈ 44.1M tokens · one
-Spark: 8 at once, ≈ 19.4M tokens.**
+**1M context per request · two Sparks: 16 requests at once, a shared KV pool of ≈ 43.6M tokens · one
+Spark: 8 at once, ≈ 19.0M tokens.**
 
 ```sh
 git clone https://github.com/PlusTen-AI/Muse-Glimmer-1.5-TP1-2.git && cd Muse-Glimmer-1.5-TP1-2
@@ -50,7 +50,7 @@ cp serve.local.toml.example serve.local.toml   # the checkpoint's folder; two Sp
 ./stop.sh          # drains, stops the server running here (TP1 or TP2), reports that nothing is left behind
 ```
 
-**Engine: Plus 1.1.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.1.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -66,13 +66,13 @@ cp serve.local.toml.example serve.local.toml   # the checkpoint's folder; two Sp
 - **Built for GB10.** The NVFP4 build of Meta's own engine stops at SM120 and does not run on GB10; here every kernel
   is written for the Spark with its arithmetic — the FFN on the FP4 tensor cores (W4A4, the activation quantized in
   the epilogue before it), the prompt's attention projections on the FP8 tensor cores (the NVFP4 weights turned into
-  MXFP8 inside the kernel, no second copy), the W4A16 linears at every row count, the sliding-window and global
+  MXFP8 once, at load), the W4A16 linears at every row count, the sliding-window and global
   attention over BF16 and NVFP4 rows, the DFlash-2 drafter, the vision tower.
 - **One Spark or two.** One Spark runs the whole model with no cable and no collectives (`./start-tp1.sh`); two
   share each layer over their ConnectX-7 cable for more speed and room. The same build and the same rules: lossless
   on both.
-- **Room to spare.** 17.4 GB of weights leave a shared KV pool of about 44.1 million tokens on two Sparks — 16
-  agents at once — and about 19.4 million on one — 8 at once — each up to the full 1M context.
+- **Room to spare.** 17.4 GB of weights leave a shared KV pool of about 43.6 million tokens on two Sparks — 16
+  agents at once — and about 19.0 million on one — 8 at once — each up to the full 1M context.
 - **1M context, agent-ready.** Prefix reuse across turns (even when the client drops the last reasoning), tool calls
   and reasoning parsed on the stream, `tool_choice` required / named forced, reasoning efforts mapped onto the
   template's low / medium / high / xhigh, copy drafts of up to 64 tokens a round when a reply rewrites a file, OpenAI
@@ -92,7 +92,7 @@ tower keeps the checkpoint's own weights, and a token's bits never depend on the
 | :--- | :--- | :--- |
 | Embedding | NVFP4 gathered: bf16(e2m1 · e4m3 / gs), weightless RMSNorm → bf16 | same |
 | Norms (input, pre-FFN, the two post norms) | gain bf16(1 + w), fp32 math → bf16 | same |
-| q · k · v · gate, o_proj — prompt rows | MXFP8: activations e4m3 per 32 with a power-of-two scale, the NVFP4 weights converted to MXFP8 in the kernel, fp32 sums → bf16 | same |
+| q · k · v · gate, o_proj — prompt rows | MXFP8: activations e4m3 per 32 with a power-of-two scale, the NVFP4 weights converted to MXFP8 in the kernel, fp32 sums → bf16 | same bits — the weights converted once at load (a second copy, 2.1 GiB a node at TP2), the MXFP8 tiles of the format library |
 | q · k · v · gate, o_proj — generated rows | NVFP4 W4A16: weights decoded to bf16(e2m1 · e4m3 / gs), bf16 activations, fp32 sums → bf16 | same |
 | qk-norm, query scale | weightless RMSNorm → bf16; q × 3.87 → bf16 | same |
 | RoPE (window layers) | fp32 cos / sin of the fp32 angle, fp32 rotation → bf16 | same |
@@ -112,13 +112,13 @@ tower keeps the checkpoint's own weights, and a token's bits never depend on the
 <!-- CKPT: serve.model.toml [paths] weights_repo / weights_revision and server/model.py EXTRA_FILES name the same files. -->
 | Weights (the original checkpoint · no conversion) | download | on | KV pool |
 | :--- | ---: | ---: | ---: |
-| [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) @ `10be8b0a` | **17.43 GB** | each node | TP2 **81 GiB a node ≈ 44.1M tokens** · TP1 **72 GiB ≈ 19.4M tokens** |
+| [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) @ `10be8b0a` | **17.43 GB** | each node | TP2 **80.0 GiB a node ≈ 43.6M tokens** · TP1 **70.3 GiB ≈ 19.0M tokens** |
 | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) @ `29586efd` (DFlash-2) | **1.87 GB** | each node | — |
 <!-- /CKPT -->
 
 - Run as Meta's own engine runs them (modelopt `MIXED_PRECISION`, its global scales recomputed from the stored
   bf16 amax as Meta's converter does): the FFN's gate, up and down NVFP4 W4A4 (its static input scales, FP4 MMA); the
-  attention's q / k / v / gate / o on MXFP8 for prompt rows (the weights converted inside the kernel) and NVFP4
+  attention's q / k / v / gate / o on MXFP8 for prompt rows (the weights converted to MXFP8 once at load) and NVFP4
   W4A16 for generated rows; `lm_head` and the embedding NVFP4 W4A16 (weights decoded to bf16; the embedding gathered);
   the vision tower's attention and fc2 MXFP8 W8A8, its fc1 NVFP4 W4A16, the rest of it bf16 (the checkpoint's
   tower); norms bf16 with fp32 math; logits the head's bf16 output soft-capped in fp32. The DFlash-2 drafter's
@@ -147,14 +147,14 @@ The tables at the top: `server/bench_lite.py --std` on one pair (TP2) and on one
 answers of 2,048 tokens after an 8K-token context with effort max, then cold prompts of 16K to 128K read alone (16K:
 the median of three).
 
-| Drafts accepted (DFlash-2, up to 15 a round) | TP2 · 1 agent | TP2 · 4 at once | TP1 · 1 agent | TP1 · 4 at once |
-| :--- | ---: | ---: | ---: | ---: |
-| code | 38 % | 51 % | 40 % | 47 % |
-| JSON | 36 % | 52 % | 46 % | 54 % |
-| prose | 33 % | 51 % | 43 % | 39 % |
+| Drafts accepted (DFlash-2, up to 15 a round) | TP2 · 1 agent · 1.1.1 | TP2 · 1 agent · 1.0.0 | TP2 · 4 at once · 1.1.1 | TP2 · 4 at once · 1.0.0 | TP1 · 1 agent · 1.1.1 | TP1 · 1 agent · 1.0.0 | TP1 · 4 at once · 1.1.1 | TP1 · 4 at once · 1.0.0 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| code | 38 % | 38 % | 51 % | 51 % | 38 % | 40 % | 46 % | 47 % |
+| JSON | 40 % | 36 % | 53 % | 52 % | 46 % | 46 % | 49 % | 54 % |
+| prose | 43 % | 33 % | 49 % | 51 % | 42 % | 43 % | 46 % | 39 % |
 
-A prompt near the 1M limit (998,964 tokens) is read and answered in 937 s on two Sparks and in 1,601 s on one, with
-three facts placed at 10 / 50 / 90 % of it all found.
+A prompt near the 1M limit (998,964 tokens), measured at 1.0.0, is read and answered in 937 s on two Sparks and in
+1,601 s on one, with three facts placed at 10 / 50 / 90 % of it all found.
 
 ## Requirements
 
@@ -162,9 +162,9 @@ three facts placed at 10 / 50 / 90 % of it all found.
   ConnectX-7 cable**, IPv4 on the CX7 interfaces, RoCE v2; both rails of the port are found and used by themselves.
 - **Docker** with the **NVIDIA Container Toolkit** on each, **Python ≥ 3.11** on the hosts (standard library only;
   nothing is installed on the hosts); with two, **key-based ssh** from the head to the worker.
-- **The whole machine**: no other GPU process — TP2 with the served 81 GiB pool leaves about 20 GiB available on the
-  head and 22 GiB on the worker (the head holds the vision tower); TP1 about 23 GiB for the engine and 72 GiB for the
-  pool, ≈ 20 GiB left (with less room the pool is smaller); the checkpoint and the drafter (19.3 GB) and ~25 GB for
+- **The whole machine**: no other GPU process — TP2 with its 80 GiB pool leaves about 19 GiB available on the
+  head and 21 GiB on the worker (the head holds the vision tower); TP1 with its 70 GiB pool about 19 GiB (with less
+  room the pool is smaller); the checkpoint and the drafter (19.3 GB) and ~25 GB for
   the image on each disk.
 
 ## Settings
@@ -182,7 +182,7 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port; with a key, `/v1/*` needs `Authorization: Bearer <key>` |
 | `server.slots` | `16` (TP1 `8`) | Requests served at the same time |
 | `server.context` | `1048576` | Tokens a request at most (the model's limit) |
-| `server.kv_pool_gib` | `81` (TP1 `72`) | The shared KV pool, GiB a node (≈ 44.1M tokens; TP1 ≈ 19.4M; `0` = all the room) |
+| `server.kv_pool_gib` | `81` (TP1 `72`) | The shared KV pool, GiB a node, at most — the start keeps ~20 GiB free, so it measured 80.0 GiB ≈ 43.6M tokens (TP1 70.3 GiB ≈ 19.0M); `0` = all the room |
 | `model.kv_dtype` | `nvfp4` | The KV cache: `nvfp4` (Meta's form: the global layers NVFP4, the window layers bf16) or `bf16` (every layer bf16: about twice the bytes a token, half the tokens in the pool) |
 | `model.ablit` | `""` | `"on"`: OpenUncensored's refusal edit at run time (README "Weights") |
 | `decode.draft` | `true` | Speculative decoding with the DFlash-2 drafter (`false`: plain decoding, the drafter not loaded) |

@@ -89,6 +89,16 @@ void post_add_norm_q(const bf16* a, long lda, const float* w_post, bf16* h, long
                      long ldx, float gs, float rgs, int div, uint8_t* q, long ldq, uint8_t* qs, long ldqs, int M,
                      bool dec, cudaStream_t s, const float* ab_v = nullptr, float ab_s = 0.f);
 
+// P4735 qkvg_inq — the boundary above with its x handed on as the next layer's q ‖ k ‖ v ‖ gate MXFP8 activation
+// (P4734's prompt rows): the same h' (and tap) and x values, x quantized as kernels/gemm/mx8pf.h mx8pf_act quantizes the
+// stored bf16 row (linear_mx8.cuh: per 32-column block amax from 0, e = ceil_log2(fl(amax / 448)), e4m3_rn_satfinite(x ·
+// 2^-e), each 32-byte block's word t = k 8t + 6, 4, 2, 0, 7, 5, 3, 1 — the same bytes) into q [M][ldq] (6656 e4m3 a row)
+// and qs [M][ldqs] (208 ue8m0 bytes a row); x itself not written (one row buffer may hold both: q = row, qs = row +
+// 6656). ab_v / ab_s: the ablit edit as in post_add_norm.
+void post_add_norm_mx8(const bf16* a, long lda, const float* w_post, bf16* h, long ldh, const float* w_next, bf16* tap,
+                       long ldt, uint8_t* q, long ldq, uint8_t* qs, long ldqs, int M, bool dec, cudaStream_t s,
+                       const float* ab_v = nullptr, float ab_s = 0.f);
+
 // x = bf16(rms(h, 1e-5) · w) (no add; e.g. the final norm over rows already summed)
 void rms_norm(const bf16* h, long ldh, const float* w, bf16* x, long ldx, int M, bool dec, cudaStream_t s);
 

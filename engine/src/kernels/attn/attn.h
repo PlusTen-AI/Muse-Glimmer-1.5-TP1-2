@@ -120,6 +120,11 @@ constexpr int kAttnDecLongBf16W2 = 65536;  // bf16 KV at kvh 1 (TP2): P2928 / P2
                                           // of the step — shorter steps keep the base path (node C 12-19, run 3: the long
                                           // form 0–4 % slower at 8K–32K there, faster from 64K; every other form faster at
                                           // every length 8K … 1M)
+// P2931 attn_dec_split: the G layers' decode-kind chunks at kvh 1 of ≥ kAttnSplitUnits 64-key units as two halves
+// (core.cuh kDecSplitMin) — a sequence's chunks reach it from its last position kAttnSplitPos (dec_tpc: ⌈(p / 64 + 1) /
+// 24⌉ ≥ 16): shorter steps keep the base chunks and kernels (no step below it has a halved chunk)
+constexpr int kAttnSplitUnits = 16;
+constexpr int kAttnSplitPos = 64 * kAttnMaxCh * (kAttnSplitUnits - 1);  // 23,040
 constexpr int kAttnFreqs = kAttnHd / 2;  // 64 RoPE frequencies
 constexpr float kAttnEps = 1e-5f;        // rms_norm_eps (the weightless qk-norm)
 constexpr float kAttnQScale = 3.87f;     // qk_scale_factor: muse's q_scale 43.7840518911 / √128 in fp32 (on q, prep)
@@ -155,6 +160,11 @@ struct AttnRows {
 inline bool attn_dec_long(int pmax, int kvh, int fmt) {
   return pmax < 0 || pmax >= (fmt == kAttnKvBf16 && kvh == 1 ? kAttnDecLongBf16W2 : 0);
 }
+
+// P2931's halves for a step whose largest position is pmax (−1: not given → on) at kvh KV heads (kvh 1 only, the patch
+// on): the G layers' decode-kind core on the halves policy — a model whose step graphs replay across positions puts
+// this bit in the graph key
+bool attn_dec_split(int pmax, int kvh);
 
 // The projection rows (bf16; row r of x at x + r·ldx elements): q [M][16·kvh·128], k / v [M][kvh·128], gate
 // [M][16·kvh·128] (σ(g) per channel, head h at columns 128h …). With one q ‖ k ‖ v ‖ gate buffer of width
@@ -198,9 +208,9 @@ void attn_rope(const AttnRows& rows, const float* inv_freq, float2* cs, AttnKind
 void attn_prep(const AttnRows& rows, const AttnIn& in, const AttnW& w, const AttnKv& kv, const float2* cs, bf16* qo,
                long ldqo, uint8_t* kvw, AttnKind kind, cudaStream_t s);
 
-// Workspace of a decode-kind core (fp32 chunk partials) for up to M rows a call: one per stream that runs it, reserved
-// at load (Caches::workspace) whatever the patch state. Prefill-kind needs none (kvw: M × the S rows' bytes, the
-// model's).
+// Workspace of a decode-kind core (fp32 chunk partials for up to M rows a call, then P2931's stash / exchange rows —
+// core.cuh dec_x_bytes): one per stream that runs it, reserved at load (Caches::workspace) whatever the patch state.
+// Prefill-kind needs none (kvw: M × the S rows' bytes, the model's).
 size_t attn_ws_bytes(int M, int kvh);
 
 // P2910 attn_dec_tile's warps of a decode-kind core on a G layer for est rows a sequence (4 / 5 / 8; 4 with the patch

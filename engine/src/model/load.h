@@ -46,6 +46,8 @@ struct LayerW {
   float *n_in = nullptr, *n_pa = nullptr, *n_pf = nullptr, *n_pff = nullptr;  // bf16(1 + w) fp32 [kHidden]: input,
                                  // post-attention (ε 1e-8), pre-FFN, post-FFN (ε 1e-8)
   Lin qkvg, o;                   // W4A16
+  GemmLin qkvg8, o8;             // P4734 proj_mx8 (set at load): qkvg / o converted to MXFP8 for prompt chunks
+                                 // (kernels/gemm/mx8pf.h mx8pf_pack; empty when off)
   GemmLin gu, down;              // W4A4 (kGemmNv4A4: gu glu 1 [gate ‖ up], α both halves, gs / rgs, os_div, glu_f32)
   // [model] ablit (load_ablit; null: off): the writers' unit v fp32 [kHidden] (device) and strengths — o_proj's
   // (the attention boundary) and down_proj's (the FFN boundary); kernels/glue post_add_norm applies a ← a − s·v·(vᵀa)

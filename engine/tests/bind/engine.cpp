@@ -510,6 +510,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ckpt_on", []() { return g_e->ckpt_on(); });
   m.def("ckpt_init", [](int n) { g_e->ckpt_init(n); }, nogil());
   m.def("ckpt_save", [](int s, int id) { return g_e->ckpt_save(s, id); }, nogil());
+  m.def("ckpt_save_at", [](int s, int id, long q) { return g_e->ckpt_save_at(s, id, q); }, nogil());
   m.def("ckpt_restore", [](int s, int id) {
     const long q = g_e->ckpt_restore(s, id);
     if (q >= 0) g_sq.erase(s), g_first.erase(s);

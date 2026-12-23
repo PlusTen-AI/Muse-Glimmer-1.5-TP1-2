@@ -15,7 +15,8 @@
    window: ring + the chunk's rows)
 3. bitwise: a sequence alone == inside 4 × 16 / the slots × 16 (and a row alone == inside 32 × 1); prefill 4096 ==
    2 × 2048 (S: the ring store between); each speed patch off == on (P2900 / P2902 decode; P2910 at 16 / 5 + 12 / 5 rows a
-   sequence, its 4 / 5 / 8 warps forced; prefill base == P2911 == P2912 (the library's turns kernel)); P2928 (the
+   sequence, its 4 / 5 / 8 warps forced; prefill base == P2911 == P2912 (the library's turns kernel) == P4738 (G
+   layers: kernels/attn/pf_g2.cuh)); P2928 (the
    decode item order) and P2929 (the decode turns kernel) off == on at 4 × 16 and at 5 + 12 / 1 × 7 / a row tile with no
    key in the last chunk (2036 + 16) — glim-u2
 4. decode-kind 1 × 16 at 1M − 16 (G, both worlds and forms): 2 rows vs fp64, P2900 / P2902 / P2910 / P2928 / P2929 bits
@@ -34,8 +35,20 @@
 6. --u2 (glim-u2 12-19): only what P2928 / P2929 change — the decode-kind core of 2–3 and 4 (no prep, no prefill, no
    dumps), then the G layer's ms (prep + core + fold graph, L2 flushed) base / P2928 / P2928 + P2929 at 8K 1 × 16 /
    4 × 16, 128K 1 × 16 / 4 × 16 / the slots × 16, 1M 1 × 16 vs the bytes floor and the FLOP floor (both worlds, forms)
+7. --pf-g2 (glspeed3-pfa 12-23): only P4738 — the G layers' prefill-kind core vs fp64 (4096 @3000, 8192 @128K), == P2912,
+   4096 == 2 × 2048, a row alone, 2 sequences == each alone (both worlds and forms), then 8192 rows @64K / @128K ms
+   P2912 vs P4738 (L2 flushed, median of 5)
+8. --split (glspeed4 12-23): only P2931 — the G layers' decode-kind chunks of ≥ 16 units as two halves at kvh 1: per
+   context (16K: no chunk that long — on == off bitwise; 32K; 128K) and B × n (1 × 1 / 4 / 5 / 8 / 16, 2 × 5, 4 × 4,
+   4 × 6, 16 × 6, rows across a half boundary): the rule's y vs fp64 beside P2931 off's (the old chunks) and their
+   difference (bf16 ulps); every form bitwise the rule (the cluster form forced on / off; 4 / 5 / 8 warps forced;
+   P2929 / P2930 / P2928 off), each sequence alone == inside the batch (the cluster form alone, the in-turn form
+   inside), twice the same; kvh 2: on == off (no halves); then the cluster form's resident clusters and the G layer
+   (prep + core + fold graph, L2 flushed, the step's pmax given) off vs on at 32K / 64K / 128K — B 1 also the halves in
+   turn, B > 1 also the cluster form forced — vs the bytes floor
   tools/agent.sh s2c --gpu python3 engine/tests/test_attn.py
-      (--build: compile only; --no-time; --kvh 1|2: one world; --fmt nvfp4|bf16: the G layers' form; --u2)"""
+      (--build: compile only; --no-time; --kvh 1|2: one world; --fmt nvfp4|bf16: the G layers' form; --u2; --pf-g2;
+      --split)"""
 import argparse
 import math
 import os
@@ -58,8 +71,13 @@ ap.add_argument("--fmt", default="", choices=["", "nvfp4", "bf16"], help="one kv
 ap.add_argument("--ref", default="", help="the reference dumps' folder (4b; nvfp4 KV there, bf16 KV in its kv-bf16/)")
 ap.add_argument("--u2", action="store_true", help="glim-u2: the decode-kind core checks and the P2928 / P2929 ms only")
 ap.add_argument("--u2-pair", action="store_true", help="with --u2: the ms arms P2928 + P2929 and + P2930 only")
+ap.add_argument("--pf-g2", action="store_true", help="glspeed3-pfa (P4738): only the G layers' prefill-kind core — "
+                "its checks (fp64 @3000 and @128K, 4096 == 2 × 2048, a row alone, 2 sequences, P2912 == P4738) and the "
+                "8192-row ms @64K / @128K (P2912 vs P4738)")
 ap.add_argument("--u2-ctx", action="store_true", help="glim-u2 run 3: only the G layer's base path vs the long-context "
                 "form (P2928 / P2929 / P2930) at 8K … 1M — ms and their outputs' bits (no core checks)")
+ap.add_argument("--split", action="store_true", help="glspeed4 (P2931): only the G layers' decode-kind halves — fp64 "
+                "vs P2931 off, every form bitwise, alone == inside, kvh 2 on == off; then the G layer's ms off vs on")
 a = ap.parse_args()
 m = ext.load("attn", ["src/kernels/attn/attn.cu", "src/model/patches.cc"], log=a.log)
 if a.build:
@@ -436,7 +454,15 @@ def patch_bits(name, f):  # f() → y: off == on (on = the default)
 
 
 # the prefill-kind core's forms: (name, patches turned off); the default (every prefill patch on) last
-PF_FORMS = [("base", ("attn_pf_pvqk",)), ("P2911", ("attn_pf_lean",)), ("P2912", ())]
+PF_FORMS = [("base", ("attn_pf_pvqk",), ()), ("P2911", ("attn_pf_lean", "attn_pf_g2"), ()),
+            ("P2912", ("attn_pf_g2",), ()), ("P4738", (), ())]
+
+
+def pf_form(offs, ons, on):  # turn a form's patches off / on (on = False: back to the defaults)
+    for p in offs:
+        m.patch(p, not on)
+    for p in ons:
+        m.patch(p, on)
 
 
 def rnd(M, kvh, s=2.0):
@@ -562,12 +588,10 @@ def test_core(kvh, fmt):
         cmp(f"{tag} 4096 @{p0}", y[sel], ref_core([(0, p0, n)], qp, gp, kvf_of(full), not full, kvh, sel))
         check(f"{tag} bits", same_bits(torch.cat([ya, yb]), y), "4096 chunk == 2 × 2048")
         ys = {}
-        for name, offs in PF_FORMS:
-            for p in offs:
-                m.patch(p, False)
+        for name, offs, ons in PF_FORMS:
+            pf_form(offs, ons, True)
             ys[name] = f().clone()
-            for p in offs:
-                m.patch(p, True)
+            pf_form(offs, ons, False)
         check(f"{tag} patches", all(same_bits(ys["base"], y_) for y_ in ys.values()),
               " == ".join(ys) + " (the default last)")
 
@@ -760,17 +784,15 @@ def test_time(kvh, fmt):
         q, g = rnd(n, kvh), rnd(n, kvh, 1.5)
         kvw = rand_rows(n, RS, fmt=BF16)
         t = {}
-        for name, offs in PF_FORMS:
-            for p in offs:
-                m.patch(p, False)
+        for name, offs, ons in PF_FORMS:
+            pf_form(offs, ons, True)
             t[(name, True)] = timeit(core_fn([(0, p0, n)], q, g, True, kvh, fmt, kind=1, table=fc.table), 5)
             t[(name, False)] = s_time((kvh, "pf", p0, name), lambda: core_fn([(0, p0, n)], q, g, False, kvh, fmt, kind=1,
                                                                               ring=ring, kvw=kvw), 5)  # noqa: B023
-            for p in offs:
-                m.patch(p, True)
+            pf_form(offs, ons, False)
         keys = {full: sum((p0 + i + 1) if full else min(p0 + i + 1, WIN) for i in range(n)) for full in (True, False)}
         fl = {full: keys[full] * 16 * kvh * 128 * 4 / PEAK * 1e3 for full in (True, False)}
-        for name, _ in PF_FORMS:
+        for name, _, _ in PF_FORMS:
             st = 13 * t[(name, True)] + 39 * t[(name, False)]
             fs = 13 * fl[True] + 39 * fl[False]
             tf = keys[True] * 16 * kvh * 512 / t[(name, True)] / 1e9
@@ -866,6 +888,277 @@ def test_time_ctx(kvh, fmt):
     torch.cuda.empty_cache()
 
 
+# ---------------------------------------------------------------------------------------------------- 7. --pf-g2
+# runs 1–3 (B 12-23, plus/results/runs/2026-12-23-glspeed/pfa/run*.log) also timed fragments 1 / 2 / 3 steps ahead,
+# fragments before the turn barrier, a table NVFP4 conversion, half items in the tail wave (all slower or within noise:
+# dropped) and the probes (no softmax −5 %, no load / conversion −6 %, MMA + ldsm only 1.135× the floor at 2.097 GHz,
+# the turn's MMAs twice: the same time a MMA) — not again
+TF_PEAK = 103e12  # bf16 mma.sync f32-acc, GB10 measured (floor-is-hw-peak)
+
+
+def g2_run(f, on=True):  # P4738 on (the default) or off (P2912) → y; P4738 left on
+    m.patch("attn_pf_g2", on)
+    y = f().clone()
+    m.patch("attn_pf_g2", True)
+    return y
+
+
+def test_pf_g2(kvh, fmt):
+    F = FN[fmt]
+    CTX = 10240
+    fullc = Full(1, CTX, kvh, fmt)
+    rows = gen_kv(0, CTX, kvh, fmt)[2]
+    fullc.write(0, rows)
+    kvf = lambda sl: gen_kv(0, CTX, kvh, fmt)[:2]  # noqa: E731
+    tag = f"pf-g2 {F} kvh{kvh}"
+    # 1. 4096 @3000: fp64, == P2912, 2 × 2048, a row alone, 2 sequences
+    p0, n = 3000, 4096
+    qp, gp = rnd(n, kvh), rnd(n, kvh, 1.5)
+    sel = list(range(0, n, 97)) + [n - 1]
+    f = core_fn([(0, p0, n)], qp, gp, True, kvh, fmt, table=fullc.table, kind=1)
+    y_old = g2_run(f, False)
+    y = g2_run(f)
+    cmp(f"{tag} 4096 @{p0} fp64", y[sel], ref_core([(0, p0, n)], qp, gp, kvf, False, kvh, sel))
+    cmp(f"{tag} 4096 @{p0} fp64 (P2912)", y_old[sel], ref_core([(0, p0, n)], qp, gp, kvf, False, kvh, sel))
+    check(f"{tag} == P2912", same_bits(y_old, y), f"P2912 == P4738 (4096 @{p0})")
+    fa = core_fn([(0, p0, 2048)], qp[:2048], gp[:2048], True, kvh, fmt, table=fullc.table, kind=1)
+    fb = core_fn([(0, p0 + 2048, 2048)], qp[2048:], gp[2048:], True, kvh, fmt, table=fullc.table, kind=1)
+    check(f"{tag} bits split", same_bits(torch.cat([g2_run(fa), g2_run(fb)]), y), "4096 chunk == 2 × 2048")
+    alone = []
+    for i in (0, 1, 777, 2048, n - 1):
+        fr = core_fn([(0, p0 + i, 1)], qp[i:i + 1], gp[i:i + 1], True, kvh, fmt, table=fullc.table, kind=1)
+        alone.append(same_bits(g2_run(fr), y[i:i + 1]))
+    check(f"{tag} bits alone", all(alone), "a row alone (rows 0 / 1 / 777 / 2048 / 4095) == inside the chunk")
+    # two sequences in one step == each alone
+    q2, g2 = rnd(600, kvh), rnd(600, kvh, 1.5)
+    fullc2 = Full(2, CTX, kvh, fmt)
+    fullc2.write(0, rows)
+    fullc2.write(1, gen_kv(1, CTX, kvh, fmt)[2])
+    seqs = [(0, 5000, 200), (1, 9000, 400)]
+    yb = g2_run(core_fn(seqs, q2, g2, True, kvh, fmt, table=fullc2.table, kind=1))
+    ys = [g2_run(core_fn([seqs[0]], q2[:200], g2[:200], True, kvh, fmt, table=fullc2.table, kind=1)),
+          g2_run(core_fn([seqs[1]], q2[200:], g2[200:], True, kvh, fmt, table=fullc2.table, kind=1))]
+    check(f"{tag} bits batch", same_bits(torch.cat(ys), yb), "2 sequences in one step == each alone")
+    del fullc, fullc2
+    # 2. 8192 @128K (random rows): fp64 on 12 rows, == P2912
+    p0, n = 131072, 8192
+    fc = Full(1, p0 + n + 64, kvh, fmt)
+    fc.fill_rand()
+    q, g = rnd(n, kvh), rnd(n, kvh, 1.5)
+    f = core_fn([(0, p0, n)], q, g, True, kvh, fmt, table=fc.table, kind=1)
+    y_old = g2_run(f, False)
+    y = g2_run(f)
+    sel = [0, 1, 63, 64, 1000, 4095, 4096, 5555, 8000, 8190, 8191, 3]
+    allk = kv_float(fc.rows(0, p0 + n), kvh, fmt)
+    yr = ref_core([(0, p0, n)], q, g, lambda sl: allk, False, kvh, sel)
+    cmp(f"{tag} 8192 @128K fp64", y[sel], yr)
+    cmp(f"{tag} 8192 @128K fp64 (P2912)", y_old[sel], yr)
+    d = (y.float() - y_old.float()).abs()
+    check(f"{tag} 8192 @128K == P2912", same_bits(y_old, y),
+          f"max |P4738 − P2912| {d.max().item():.3g}, differing {(d > 0).float().mean().item():.2e}")
+    del fc, allk
+    torch.cuda.empty_cache()
+
+
+def time_pf_g2(kvh, fmt):
+    F = FN[fmt]
+    n = 8192
+    ctxs = (65536, 131072) if fmt == NV4 else (131072,)
+    for p0 in ctxs:
+        fc = Full(1, p0 + n + 64, kvh, fmt)
+        fc.fill_rand()
+        q, g = rnd(n, kvh), rnd(n, kvh, 1.5)
+        f = core_fn([(0, p0, n)], q, g, True, kvh, fmt, kind=1, table=fc.table)
+        keys = sum(p0 + i + 1 for i in range(n))
+        fl = keys * 16 * kvh * 128 * 4 / TF_PEAK * 1e3
+        for name in ("P2912", "P4738"):
+            m.patch("attn_pf_g2", name == "P4738")
+            t = timeit(f, 5)
+            m.patch("attn_pf_g2", True)
+            say("ms", f"{F:>5} kvh{kvh} pf-g2 {n} @{p0:<6} {name}: G core {t:8.3f} ms ({keys * 16 * kvh * 512 / t / 1e9:.1f} "
+                f"TFLOPS, {t / fl:.3f}× the 103 TF floor {fl:.1f})")
+        del fc
+        torch.cuda.empty_cache()
+
+
+# ---------------------------------------------------------------------------------------------------- 8. --split
+# the forms of a decode-kind G step at kvh 1 with P2931 on: (name, cluster override, warps override, patches off)
+SPLIT_FORMS = [("cluster", 1, 0, ()), ("cluster NS1", 1, 0, ("attn_dec_pair",)), ("in turn 4w", -1, 4, ()),
+               ("in turn 5w", -1, 5, ()), ("in turn turns", -1, 8, ()),
+               ("in turn turns NS1", -1, 8, ("attn_dec_pair",)), ("in turn 8w core", -1, 8, ("attn_dec_turns",)),
+               ("rowin off", 0, 0, ("attn_dec_rowin",))]
+
+
+def split_form(f, cl, nw, offs):
+    m.dec_cl(cl)
+    m.dec_nw(nw)
+    for p_ in offs:
+        m.patch(p_, False)
+    y = f().clone()
+    for p_ in offs:
+        m.patch(p_, True)
+    m.dec_cl(0)
+    m.dec_nw(0)
+    return y
+
+
+def half_cross(ctx, n, tmin=16):  # a p0 below ctx whose n rows straddle a half boundary of their last chunk (None: no
+    def tpc_of(pend):              # chunk of ≥ tmin units there)
+        return max(4, -(-(pend // 64 + 1) // 24))
+    for tpc in range(tpc_of(ctx - 1), tmin - 1, -1):
+        for c in range((ctx - 1) // 64 // tpc, -1, -1):
+            t1 = (c * tpc + tpc // 2) * 64  # the second half's first key
+            p0 = t1 - n // 2
+            pend = p0 + n - 1
+            if pend < ctx and tpc_of(pend) == tpc and (pend // 64) // tpc == c:
+                return p0
+    return None
+
+
+def test_split(kvh, fmt):
+    F = FN[fmt]
+    tag = f"split {F} kvh{kvh}"
+    nb = 16
+    fc = Full(nb, 131072 + 64, kvh, fmt)
+    fc.fill_rand()
+    kvc = {}
+
+    def kvf(sl):  # the stored rows' values of a slot (the reference's), cached per (slot, ctx)
+        if sl not in kvc:
+            kvc.clear()
+            kvc[sl] = kv_float(fc.rows(sl, CTXN), kvh, fmt)
+        return kvc[sl]
+    if kvh == 2:  # TP1: no halves — P2931 on == off
+        bad = []
+        for ctx in (16384, 131072):
+            for B, n in ((1, 8), (4, 6)):
+                seqs = [(b, ctx - n - 3 * b, n) for b in range(B)]
+                torch.manual_seed(ctx + B * 7 + n)
+                q, g = rnd(B * n, kvh), rnd(B * n, kvh, 1.5)
+                f = core_fn(seqs, q, g, True, kvh, fmt, table=fc.table)
+                if not patch_bits("attn_dec_split", f):
+                    bad.append(f"{ctx // 1024}K {B}×{n}")
+        check(f"{tag} on == off", not bad, "16K / 128K 1 × 8, 4 × 6: TP1 has no halves" if not bad else "differ: " +
+              ", ".join(bad))
+        return
+    global CTXN
+    for ctx in (16384, 32768, 131072):
+        CTXN = ctx
+        kvc.clear()
+        cases = [(f"{B}×{n}", [(b, ctx - n - 3 * b, n) for b in range(B)]) for B, n in
+                 ((1, 1), (1, 4), (1, 5), (1, 8), (1, 16), (2, 5), (4, 4), (4, 6), (16, 6))]
+        for n_, sl_ in ((8, 5), (16, 6)):
+            p_ = half_cross(ctx, n_)
+            if p_ is not None:
+                cases.append((f"1×{n_} across", [(sl_, p_, n_)]))
+        ctxs = f"{ctx // 1024}K"
+        halves = ctx - 1 >= 23040  # (a sequence's chunks of ≥ 16 units from its last position 23,040)
+        worse = []
+        for name, seqs in cases:
+            M = sum(n for _, _, n in seqs)
+            torch.manual_seed(ctx + 11 * M + len(seqs))
+            q, g = rnd(M, kvh), rnd(M, kvh, 1.5)
+            f = core_fn(seqs, q, g, True, kvh, fmt, table=fc.table)
+            y = f().clone()
+            m.patch("attn_dec_split", False)
+            y_old = f().clone()
+            m.patch("attn_dec_split", True)
+            sel = sorted({0, M // 2, M - 1})
+            info = [(sl, p0 + i) for sl, p0, n in seqs for i in range(n)]
+            yr = torch.cat([ref_core([(info[i][0], info[i][1], 1)], q[i:i + 1], g[i:i + 1], kvf, False, kvh)
+                            for i in sel])
+            e_new = (y[sel].double() - yr).abs()
+            e_old = (y_old[sel].double() - yr).abs()
+            den = yr.abs().max().item()
+            share, mu = ulp_info(y, y_old)
+            cmp(f"{tag} {ctxs} {name} vs fp64", y[sel], yr)
+            say(tag, f"{ctxs} {name}: max err new {e_new.max().item() / den:.3e} · old {e_old.max().item() / den:.3e}; "
+                f"mean new {e_new.mean().item() / yr.abs().mean().item():.3e} · old "
+                f"{e_old.mean().item() / yr.abs().mean().item():.3e}; new vs old: {share:.2e} of values differ, max "
+                f"{mu} bf16 ulps")
+            if e_new.mean().item() > 1.25 * e_old.mean().item() + 1e-6 * den:
+                worse.append(name)
+            if not halves and not same_bits(y, y_old):
+                worse.append(f"{name} (no halves here: on ≠ off)")
+            bad = [fn for fn, cl, nw, offs in SPLIT_FORMS if not same_bits(split_form(f, cl, nw, offs), y)]
+            if not same_bits(f(), y):
+                bad.append("twice")
+            if len(seqs) > 1:
+                for i, sq in enumerate(seqs):
+                    r0 = sum(n for _, _, n in seqs[:i])
+                    ya = run_core([sq], q[r0:r0 + sq[2]].contiguous(), g[r0:r0 + sq[2]].contiguous(), True, kvh, fmt,
+                                  table=fc.table)
+                    if not same_bits(ya, y[r0:r0 + sq[2]]):
+                        bad.append(f"seq {i} alone")
+            check(f"{tag} {ctxs} {name} bits", not bad, "every form == the rule, alone == inside, twice the same"
+                  if not bad else "differ: " + ", ".join(bad))
+        check(f"{tag} {ctxs} error", not worse, "mean error vs fp64 ≤ 1.25 × P2931 off's at every shape" if not worse
+              else "worse: " + ", ".join(worse))
+    del fc
+    torch.cuda.empty_cache()
+
+
+CTXN = 0
+
+
+def time_split(kvh, fmt):
+    if kvh != 1:
+        return
+    F, RBy = FN[fmt], rb(kvh, fmt)
+    if fmt == NV4:
+        say("ms", f"split: the cluster form's resident clusters of 2 (NVFP4, two tiles a turn): {m.cl_max()} · SMs "
+            f"{torch.cuda.get_device_properties(0).multi_processor_count}")
+    ring = rand_rows(1, RING, rb(kvh, BF16), fmt=BF16)  # (G layers only)
+    fc = Full(16, 131072 + 64, kvh, fmt)
+    fc.fill_rand()
+    shapes = ((1, 1), (1, 4), (1, 8), (1, 16), (4, 6), (4, 16), (16, 6), (16, 16)) if fmt == NV4 else \
+        ((1, 1), (1, 8), (4, 6), (16, 6))
+    for ctx in ((32768, 65536, 131072) if fmt == NV4 else (131072,)):
+        m.pmax(ctx - 1)  # (the engine gives the step's largest position)
+        for B, n in shapes:
+            fg = B * ctx * RBy / BW * 1e3
+            # (glspeed4 runs 3–5 also timed probes — the cluster form without its exchange, the in-turn halves without
+            # the stash: B 1 ≈ on, B > 1 ≈ off; results/runs/2026-12-23-glspeed/node5 — not again)
+            if B == 1 and n <= 8:
+                arms = [("off", False, 0), ("on", True, 0), ("in turn", True, -1)]
+            else:
+                arms = [("off", False, 0), ("on", True, 0), ("cluster", True, 1)]
+            t = {}
+            for name, on, cl in arms:
+                m.patch("attn_dec_split", on)
+                m.dec_cl(cl)
+                t[name] = timeit(dec_layer(fc, ring, ctx, B, n, True, kvh, fmt))
+                m.dec_cl(0)
+            m.patch("attn_dec_split", True)
+            ctxs = f"{ctx // 1024}K"
+            say("ms", f"split {F:>5} kvh{kvh} G dec {ctxs:>4} {B:>2} × {n:<2} (M {B * n:>3}): " +
+                " · ".join(f"{k} {v:.4f}" for k, v in t.items()) + f" ms · floor {fg:.4f} · on/off "
+                f"{t['on'] / t['off']:.3f}× · on {t['on'] / fg:.2f}× floor")
+        m.pmax(-1)
+    del fc
+    torch.cuda.empty_cache()
+
+
+if a.split:
+    for kvh in KVHS:
+        for fmt in FMTS:
+            test_split(kvh, fmt)
+    if not a.no_time:
+        for kvh in KVHS:
+            for fmt in FMTS:
+                time_split(kvh, fmt)
+    say("attn", "all ok" if not fails else f"FAILED: {', '.join(fails)}")
+    sys.exit(1 if fails else 0)
+if a.pf_g2:
+    for kvh in KVHS:
+        for fmt in FMTS:
+            test_pf_g2(kvh, fmt)
+    if not a.no_time:
+        for kvh in KVHS:
+            for fmt in FMTS:
+                time_pf_g2(kvh, fmt)
+    say("attn", "all ok" if not fails else f"FAILED: {', '.join(fails)}")
+    sys.exit(1 if fails else 0)
 if a.u2_ctx:
     say("attn", f"kAttnDecLongBf16W2 {m.DEC_LONG_BF16_W2}")
     for kvh in KVHS:

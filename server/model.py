@@ -54,46 +54,45 @@ PATCH_FIXED = {
 # Π q-probabilities of the drafts before it × the conditional rate of its index; without a table (more sequences than
 # its rows) each sequence by P684 / P809's stopping rule with DRAFT_TH. Only the drafts a round verifies change: the
 # tokens are plain decoding's (greedy) or the same distribution (sampled).
-# Measured 12-19 (glim u5, after u4's P2924 / P004 Small5; Mistral 5 Nano's way, tp1 b0e6fc9): step_prof --seqs at
-# --ctx 8192, thinking on, prose + code at the serving sampling, one load a world — world 2 on A–B (--seqs 1,4,8,16, 16
-# slots), world 1 on D (--seqs 1,4,8, 8 slots); results/runs/2026-12-19-engine19/glim-u5-node/measure-w2.log / w1.log.
-# The verify step's wall by its rows ([width], prose: B sequences × 1 … 16 rows) and the rest of a round (draft + accept
-# + commit of the rounds under the earlier estimate, the mean of prose and code). Re-measured 12-19 after glim u7
-# (P2923 nv4_dec_pf: the FFN's W4A4 GEMMs as one prefill-form launch — down at 33–64 / 97–128 rows, both past 128;
-# P4730 conc_rows256: graphs up to 256 rows) where the paths changed: world 2 B 4 / 8 / 16 on A–B, world 1 B 4 / 8 on
-# D, the same measure (glim-u7-node/measure-w2.log / measure-w1.log); B 1 (≤ 16 rows) and the rows where the rule keeps
-# the dec kernel (B 8 R 72–96, world 2 B 16 R 80 / 96: down's 65–96 rows) are u5's — the same kernels. World 2 R 128 →
-# 144 is now +15 ms (was +39: the weights read once, the step a graph); world 1 R 32 → 33+ still +8 ms (gate‖up's dec
-# kernel past 32 rows — its prefill forms were not faster in the unit runs) — the rule verifies up to a step unless the
-# drafts' value pays for it.
+# Measured 12-23 (glspeed4, 1.1.0 + P900's tables, P4734 / P4735 / P4736 / P4738 — glim u5's way, 12-19): step_prof
+# --seqs at --ctx 8192, thinking on, prose + code at the serving sampling, one load a world — world 2 on A–B (--seqs
+# 1,4,8,16, 16 slots), world 1 on B (--seqs 1,4,8, 8 slots); the verify step's wall by its rows ([width], prose: B
+# sequences × 1 … 16 rows), the rest of a round (draft + accept + commit under the earlier table, the mean of prose and
+# code) and the rates below (results/runs/2026-12-23-glspeed/node5: measure-w2.log, cost-w1.log; P2931 is off below
+# 23,040 — the 8K steps are its base). Against 12-19's: the steps +0.3 … +3.1 ms (world 2 B 16 R 96), the rest of a
+# B 8 / 16 round +1 … +2 ms; the rule's picks with the new table vs 12-19's, the same run in turns (8K, B 1 / 4 / 8 or
+# 16, prose + code): world 1 rows a round and round walls within 1 % at every B (rounds-w1.log); world 2 rows a round
+# the same but B 16 code 85.9 → 78.2, round walls 0 … −2.4 % (rounds-w2-r0.log); greedy replies the same tokens
+# (greedy-w1 / w2-r0); patch_check / golden of both worlds unchanged. World 2 R 128 → 144 +17 ms and world 1 R 32 → 36
+# +7 ms are still the steps the rule stops before (the FFN's W4A4 decode GEMMs past 128 / 32 rows).
 ROUND_VERIFY_MS = {                                                                                       # world 2
-    1: ((1, 36.72), (2, 36.56), (3, 36.86), (4, 37.00), (5, 37.38), (6, 37.23), (7, 37.31), (8, 37.72), (9, 37.74),
-        (10, 38.02), (11, 38.13), (12, 38.19), (13, 38.45), (14, 38.52), (15, 38.65), (16, 38.78)),
-    4: ((4, 37.43), (8, 37.85), (12, 38.60), (16, 39.39), (20, 39.88), (24, 40.66), (28, 43.01), (32, 43.45),
-        (36, 45.93), (40, 46.32), (44, 47.26), (48, 47.98), (52, 49.44), (56, 50.01), (60, 50.62), (64, 51.52)),
-    8: ((8, 39.09), (16, 40.19), (24, 41.30), (32, 44.10), (40, 46.83), (48, 48.47), (56, 50.53), (64, 51.87),
-        (72, 56.36), (80, 59.67), (88, 60.49), (96, 62.51), (104, 66.75), (112, 68.98), (120, 71.66), (128, 73.72)),
-    16: ((16, 42.16), (32, 45.89), (48, 50.06), (64, 53.75), (80, 59.65), (96, 63.09), (112, 70.38), (128, 74.95),
-         (144, 90.07), (160, 92.23), (176, 95.31), (192, 99.65), (208, 105.72), (224, 109.83), (240, 113.66),
-         (256, 118.14))}
-ROUND_REST_MS = ((1, 7.21), (4, 10.64), (8, 13.60), (16, 23.44))
+    1: ((1, 37.02), (2, 37.33), (3, 37.61), (4, 37.83), (5, 38.11), (6, 38.23), (7, 38.22), (8, 38.43), (9, 38.54),
+        (10, 38.65), (11, 38.87), (12, 39.17), (13, 39.15), (14, 39.27), (15, 39.49), (16, 39.68)),
+    4: ((4, 38.21), (8, 38.82), (12, 39.33), (16, 39.96), (20, 40.93), (24, 41.74), (28, 43.67), (32, 44.33),
+        (36, 45.89), (40, 46.49), (44, 49.16), (48, 49.97), (52, 50.41), (56, 50.91), (60, 51.42), (64, 52.13)),
+    8: ((8, 40.11), (16, 41.34), (24, 42.61), (32, 45.33), (40, 47.04), (48, 50.10), (56, 51.53), (64, 53.42),
+        (72, 57.83), (80, 59.83), (88, 61.51), (96, 63.49), (104, 68.02), (112, 70.28), (120, 72.88), (128, 75.21)),
+    16: ((16, 43.88), (32, 47.85), (48, 51.91), (64, 54.96), (80, 61.47), (96, 66.23), (112, 72.25), (128, 76.96),
+         (144, 93.63), (160, 95.82), (176, 100.05), (192, 102.00), (208, 109.56), (224, 113.04), (240, 116.89),
+         (256, 120.73))}
+ROUND_REST_MS = ((1, 7.32), (4, 9.98), (8, 14.73), (16, 25.55))
 ROUND_VERIFY_MS_W = {1: {                                                                                 # world 1
-    1: ((1, 68.19), (2, 68.36), (3, 68.62), (4, 68.63), (5, 69.04), (6, 69.24), (7, 69.58), (8, 69.86), (9, 71.24),
-        (10, 71.39), (11, 71.61), (12, 71.69), (13, 72.11), (14, 72.22), (15, 72.32), (16, 72.46)),
-    4: ((4, 70.04), (8, 70.77), (12, 72.31), (16, 72.92), (20, 73.57), (24, 74.34), (28, 75.03), (32, 75.27),
-        (36, 83.22), (40, 83.65), (44, 84.28), (48, 84.89), (52, 86.28), (56, 86.84), (60, 87.77), (64, 88.44)),
-    8: ((8, 72.48), (16, 74.42), (24, 75.43), (32, 76.56), (40, 84.19), (48, 85.76), (56, 87.65), (64, 89.58),
-        (72, 94.98), (80, 96.49), (88, 98.36), (96, 100.51), (104, 103.73), (112, 103.93), (120, 106.30),
-        (128, 108.46))}}
-ROUND_REST_MS_W = {1: ((1, 11.71), (4, 15.62), (8, 19.63))}
+    1: ((1, 68.57), (2, 68.80), (3, 69.04), (4, 69.17), (5, 69.46), (6, 69.53), (7, 69.70), (8, 69.90), (9, 70.96),
+        (10, 71.14), (11, 71.33), (12, 71.51), (13, 71.77), (14, 71.93), (15, 72.12), (16, 72.27)),
+    4: ((4, 70.62), (8, 71.20), (12, 72.30), (16, 72.97), (20, 74.30), (24, 74.97), (28, 75.27), (32, 75.64),
+        (36, 82.93), (40, 83.51), (44, 84.20), (48, 84.78), (52, 85.84), (56, 86.82), (60, 87.39), (64, 88.28)),
+    8: ((8, 73.48), (16, 75.34), (24, 76.84), (32, 78.90), (40, 84.28), (48, 86.01), (56, 88.04), (64, 89.50),
+        (72, 98.62), (80, 99.39), (88, 101.13), (96, 102.91), (104, 105.32), (112, 107.57), (120, 109.48),
+        (128, 111.55))}}
+ROUND_REST_MS_W = {1: ((1, 11.70), (4, 15.46), (8, 21.70))}
 # r_1 … r_15: r_j = a_j / a_{j−1} from the emitted-length histogram of whole chains (every draft verified: no table,
-# P684 off; B 1 and 4, prose + code at the serving sampling, 576 sequence-rounds a world) — each world its own
-# measurement, as its check ran (the two agree within the samples: world 1 emitted 1…16 134/144/83/72/35/30/26/11/4/7/3/
-# 2/1/3/2/19, world 2 142/127/108/51/42/30/13/14/7/7/3/1/2/1/4/24)
-DRAFT_RATES = (0.753, 0.707, 0.648, 0.744, 0.716, 0.717, 0.829, 0.778, 0.857, 0.833, 0.914, 0.969, 0.935, 0.966,
-               0.857)                                                                                     # world 2
-DRAFT_RATES_W = {1: (0.767, 0.674, 0.721, 0.665, 0.755, 0.722, 0.667, 0.788, 0.902, 0.811, 0.900, 0.926, 0.960, 0.875,
-                     0.905)}                                                                              # world 1
+# P684 off; B 1 and 4, prose + code at the serving sampling, 576 sequence-rounds a world, 12-23) — each world its own
+# measurement (world 1 emitted 1…16 137/115/105/67/37/29/15/16/9/7/4/7/2/1/2/23, world 2 137/138/97/69/41/42/15/9/8/3/3/
+# 4/3/1/1/5: the rates past j ≈ 8 rest on few chains)
+DRAFT_RATES = (0.762, 0.686, 0.678, 0.662, 0.696, 0.553, 0.712, 0.757, 0.714, 0.850, 0.824, 0.714, 0.700, 0.857,
+               0.833)                                                                                     # world 2
+DRAFT_RATES_W = {1: (0.762, 0.738, 0.676, 0.694, 0.757, 0.748, 0.826, 0.775, 0.836, 0.848, 0.897, 0.800, 0.929, 0.962,
+                     0.920)}                                                                              # world 1
 # th[2 …] — only without a table (GLM-5.3-Flash P3303's values)
 DRAFT_TH = (0.45, 0.42, 0.40, 0.39, 0.39, 0.38) + (0.38,) * 8
 # The check (drafter rule (5), glim u5 12-19, one load a world: prose + code at the serving sampling and at T 0, B 1 /
@@ -129,7 +128,7 @@ def draft_args(S):
 
 def verify_note(S):
     """the start line's words for how a round's drafts are verified"""
-    return "verify lengths by the round-cost table (drafter rule 12-13; measured 12-19, world %d)" % _world(S)
+    return "verify lengths by the round-cost table (drafter rule 12-13; measured 12-23, world %d)" % _world(S)
 
 
 KV_DTYPES = ("nvfp4", "bf16")
