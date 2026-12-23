@@ -22,10 +22,59 @@ float bf16_value(uint16_t x) {
   std::memcpy(&f, &u, 4);
   return f;
 }
+// fp32 → the nearest bf16 (ties to even), as fp32 (a bf16 tensor op's rounding; finite inputs)
+float bf16_rn(float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, 4);
+  u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+
+// Meta muse-inference's global scales of an NVFP4 group (the linears sharing one weight_scale_2: q ‖ k ‖ v ‖ gate,
+// o_proj, gate ‖ up, down, lm_head, embed_tokens) — MU loaders/convert_hf_checkpoint.py:433-452 _nvfp4_amax, :323-327
+// nvfp4_global_scale, :474-483: the BF16 amax ModelOpt stored as ws2 = amax / 2688, amax = bf16(fl(ws2 · 2688)), its
+// fl(fl32(amax) / 2688) within 8 fp32 ulps of ws2 (else ws2 is not a BF16 amax / 2688: the start fails, as muse's
+// converter does); gs = fl(fl(1 / amax) · 2688) (CudaNVFP4Tensor.global_scale: the 16-bit decode's e4m3 / gs), pts =
+// fl(fl32(amax) / 2688) (per_tensor_scale: the W4A4 epilogue's α = fl(fl(1 / gs_a) · pts)). Host fp32 arithmetic, each
+// operation one IEEE rounding (torch's CPU ops: tensor ⊙ Python scalar in fp32, torch.reciprocal, the IEEE quotient).
+struct MuseScale {
+  float amax = 0.f, gs = 0.f, pts = 0.f;
+  int ulps = 0;  // fl(amax / 2688) − ws2 in fp32 ulps (|·| ≤ 8)
+};
+MuseScale muse_scale(float ws2, const std::string& group) {
+  if (!(ws2 > 0.f) || !std::isfinite(ws2))
+    qlog::fail("load", "%s: weight_scale_2 %g (a positive finite F32)", group.c_str(), double(ws2));
+  const float k2688 = 2688.f;  // NVFP4_GLOBAL_SCALE_NUMERATOR (6 · 448)
+  MuseScale m;
+  const float prod = ws2 * k2688;  // fl(ws2 · 2688)
+  m.amax = bf16_rn(prod);
+  if (!(m.amax >= 1e-12f)) qlog::fail("load", "%s: weight_scale_2 %g is below 1e-12 / 2688", group.c_str(), double(ws2));
+  const float restored = m.amax / k2688;
+  int32_t ri, wi;
+  std::memcpy(&ri, &restored, 4);
+  std::memcpy(&wi, &ws2, 4);
+  const long long d = (long long)ri - (long long)wi;
+  if (d > 8 || d < -8)
+    qlog::fail("load", "%s: weight_scale_2 %.9g is not a BF16 amax / 2688 (%lld ulps from bf16(ws2 · 2688) / 2688)",
+               group.c_str(), double(ws2), d);
+  m.ulps = int(d);
+  const float rcp = 1.f / m.amax;  // torch.reciprocal (clamp(min = 1e-12): amax ≥ 1e-12 here)
+  m.gs = rcp * k2688;
+  m.pts = m.amax / k2688;
+  return m;
+}
 
 struct Loader {
   const Weights& W;
   size_t bytes = 0;
+  int groups = 0, max_ulps = 0;  // muse_scale's groups and their largest |ulps| (the load line)
+
+  MuseScale scale(float ws2, const std::string& group) {
+    const MuseScale m = muse_scale(ws2, group);
+    groups++, max_ulps = std::max(max_ulps, m.ulps < 0 ? -m.ulps : m.ulps);
+    return m;
+  }
 
   template <class T>
   T* dev(const void* h, size_t nb) {
@@ -78,7 +127,10 @@ struct Loader {
       n += x.n;
     }
   }
-  // W4A16: one global scale for the fused linear (the parts must share it — the checkpoint's QAT rule)
+  // W4A16: one global scale for the fused linear (the parts must share it — the checkpoint's QAT rule; muse's converter
+  // fails on unequal ones too), then muse-inference's 16-bit decode (kernels/linear lin_nvfp4_muse, div: each weight
+  // bf16(fl(e2m1 · fl(e4m3 / gs))), the sums not scaled — CB triton/kernels/nvfp4_quantized_gemm.py:334-385
+  // _block_factor / _decode_pair with DIV_PTS, nvfp4_small_m_gemm.py)
   Lin a16(const std::vector<std::string>& ps) {
     std::vector<Part> v;
     for (const auto& p : ps) v.push_back(part(p));
@@ -90,32 +142,48 @@ struct Loader {
     int n, k;
     cat(v, c, s, n, k);
     Lin L = lin_load_nvfp4(n, k, c.data(), s.data(), v[0].g);
+    lin_nvfp4_muse(L, scale(v[0].g, ps[0]).gs, true);
     bytes += size_t(L.npad) * (k / 2 + k / 16);
     return L;
   }
-  // W4A4: the common format library's NVFP4 W4A4 (gemm_upload: SGLang's merged-module factors over the names — α =
-  // max(input_scale) · max(weight_scale_2), gs = 1 / max(input_scale)); the parts' scales checked equal here (the
-  // checkpoint's QAT rule for gate ‖ up — glim-s1: every layer; a difference is said, the official max is used)
+  // W4A4: the common format library's NVFP4 W4A4 (gemm_upload: the codes, scales and gs = fl(1 / max(input_scale)),
+  // rgs = fl(1 / gs)); the parts' scales checked equal here (the checkpoint's QAT rule for gate ‖ up — glim-s1: every
+  // layer; muse's converter fails on a difference, here it is said and the max used), then muse-inference's arithmetic
+  // (CB triton/kernels/nvfp4_quantized_gemm.py:411-466 _fused_activation, :700-778 _w4a4 / _global_scale,
+  // nvfp4_gated_gemm.py:40-45, 150-156): α = fl(g · pts) with g = fl(1 / gs) (= rgs, checked) and the group's pts
+  // (muse_scale), the quantizer's os = gs / e4m3 (GemmLin::os_div), glu: SwiGLU on the fp32 halves (GemmLin::glu_f32)
   GemmLin a4(const std::vector<std::string>& ps, int glu) {
-    float isc = -1.f, g = -1.f;
+    float isc = -1.f, w2 = -1.f;
     for (const auto& p : ps) {
       want(p + ".weight", "U8");
       want(p + ".weight_scale", "F8_E4M3");
-      const float i = scalar(p + ".input_scale"), w2 = scalar(p + ".weight_scale_2");
-      if (isc >= 0.f && (i != isc || w2 != g))
+      const float i = scalar(p + ".input_scale"), ws2 = scalar(p + ".weight_scale_2");
+      if (isc >= 0.f && (i != isc || ws2 != w2))
         qlog::info("load", "%s: the fused parts' scales differ (input_scale %g / %g, weight_scale_2 %g / %g) — the "
-                   "official max is used", p.c_str(), double(isc), double(i), double(g), double(w2));
-      isc = std::max(isc, i), g = std::max(g, w2);
+                   "max is used", p.c_str(), double(isc), double(i), double(w2), double(ws2));
+      isc = std::max(isc, i), w2 = std::max(w2, ws2);
     }
-    if (!(isc > 0.f) || !(g > 0.f)) qlog::fail("load", "%s: input_scale %g, weight_scale_2 %g", ps[0].c_str(), isc, g);
+    if (!(isc > 0.f) || !(w2 > 0.f)) qlog::fail("load", "%s: input_scale %g, weight_scale_2 %g", ps[0].c_str(), isc, w2);
     std::vector<std::string> names;
     for (const auto& p : ps) names.push_back(p + ".weight");
     GemmLin L = gemm_upload(W, names, glu);
     if (L.fmt != kGemmNv4A4) qlog::fail("load", "%s: format %d, want NVFP4 W4A4 (%d)", ps[0].c_str(), L.fmt, kGemmNv4A4);
+    const float gsa = 1.f / isc, g = 1.f / gsa;  // muse: gs_a = div_rn(1, input_scale), G = div_rn(1, gs_a)
+    if (L.gs != gsa || L.rgs != g)
+      qlog::fail("load", "%s: gemm_upload's gs %.9g / rgs %.9g, want fl(1 / input_scale) %.9g / its reciprocal %.9g",
+                 ps[0].c_str(), double(L.gs), double(L.rgs), double(gsa), double(g));
+    const float al = g * scale(w2, ps[0]).pts;  // α = fl(g · pts) (_global_scale: g · pts in fp32 first)
+    if (!(al >= 1.17549435e-38f) || !(al <= 3.40282347e38f))
+      qlog::fail("load", "%s: α %g leaves fp32's normal range (muse scales twice there — not built)", ps[0].c_str(),
+                 double(al));
+    L.alpha[0] = L.alpha[1] = al;
+    L.os_div = 1;
+    L.glu_f32 = glu ? 1 : 0;
     bytes += size_t(L.npad) * (size_t(L.k) / 2 + size_t(L.k) / 16);
     return L;
   }
-  // a per-layer norm as fp32 (1 + w)
+  // a per-layer norm as fp32 of bf16(w + 1) — muse's gain (MU loaders/convert_hf_checkpoint.py:301-308 norm_gain: "the
+  // reference adds the gain center to the BF16 weight in BF16", held in fp32)
   float* norm1p(const std::string& n) {
     want(n, "BF16");
     auto b = W.slice(n);
@@ -124,7 +192,7 @@ struct Loader {
     for (int i = 0; i < kHidden; i++) {
       uint16_t x;
       std::memcpy(&x, b.data() + 2 * i, 2);
-      v[i] = 1.f + bf16_value(x);
+      v[i] = bf16_rn(bf16_value(x) + 1.f);
     }
     return dev<float>(v.data(), v.size() * 4);
   }
@@ -149,7 +217,7 @@ ModelW load_model(const Weights& W) {
   const int world = W.world(), rank = W.rank();
   if (world != 1 && world != 2) qlog::fail("load", "world %d: the tensor table's placement is world 1 or 2", world);
   const auto t0 = std::chrono::steady_clock::now();
-  Loader ld{W, 0};
+  Loader ld{W};
   ModelW M;
   M.world = world, M.rank = rank;
   const int qr = kQHeads * kHeadDim / world, kvr = kKvHeads * kHeadDim / world, fr = kFfn / world;
@@ -179,7 +247,8 @@ ModelW load_model(const Weights& W) {
   {
     Loader::Part e = ld.part(P + "embed_tokens");
     if (e.n != kVocab / world || e.k != kHidden) qlog::fail("load", "embed_tokens: %d×%d on this rank", e.n, e.k);
-    M.embed.rows = e.n, M.embed.row0 = rank * (kVocab / world), M.embed.k = e.k, M.embed.g = e.g;
+    M.embed.rows = e.n, M.embed.row0 = rank * (kVocab / world), M.embed.k = e.k;
+    M.embed.g = ld.scale(e.g, P + "embed_tokens").gs;  // (the gather's e4m3 / gs: muse's _embedding with DIV_PTS)
     M.embed.codes = ld.dev<uint8_t>(e.c.data(), e.c.size());
     M.embed.scales = ld.dev<uint8_t>(e.s.data(), e.s.size());
   }
@@ -187,8 +256,9 @@ ModelW load_model(const Weights& W) {
   if (M.head.n != kVocab / world || M.head.k != kHidden) qlog::fail("load", "lm_head: %d×%d on this rank", M.head.n, M.head.k);
   M.norm = ld.norm_f32(P + "norm.weight");
   M.bytes = ld.bytes;
-  qlog::info("load", "rank%d · world %d · text weights %.2f GiB on the device · %.0f s", rank, world,
-             M.bytes / double(1 << 30), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  qlog::info("load", "rank%d · world %d · text weights %.2f GiB on the device · muse global scales: %d groups, "
+             "weight_scale_2 within %d ulps of bf16 amax / 2688 · %.0f s", rank, world, M.bytes / double(1 << 30),
+             ld.groups, ld.max_ulps, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
   return M;
 }
 

@@ -22,18 +22,28 @@ This product includes code ported from or written after:
   vLLM (Meta's pull request https://github.com/vllm-project/vllm/pull/75696 @ 9a768a06), Apache License 2.0,
     Copyright contributors to the vLLM project — server/chat_model.py's reply parser follows its Muse parsers' Glimmer
     profile (vllm/tool_parsers/muse_tool_parser.py, muse_glimmer_tool_parser.py, vllm/reasoning/muse_reasoning_parser.py:
-    message segmentation, header rules, the ATEM call and parameter patterns, value decoding, name mapping);
+    message segmentation, header rules, value decoding);
     server/media.py follows its multimodal processing (vllm/model_executor/models/muse_glimmer.py: _smart_resize,
     _sample_video_indices, _resize_video_frames, the prompt replacements); engine/tests/chat_check.py ports the
-    parser's pure functions as its oracle.
+    parser's message split as its oracle.
   SGLang (Meta's pull request https://github.com/sgl-project/sglang/pull/59492 @ 871b8b40), Apache License 2.0,
     Copyright the SGLang team — server/chat_model.py's unframed-text and header-prefix rules
     (python/sglang/srt/function_call/muse_glimmer_format.py could_start_header, parser/reasoning_parser.py
-    MuseGlimmerDetector); server/media.py's image resize filter, video sampling and patch layout
+    MuseGlimmerDetector); server/media.py's video sampling and patch layout
     (configs/muse_glimmer_processing.py, multimodal/processors/muse_glimmer.py); tools/ref/mg15_vision_ref.py's vision
     position-grid lookup (muse_glimmer_bilinear_pos_embed_lookup), image aspect-size and video frame-sampling helpers;
     tools/ref/mg15_tower_ref.py's muse_glimmer_bilinear_pos_embed_lookup, pixel_shuffle / _pool_video_features and the
     processor's patch layout (models/muse_glimmer.py, configs/muse_glimmer_processing.py; each file says so).
+  ExecuTorch (pytorch/executorch @ 3c0b0e2a, examples/models/muse-glimmer and backends/cuda: the CUDA build of Meta's
+    muse-inference @ 57869f06), BSD-style License, Copyright (c) Meta Platforms, Inc. and affiliates — the engine's
+    arithmetic is written after it (the NVFP4 and MXFP8 conversions and quantizers of backends/cuda nvfp4_tensor.py,
+    triton/kernels/nvfp4_quantized_gemm.py, nvfp4_small_m_gemm.py, nvfp4_gated_gemm.py, nvfp4_mxfp8.py, nvfp4_kv.py;
+    the model's rounding points of examples/models/muse-glimmer model/model.py, model/dflash2.py,
+    source_transformations/cuda.py, loaders/convert_hf_checkpoint.py; the vision RoPE table of vision/preprocess.h —
+    written anew, no code copied); server/chat_model.py's tool-call parser (serving/tool_parsers/atem.py _Syntax,
+    _tool_blocks, AtemToolCallDetector; serving/framing.py FenceTracker, wire_tool_name), its ToolArgs (tool
+    arguments typed by their schema: serving/tool_parsers/schema.py ToolSchema.coerce, _property, _declares) and its
+    join of a reply's visible messages and of a message's text parts (serving/serve.py, serving/stream_parser.py); server/media.py's LANCZOS picture resize (vision/preprocess.h).
   transformers (muse_glimmer @ 6829bfa6), Apache License 2.0, Copyright the Hugging Face team — server/media.py's
     smart_resize, image patch layout, convert_to_rgb and EXIF handling (image_processing_muse_glimmer.py,
     processing_muse_glimmer.py, image_transforms.py); server/chat_model.py's generation tag (AssistantTracker,
@@ -42,10 +52,11 @@ This product includes code ported from or written after:
     index and apply_rotary_pos_emb_vision (each file says so).
 
 The model's math (docs/model.md) and the reference forwards (tools/ref/mg15_ref.py, mg15_vision_ref.py,
-mg15_tower_ref.py, dfl2_ref.py, mg15_quant.py) are written from Meta's SGLang pull request #59492 @ 871b8b40
-(python/sglang/srt/models/muse_glimmer.py, dflash.py, layers/quantization/modelopt_quant.py,
-configs/muse_glimmer_processing.py) — the DFlash-2 drafter's from Meta's vLLM pull request #75696 @ 9a768a06
-(model_executor/models/qwen3_dflash2.py, v1/worker/gpu/spec_decode/dflash2/) — cross-checked with that vLLM pull request
+mg15_tower_ref.py, dfl2_ref.py, mg15_quant.py) follow Meta's muse-inference @ 57869f06 (Apache License 2.0) — its
+CUDA NVFP4 build in ExecuTorch @ 3c0b0e2a (above) for every rounding point — with the structure from Meta's SGLang pull
+request #59492 @ 871b8b40 (python/sglang/srt/models/muse_glimmer.py, dflash.py, layers/quantization/modelopt_quant.py,
+configs/muse_glimmer_processing.py), the DFlash-2 drafter's from Meta's vLLM pull request #75696 @ 9a768a06
+(model_executor/models/qwen3_dflash2.py, v1/worker/gpu/spec_decode/dflash2/), cross-checked with that vLLM pull request
 (model_executor/models/muse_glimmer.py) and transformers muse_glimmer @ 6829bfa6 (Apache License 2.0).
 
 Not part of this repository (fetched by ./start.sh download, each under its own license):

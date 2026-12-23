@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """test_glue.py — the glue family (engine/src/kernels/glue), one GPU run:
 1. norm_weight == fp32(w) + 1 / fp32(w) (bits)
-2. embed_gather vs SGLang's ModelOptNvfp4EmbeddingMethod.embedding in torch (bits): the checkpoint's own rows when
-   /models holds it (64 token ids: 0 … 199999, the specials 200000 / 200008 / 201818 / 202047), else random codes; a
-   vocabulary part (v0 > 0: ids outside → 0 rows)
+2. embed_gather vs muse-inference's NVFP4 embedding in torch (bits; executorch backends/cuda @3c0b0e2a
+   triton/kernels/nvfp4_quantized_gemm.py:1509-1538 with DIV_PTS: bf16(e2m1 · fl(e4m3 / gs)), gs the embedding's
+   global scale as muse's converter makes it — examples/models/muse-glimmer loaders/convert_hf_checkpoint.py:433-485):
+   the checkpoint's own rows when /models holds it (64 token ids: 0 … 199999, the specials 200000 / 200008 / 201818 /
+   202047), else random codes; a vocabulary part (v0 > 0: ids outside → 0 rows)
 3. embed_out / post_add_norm / rms_norm vs the transformers form in torch (MuseGlimmerRMSNorm / CenteredRMSNorm, the
    sandwich: fp32 norm, × (1 + w), one rounding, bf16 add) — share of values differing < 0.2 % (the sum order: a
    last-bit rstd) and rel rms < 1e-3 (max rel as info: a 1-ulp z under a cancelling h + z is large relative to h');
@@ -18,9 +20,12 @@
    removes r after the norm; Mac calibration 12-19: ≤ 8.5e-5 from bf16 z), a row with a planted v component > 0.1 off;
    a row alone (dec form) == inside the batch (bits)
 3d. P4733 ffn_inq × ablit: post_add_norm_q (the boundary + the FFN input's NVFP4 bytes, gate ‖ up's gs / rgs from the
-   checkpoint's layer-0 input_scale) == post_add_norm(_ab) + gemm_act_quant_nv4 (the ffn_inq-off path) — h, x, codes,
-   scales bitwise; ablit off and on (3c's writers); x not written (the engine's form) and a row alone (dec form) the same
-4. logit_softcap vs 20 · tanh(z · 0.196… / 20) in fp32 torch, −inf past vreal
+   checkpoint's layer-0 input_scale, os_div on — the engine's muse form) == post_add_norm(_ab) + gemm_act_quant_nv4 (the
+   ffn_inq-off path) — h, x, codes, scales bitwise; ablit off and on (3c's writers); x not written (the engine's form)
+   and a row alone (dec form) the same; and the off path's codes / scales == muse's torch quantizer (nvfp4_tensor.py
+   _activation_reference: os = gs / bs, +0 codes where bs = 0) on the same x
+4. logit_softcap vs muse's _soft_cap in fp32 torch (model/model.py:690-694 on the head's bf16 value: fl(bf16(z) ·
+   0.196…) not rounded, / 20 → tanh → × 20), −inf past vreal
 5. ms (L2 flushed, CUDA events, median of 7) vs the bytes floor at 237.6 GB/s: post_add_norm at M 1 / 4 / 16 / 64 /
    8192, embed_gather + embed_out at M 64 / 8192, logit_softcap 16 / 64 rows × 101,024 (TP2's head half)
   tools/agent.sh s2c --gpu python3 engine/tests/test_glue.py      (--build: compile only; --no-time)"""
@@ -138,32 +143,37 @@ w_in, w_post, w_pre, w_fin = W["input_layernorm"], W["post_attention_layernorm"]
 LUT = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float32, device=dev)
 
 
-def emb_ref(codes, scales, g):  # SGLang ModelOptNvfp4EmbeddingMethod.embedding: vals · (scale.float() · g) → bf16
+def emb_ref(codes, scales, gs):  # muse _embedding (DIV_PTS): vals · fl(scale.float() / gs) → bf16
     rows = codes.shape[0]
     c = torch.empty(rows, H, dtype=U8, device=dev)
     c[:, 0::2] = codes & 0x0F
     c[:, 1::2] = codes >> 4
     mag = LUT[(c & 0x7).long()]
     vals = torch.where(c & 0x8 != 0, -mag, mag)
-    eff = scales.view(F8).float() * g.float()
+    eff = scales.view(F8).float() / gs.float()
     return (vals.view(rows, H // 16, 16) * eff.unsqueeze(-1)).view(rows, H).to(BF)
+
+
+def muse_gs(ws2):  # muse's global scale of a group (convert_hf_checkpoint.py:440, 323-327 — the engine's load.cc muse_scale)
+    amax = (ws2.float().reshape(()).cpu() * 2688.0).bfloat16()
+    return (torch.reciprocal(amax.float().clamp(min=1e-12)) * 2688.0).reshape(1).to(dev)
 
 
 toks = list(range(0, 200000, 3301))[:59] + [200000, 200008, 201818, 202047, 199999]
 if ck:
     codes = ck(P + "embed_tokens.weight", toks).to(dev)
     scales = ck(P + "embed_tokens.weight_scale", toks).view(U8).to(dev)
-    gsc = ck(P + "embed_tokens.weight_scale_2").float().reshape(1).to(dev)
+    gsc = muse_gs(ck(P + "embed_tokens.weight_scale_2"))
 else:
     codes = torch.randint(0, 256, (len(toks), H // 2), dtype=U8, device=dev, generator=g0)
     scales = (torch.rand(len(toks), H // 16, device=dev, generator=g0) * 300 + 1).to(F8).view(U8)
-    gsc = torch.tensor([1.3e-3], device=dev)
+    gsc = muse_gs(torch.tensor(1.3e-3))
 n = len(toks)
 tk = torch.arange(n, dtype=I32, device=dev)  # the sampled rows as a table of their own
 e = torch.empty(n, H, dtype=BF, device=dev)
 m.embed_gather(tk, codes, scales, gsc, 0, e, False)
 er = emb_ref(codes, scales, gsc)
-check("embed_gather", same_bits(e, er), f"{n} rows{' of the checkpoint' if ck else ''} == SGLang's dequant (bits)")
+check("embed_gather", same_bits(e, er), f"{n} rows{' of the checkpoint' if ck else ''} == muse's gather (bits)")
 # a vocabulary part: rows [v0, v0 + n) of a table; ids below / above → 0 rows
 v0 = 1000
 tp = torch.tensor([v0 - 1, v0, v0 + 5, v0 + n - 1, v0 + n, -1, 3], dtype=I32, device=dev)
@@ -281,11 +291,31 @@ if ck:
     isc = max(ck(P + f"layers.0.mlp.{n_}.input_scale").float().reshape(-1)[0] for n_ in ("gate_proj", "up_proj"))
 else:
     isc = torch.tensor(20.0 / 2688.0)
-gs_t = torch.tensor(1.0) / isc.float()  # (gemm_upload: gs = 1.0f / is, rgs = 1.0f / gs — fp32)
+gs_t = torch.tensor(1.0) / isc.float()  # (gemm_upload: gs = 1.0f / is, rgs = 1.0f / gs — fp32; muse's div_rn too)
 rgs_t = torch.tensor(1.0) / gs_t
 gs_, rgs_ = gs_t.item(), rgs_t.item()
 say("glue", f"ffn_inq: gs {gs_:.6g} (input_scale {isc.item():.6g}{' of layer 0' if ck else ', no checkpoint'})")
 FQ, FQS = H // 2, H // 16
+
+
+def muse_act(x, act_scale):  # muse's torch quantizer (nvfp4_tensor.py:103-119, 153-178, "qat" order) → packed codes, scales
+    mx, k = x.shape
+    xb = x.to(torch.bfloat16).float()
+    blocks = torch.where(xb.isnan(), 0.0, xb).reshape(mx, k // 16, 16)
+    block_max = blocks.abs().amax(2)
+    gs = torch.ones_like(block_max[:, :1]) / act_scale.float().reshape(1, 1).to(dev)
+    sixth = torch.tensor(1 / 6, dtype=torch.float32, device=dev)
+    sf = ((block_max.float() * sixth) * gs).clamp(0, 448).to(F8)
+    sf32 = sf.float()
+    nz = sf32 != 0
+    mult = gs / torch.where(nz, sf32, 1.0)
+    v = torch.where(nz[:, :, None], blocks * mult[:, :, None], 0.0)
+    aa = v.abs()
+    cd = sum((aa > t) if st else (aa >= t) for t, st in zip((0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0), (1, 0) * 4))
+    cd = torch.where(v.isnan(), 0, cd | (v.signbit().long() << 3)).reshape(mx, k).to(U8)
+    return cd[:, 0::2] | (cd[:, 1::2] << 4), sf.view(U8)
+
+
 for l_, k_, v_, s_, wp_ in [(None, "off", E0, 0.0, w_post)] + writers:
     tg = "ffn_inq ablit off" if l_ is None else f"ffn_inq ablit L{l_} {k_}"
     avb = av.clone()
@@ -294,29 +324,34 @@ for l_, k_, v_, s_, wp_ in [(None, "off", E0, 0.0, w_post)] + writers:
     hA, xA = hv.clone(), torch.empty(M, H, dtype=BF, device=dev)
     qA, sA = torch.zeros(M, FQ, dtype=U8, device=dev), torch.zeros(M, FQS, dtype=U8, device=dev)
     m.post_add_norm_ab(avb, wp_, hA, w_pre, xA, E0, False, v_, s_)
-    m.act_quant_nv4(xA, gs_, rgs_, qA, sA)
+    m.act_quant_nv4(xA, gs_, rgs_, True, qA, sA)
     hB, xB = hv.clone(), torch.empty(M, H, dtype=BF, device=dev)
     qB, sB = torch.full((M, FQ), 0x5A, dtype=U8, device=dev), torch.full((M, FQS), 0x5A, dtype=U8, device=dev)
-    m.post_add_norm_q(avb, wp_, hB, w_pre, xB, gs_, rgs_, qB, sB, False, v_, s_)
+    m.post_add_norm_q(avb, wp_, hB, w_pre, xB, gs_, rgs_, True, qB, sB, False, v_, s_)
     check(f"{tg} (x written)", same_bits(hA, hB) and same_bits(xA, xB) and torch.equal(qA, qB) and torch.equal(sA, sB),
           "h, x, codes, scales == off path (bits)")
     hC = hv.clone()
     qC, sC = torch.full((M, FQ), 0xA5, dtype=U8, device=dev), torch.full((M, FQS), 0xA5, dtype=U8, device=dev)
-    m.post_add_norm_q(avb, wp_, hC, w_pre, E0, gs_, rgs_, qC, sC, False, v_, s_)
+    m.post_add_norm_q(avb, wp_, hC, w_pre, E0, gs_, rgs_, True, qC, sC, False, v_, s_)
     check(f"{tg} (no x)", same_bits(hA, hC) and torch.equal(qA, qC) and torch.equal(sA, sC),
           "h, codes, scales == off path (bits)")
     hr = hv[7:8].clone()
     qr, sr = torch.zeros(1, FQ, dtype=U8, device=dev), torch.zeros(1, FQS, dtype=U8, device=dev)
-    m.post_add_norm_q(avb[7:8], wp_, hr, w_pre, E0, gs_, rgs_, qr, sr, True, v_, s_)
+    m.post_add_norm_q(avb[7:8], wp_, hr, w_pre, E0, gs_, rgs_, True, qr, sr, True, v_, s_)
     check(f"{tg} bits", same_bits(hr, hA[7:8]) and torch.equal(qr, qA[7:8]) and torch.equal(sr, sA[7:8]),
           "a row alone (dec form) == inside the batch")
     say("glue", f"{tg}: nonzero code bytes {int((qA != 0).sum())} / {qA.numel()}, scale bytes {int((sA != 0).sum())} / "
         f"{sA.numel()}")
+    if l_ is None:  # the off path's bytes vs muse's torch quantizer on the same x (os = gs / bs, +0 where bs = 0)
+        cq, sq = muse_act(xA, isc)
+        check(f"{tg} muse", torch.equal(qA, cq) and torch.equal(sA, sq),
+              "codes, scales == muse's _activation_reference (nvfp4_tensor.py:153-178) on the same x (bits)")
 
 # ---------------------------------------------------------------------------------------------------- 4. logits
 R, NV = 16, 4096
 z = torch.randn(R, NV, device=dev, generator=g0) * 60
-zr = CAP * torch.tanh((z * MULT) / CAP)
+mz = z.to(torch.bfloat16).float() * MULT  # muse: the head's bf16 value × 0.196 in fp32 (not rounded)
+zr = torch.tanh(mz / CAP) * CAP
 col0, vreal = 3 * NV, 3 * NV + NV - 100
 zr[:, NV - 100:] = float("-inf")
 zk = z.clone()
@@ -325,7 +360,8 @@ fin = torch.isfinite(zr)
 same = (zk[fin] == zr[fin]).float().mean().item()
 err = (zk[fin] - zr[fin]).abs().max().item()
 check("logit_softcap", err <= 4e-6 * CAP and torch.equal(torch.isinf(zk), ~fin),
-      f"vs 20·tanh(z·0.196/20) fp32: {100 * same:.2f} % bitwise equal, max |diff| {err:.2e}; −inf at ids ≥ vreal")
+      f"vs tanh(fl(bf16(z)·0.196)/20)·20 fp32: {100 * same:.2f} % bitwise equal, max |diff| {err:.2e}; −inf at ids ≥ "
+      "vreal")
 
 
 # ---------------------------------------------------------------------------------------------------- 3b. the dumps
@@ -333,12 +369,10 @@ def test_ref():
     from safetensors import safe_open
     NL = 52
     wts = {}
-    for l in range(NL):  # the four norms of every layer as the kernels take them (fp32, 1 + w)
+    for l in range(NL):  # the four norms of every layer as the loader makes them (fp32 of bf16(w + 1): muse's gain)
         for nm_ in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"):
             w = ck(P + f"layers.{l}.{nm_}.weight").to(dev)
-            out = torch.empty(H, device=dev)
-            m.norm_weight(w, True, out)
-            wts[(l, nm_)] = out
+            wts[(l, nm_)] = (w + 1.0).float()  # (w bf16: the sum rounded to bf16, model/load.cc norm1p)
     wf = torch.empty(H, device=dev)
     m.norm_weight(ck(P + "norm.weight").to(dev), False, wf)
     for name in ("short", "doc_long"):
@@ -354,7 +388,7 @@ def test_ref():
         uniq = sorted(set(tok))
         cr = ck(P + "embed_tokens.weight", uniq).to(dev)
         sr = ck(P + "embed_tokens.weight_scale", uniq).view(U8).to(dev)
-        gs = ck(P + "embed_tokens.weight_scale_2").float().reshape(1).to(dev)
+        gs = muse_gs(ck(P + "embed_tokens.weight_scale_2"))
         ix = torch.tensor([uniq.index(t_) for t_ in tok], dtype=I32, device=dev)
         e = torch.empty(Pn, H, dtype=BF, device=dev)
         m.embed_gather(ix, cr, sr, gs, 0, e, False)

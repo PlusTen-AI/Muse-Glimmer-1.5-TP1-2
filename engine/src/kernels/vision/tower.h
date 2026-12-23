@@ -38,9 +38,10 @@
 //   rope      q (columns 0 … 1535), k (1536 … 3071) of a q ‖ k ‖ v row, per head (96 dims): pair i < 48 = dims (i, i + 48)
 //             (rotate_half, NeoX) turned by (c, s) = (cos, sin)[pos][i mod 24] with pos = w + 1 for i < 24, h + 1 for
 //             i ≥ 24 (the reference's (width, height) + 1 layout): y_i = bf16(x_i ⊙ c − x_{i+48} ⊙ s), y_{i+48} =
-//             bf16(x_{i+48} ⊙ c + x_i ⊙ s) (apply_rotary_pos_emb_vision: fp32 math on bf16 cos / sin)
-//   rope tab  cos / sin [pos][j] = bf16(cosf / sinf(fp32(pos) ⊙ inv_j)), inv_j = 1 / 10000^(2j / 48) (fp32: the
-//             module buffer's values as torch computes them on the cpu, model/vision.cc)
+//             bf16(x_{i+48} ⊙ c + x_i ⊙ s) (fp32 math on fp32 cos / sin: Meta muse-inference model.py rotate_interleaved
+//             — x1·cos − x2·sin, x1·sin + x2·cos, fp32 for bf16 x — on its interleaved pairs; NeoX here: HF's layout)
+//   rope tab  cos / sin [pos][j] = fp32(cos / sin(pos · inv_j)), inv_j = 1 / 10000^(2j / 48), all in double (Meta
+//             muse-inference vision/preprocess.h make_2d_rope, the CUDA runtime's host tables; built on the host)
 //   attn      vit::attn per sequence: 16 heads × 96, o = softmax(q kᵀ / √96) v, bidirectional — the window layers'
 //             sequences are the windows, the full layers' a group's h·w rows (both contiguous in the window order)
 //   shuffle   u[l][d·4 + k] = s_k[d], k = 2·ir + ic of the output row's 2 × 2 block (pixel_shuffle: channel-major);
@@ -110,11 +111,11 @@ void pack(const bf16* pix, const int* orig, int P, bf16* x, cudaStream_t s);
 // the same from the processor's bytes (server/media.py: uint8 [n][1176]) and its normalization table fp32 [3][256]
 // (device): x[j][f] = bf16(table[c][bytes[orig(j)][f]]), c = (f mod 588) / 196 (the feature's channel)
 void pack_bytes(const uint8_t* bytes, const float* table, const int* orig, int P, bf16* x, cudaStream_t s);
-// the rope tables (device) [kRopeRows][24] bf16 each (rope tab above; inv the host's 24 fp32 inverse frequencies)
-void rope_table(const float* inv, bf16* cos, bf16* sin, cudaStream_t s);
+// the rope tables (device) [kRopeRows][24] fp32 each (rope tab above: computed on the host, copied; waits for s)
+void rope_table(float* cos, float* sin, cudaStream_t s);
 // qkv [P][4608] in place; pos [P] (device): (w + 1, h + 1) of each row's patch
 // vec (P2938 vis_rope_v): 8 pairs a thread with 16-B loads / stores — the same float operations (same bits)
-void rope(bf16* qkv, int P, const short2* pos, const bf16* cos, const bf16* sin, cudaStream_t s, bool vec = false);
+void rope(bf16* qkv, int P, const short2* pos, const float* cos, const float* sin, cudaStream_t s, bool vec = false);
 // x [P][1536] (the patch embedding), idx int4 / wt float4 [P] (device: the 4 corners of each row), tab [1024][1536]
 // (position_embedding_table), w / b ln_pre → r [P][1536]
 void pos_ln(const bf16* x, const int4* idx, const float4* wt, const bf16* tab, const bf16* w, const bf16* b, bf16* r,

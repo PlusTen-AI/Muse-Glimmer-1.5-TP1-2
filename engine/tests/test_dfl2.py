@@ -3,26 +3,34 @@
 kSelector; kernels/dsk dsk + dfl2) on one GPU: the checkpoint's assistant as stored (meta-models/Muse-Glimmer-1.5-30B-
 NVFP4-assistant @29586efd: NVFP4 W4A16 linears, BF16 convs / selector), the target's own pieces (its raw NVFP4 embedding
 as a bf16 table, its NVFP4 lm_head) and synthetic taps [rows][5 · 6656] (the draft's math does not care where they come
-from); the answer key tools/ref/dfl2_ref.py (the maker's forward at the dsk rounding points, the same weights, the same
-ring rounding). From GLM-5.3's unit (git f122f28^ models/glm-5.3/engine/tests/test_dfl2.py, passed 12-11). One run:
+from); the answer key tools/ref/dfl2_ref.py (the maker's forward — Meta muse-inference's forms as the engine's
+Config::muse_round: the conv and S at its rounding points, the NVFP4 weights in its 16-bit decode, the candidates on the
+bf16 head values, the ring bf16 —, the rest at the dsk points). From GLM-5.3's unit (git f122f28^
+models/glm-5.3/engine/tests/test_dfl2.py, passed 12-11). One run:
   python3 engine/tests/test_dfl2.py [--build] [--draft /draft/model.safetensors] [--target /models] [--no-time]
-                                    [--gate-only]
+                                    [--gate-only] [--kern] [--zlab]
+  k. --kern (then the run ends; no weights): the dfl2 kernels alone on random inputs (H 6656, group 16, block 16, 3
+     sequences; rank 256, 3 × 15 drafts): conv2 both forms == the reference's conv (dfl2_ref.conv muse / z-lab) bitwise,
+     every side; sel_edges: bf16(S muse) == S z-lab bitwise, S muse vs dfl2_ref.scores (its sum order: max |Δ| said,
+     bar a bf16 ulp of the pair term); cand_pack muse == the top 16 of the records' bf16 values (ties: the lower id),
+     z-lab == the records' first 16, bitwise (random records with bf16 ties at the cutoff)
+  --zlab: 0. and 1. with the drafter at z-lab's forms (Config::muse_round off: z-lab's conv / S points, the exact NVFP4
+     operands, fp32-ranked candidates) against the reference's z-lab form (exact weights)
   0. the checkpoint: config.json == the built shape (model/dflash.cc and the reference); the 36 global scales (q = k = v
      and gate = up within a layer; k across layers differ → the context K / V by layer: the loaded drafter says so);
-     the stored formats (BF16: the convs, hidden_projection, codebooks); no k / v scales (the FP8 ring: unit scale)
+     the stored formats (BF16: the convs, hidden_projection, codebooks); no k / v scales (said)
   1. gate, world 1, greedy, 4 sequences (contexts 1500 / 1100 / 700 / 2600 — the last wraps the 2176-row ring: the
      per-row window bound matters, the ctx calls of 2240 rows leave the ring's newest) vs the reference on the same
-     weights, for both KV forms ([model] kv_dtype fp8 — K, V e4m3 unit scale, the default — and bf16): the cache rows
+     weights, the ring bf16 (muse-inference's draft cache, whatever [model] kv_dtype says): the cache rows
      layer by layer (context and block K / V), the final-norm rows (relative error, bar 3× the reference's own spread:
      fp32 softmax vs bf16 P), the merged top 16 (ids as a set — a difference only between ids within the logit error
      of the 16th value — and unary values), hp, S (the reference's selector on the engine's candidates), every draft ==
      the reference's walk teacher-forced on the engine's drafts (or within the score error of it), the engine's drafts
-     == the greedy walk of its own S; max |Δ| per stage; the K / V ranges before rounding (e4m3 saturates past ±448:
-     said, not a failure — the drafts only propose)
-  2. world 2 (two ranks in this process, each cutting the whole file at load; the stand-in collectives; kv fp8) on the
+     == the greedy walk of its own S; max |Δ| per stage; the K / V ranges before rounding (said)
+  2. world 2 (two ranks in this process, each cutting the whole file at load; the stand-in collectives) on the
      target's real taps (s1's dumps' first rounds of 4 prompts — the synthetic taps are ill-conditioned for this drafter):
      both ranks the same drafts; drafts == world 1's or off a near-tie of world 1's scores; final rows rel < 5e-2
-  3. batch invariance and the library's new paths (world 1, kv fp8): sequence 0 alone == its rows in the 4-sequence
+  3. batch invariance and the library's new paths (world 1): sequence 0 alone == its rows in the 4-sequence
      call, bitwise (drafts, final rows, S), greedy and drawn (T 1, temperature-only draws; the q rows kept for the
      accept == the S rows drawn from, −inf off the 16); 8 sequences in one call (128 block rows > 64: Init::max_rows) ==
      the same in two calls of 4, bitwise; Switches::lengths: every sequence 15 drafts, the same drafts as without, a
@@ -30,11 +38,11 @@ ring rounding). From GLM-5.3's unit (git f122f28^ models/glm-5.3/engine/tests/te
      bitwise (a key's eager, capturing and replayed calls), also at anchors 8192 and 20000 (one window bucket)
   5. (before 4.) the target's real taps: s1's dumps (mg15_ref.py, an independent reference — Meta's CUDA rounding: the
      conv once in fp32, S and unary fp32 — drafter K / V bf16): each prompt's first round (r0.aux at r0.cpos, anchor
-     rounds.anchor[0] at rounds.pos[0]) on the kv bf16 instance — drafts == r0.drafts, or the first difference at a
+     rounds.anchor[0] at rounds.pos[0]) on the world 1 instance — drafts == r0.drafts, or the first difference at a
      near-tie of r0.scores (within 2 × the matched scores' max |Δ| + a bf16 ulp); the final rows vs r0.out (rel < 0.1:
      other rounding points), layer 0's context K / V vs d0.kc / d0.vc (rel < 2e-2); the first round's accepted drafts
      against r0.verify, the engine's and the reference's
-  4. ms (median of 8 calls), contexts 8K: a block at world 1 (B 1 / 4 / 8; kv fp8, and bf16 for its difference) and
+  4. ms (median of 8 calls), contexts 8K: a block at world 1 (B 1 / 4 / 8) and
      rank 0 of world 2 alone (its cut, no-op collectives; B 1 / 4 / 16), greedy and drawn, graph + PDL on; the context
      rows of a verify step (16 / 64 / 256 rows) and of a prompt chunk's last 2176 rows; vs the floor (each linear
      max(its bytes / 237 GB/s, its FLOP / 103 TFLOPS bf16 MMA) + the other bytes; the context pieces of 1024 rows each
@@ -83,6 +91,8 @@ ap.add_argument("--gate-only", action="store_true")  # 0. and 1. only
 ap.add_argument("--rows", action="store_true")  # 0. and 6. only (P3340 dfl_whole_m on == off, ms of both forms)
 ap.add_argument("--prof", action="store_true")  # with --rows: also the on form's kernels by device time
 ap.add_argument("--no-bits", action="store_true")  # with --rows: 6.'s bit checks skipped (ms / --prof only)
+ap.add_argument("--kern", action="store_true")  # k. only: the dfl2 kernels vs the reference (no weights)
+ap.add_argument("--zlab", action="store_true")  # 0. and 1. at z-lab's forms (Config::muse_round off)
 a = ap.parse_args()
 SRC = ["src/model/dflash.cc", "src/model/patches.cc", "src/core/drafter.cc", "src/kernels/dsk/dsk.cu",
        "src/kernels/dsk/dfl2.cu", "src/kernels/linear/linear.cu", "src/kernels/misc/misc.cu",
@@ -148,6 +158,72 @@ def seq_S(S, b):
     return x
 
 
+# k. the dfl2 kernels alone (no weights): conv2 both forms vs the reference bitwise, sel_edges muse vs z-lab
+if a.kern:
+    torch.manual_seed(1)
+    Bk, Gk, RK = 3, H // D.GROUP, 256
+    Mk = Bk * B16
+    xk = (torch.randn(Mk, H, device="cuda") * 2.0).bfloat16()
+    ck = (torch.randn(Mk, 4 * Gk, device="cuda") * 0.3).bfloat16()
+    bk = (1.0 + torch.randn(2, 2, H, device="cuda") * 0.2).bfloat16()  # [side][tap][H]
+    kok, kmsg = True, []
+    for muse in (True, False):
+        for side in (0, 1):
+            ye = LM.k_conv2(xk, ck, side, bk[side].contiguous(), B16, D.GROUP, muse)
+            yr = torch.cat([R.conv(xk[b * B16:(b + 1) * B16].float(), ck[b * B16:(b + 1) * B16].float(), side,
+                                   bk.float(), D, muse) for b in range(Bk)]).bfloat16()
+            nd_ = int((ye.view(torch.int16) != yr.view(torch.int16)).sum())
+            kok &= nd_ == 0
+            kmsg.append(f"{'muse' if muse else 'z-lab'} side {side}: {nd_} of {ye.numel()} differ")
+    pk = (torch.randn(Bk * ND * K16, RK, device="cuda")).bfloat16()
+    sk = (torch.randn(Bk * ND * K16, RK, device="cuda")).bfloat16()
+    hk = (torch.randn(Mk, RK, device="cuda") * 0.5).bfloat16()
+    uk = (torch.randn(Mk, K16, device="cuda") * 8.0).bfloat16().float()
+    Sm = LM.k_edges(pk, sk, uk, hk, Bk, B16, 1, ND, True)
+    Sz = LM.k_edges(pk, sk, uk, hk, Bk, B16, 1, ND, False)
+    rel_ = same(Sm.bfloat16(), Sz.bfloat16()) and same(Sm.bfloat16().float(), Sz)
+    nfp = int((Sm != Sz).sum())
+    dS, dbar = 0.0, 0.0
+    for b in range(Bk):  # the reference on the same rows (dfl2_ref.scores: predecessors of draft 0 = one row here)
+        for t in range(ND):
+            r = b * B16 + 1 + t
+            i0 = (b * ND + t) * K16
+            pair = R.rbf(torch.einsum("pr,cr->pc", R.rbf(pk[i0:i0 + K16].float() * hk[r].float()), sk[i0:i0 + K16].float()))
+            Sr = uk[r][None, :] + pair
+            dS = max(dS, float((Sm[b * ND + t] - Sr).abs().max()))
+            dbar = max(dbar, ulp(float(pair.abs().max())))
+    # cand_pack: records as sample_cands writes them (fp32 larger first, ties to the lower id), values on a coarse bf16
+    # grid plus fp32 jitter inside a bf16 step — bf16 ties at the 16th place, fp32 order against the id order
+    Mc = 64
+    rx = ((torch.randint(0, 24, (Mc, 64), device="cuda").float() * 0.125 + 20.0)
+          + torch.rand(Mc, 64, device="cuda") * 0.0625).float()
+    rid = torch.stack([torch.randperm(200000, device="cuda")[:64] for _ in range(Mc)]).int()
+    o_ = torch.argsort(rid.long(), dim=1, stable=True)
+    rx, rid = rx.gather(1, o_), rid.gather(1, o_)
+    o_ = torch.sort(rx, dim=1, descending=True, stable=True).indices  # (ids ascending first: ties to the lower id)
+    rx, rid = rx.gather(1, o_).contiguous(), rid.gather(1, o_).contiguous()
+    cm_i, cm_x = LM.k_cands(rid, rx, True)
+    cz_i, cz_x = LM.k_cands(rid, rx, False)
+    o_ = torch.argsort(rid.long(), dim=1, stable=True)  # the reference: ids ascending, then bf16 larger first (stable)
+    ri_, rb_ = rid.gather(1, o_), R.rbf(rx).gather(1, o_)
+    o_ = torch.sort(rb_, dim=1, descending=True, stable=True).indices[:, :K16]
+    cok = same(cm_i, ri_.gather(1, o_).contiguous()) and same(cm_x, rb_.gather(1, o_).contiguous()) \
+        and same(cz_i, rid[:, :K16].contiguous()) and same(cz_x, rx[:, :K16].contiguous())
+    cmov = int((cm_i != cz_i).any(1).sum())
+    kok &= rel_ and nfp > 0 and dS <= dbar and cok
+    say(f"k. conv2 vs dfl2_ref.conv bitwise: {' · '.join(kmsg)} · sel_edges: bf16(S muse) == S z-lab {rel_} ({nfp} of "
+        f"{Sm.numel()} fp32 values differ: the dropped rounding) · S muse vs the reference max |Δ| {dS:.2e} (bar a bf16 "
+        f"ulp of the pair term {dbar:.2e}) · cand_pack muse / z-lab == the reference bitwise {cok} ({cmov} of {Mc} rows "
+        f"differ between the forms) → {'PASS' if kok else 'FAIL'}")
+    sys.exit(0 if kok else 1)
+if a.zlab:
+    LM.set_zlab(True)
+    a.gate_only = True
+    say("--zlab: the drafter and the reference at z-lab's forms (Config::muse_round off: conv / S points, exact NVFP4 "
+        "operands, fp32-ranked candidates)")
+MU = not a.zlab  # Meta muse-inference's forms (the engine's Config::muse_round), or z-lab's
+
+
 def deq(codes, scales, g, out=torch.float32, rows=8192):
     """NVFP4 → the dequantized matrix on the GPU in row pieces (dequant's int64 temporaries stay small)"""
     n = codes.shape[0]
@@ -181,7 +257,7 @@ bf = sorted({k.split(".")[-2] if k.startswith("layers.") else k for k, t in fmt.
 kvs = sorted(k for k in hdr if k.endswith(("k_scale", "v_scale")))
 say(f"0. global scales: q = k = v and gate = up in every layer {grp_ok} · k_proj's differ across layers {kdiff} (→ the "
     f"context K / V by layer) · stored BF16 (besides norms / base kernels): {', '.join(bf)} · k / v scales in the "
-    f"checkpoint: {kvs or 'none (the FP8 ring: unit scale)'}")
+    f"checkpoint: {kvs or 'none'}")
 ok &= grp_ok
 
 # the target's pieces: its raw NVFP4 embedding (a bf16 table) and its NVFP4 head
@@ -272,7 +348,7 @@ def floor_ctx(W, rows, rowb):
 if a.rows:
     def mk(world, null, slots, on):
         LM.set_patch("dfl_whole_m", on)  # (Dflash2::load reads it: Init::whole_m)
-        return LM.make(a.draft, world, null, slots, CROWS, True, embed, hc, hs, float(hg))
+        return LM.make(a.draft, world, null, slots, CROWS, embed, hc, hs, float(hg))
 
     def sq6(idx, temp, lens):
         return [(b, lens[b], LAST[b % len(LAST)], temp, 0, 0.95 if temp else 1.0, 0.0, 1234 + b) for b in idx]
@@ -314,7 +390,7 @@ if a.rows:
             fill(h)  # ctx calls of ≤ 2240 rows: pieces of 1024 / 1024 / 192
             LM.set_sw(h, *ENG)
         rc1 = rings_eq(G1o, G1n, (0,))
-        say(f"6. world 1 (8 slots, kv fp8, {gib1:.2f} GiB, buffers {buf1:.3f} GiB): ring rows after the context calls "
+        say(f"6. world 1 (8 slots, {gib1:.2f} GiB, buffers {buf1:.3f} GiB): ring rows after the context calls "
             f"(8 sequences, 300 … 2600 rows) on == off: {rc1}")
         g6 &= rc1
         for temp in (0.0, 1.0):
@@ -443,20 +519,20 @@ if a.rows:
     say("ALL PASS" if ok else "FAILED")
     sys.exit(0 if ok else 1)
 
-# the reference's weights and head (shared by both KV forms' gates)
-Wd, wfmt = R.load(a.draft)
+# the reference's weights (decoded as the engine's form) and head
+Wd, wfmt = R.load(a.draft, muse=MU)
 Wt = R.Weights(Wd)
 if Wt.unused:
     say(f"tensors the reference does not use: {Wt.unused}")
 head = deq(hc, hs8, hg)  # fp32 [V, H]
 
 
-# 1. the gate for one KV form
-def gate(kv8, Wt, head):
-    tag = "kv fp8" if kv8 else "kv bf16"
-    G = LM.make(a.draft, 1, False, SLOTS, CROWS, kv8, embed, hc, hs, float(hg))
+# 1. the gate (the ring bf16)
+def gate(Wt, head):
+    tag = "kv bf16"
+    G = LM.make(a.draft, 1, False, SLOTS, CROWS, embed, hc, hs, float(hg))
     Rr, ROW, nd, _, gib, buf, split = LM.info(G)
-    KB = D.NKV * 128 * (1 if kv8 else 2)  # world 1: 8 kv heads — K, V e4m3 1024 B each, or bf16 2048 B each
+    KB = D.NKV * 128 * 2  # world 1: 8 kv heads — K, V bf16 2048 B each
     assert nd == ND and ROW == 2 * KB, (nd, ROW)
     say(f"1. {tag}: world 1 loaded (8 slots: 128 rows a call): {gib:.2f} GiB of drafter weights · buffers {buf:.3f} GiB "
         f"· ring {Rr} rows · cache row {ROW} B · context K / V by layer {split}")
@@ -467,8 +543,8 @@ def gate(kv8, Wt, head):
     I1 = I1.long()
     S1 = LM.scores(G, 0).clone()
     P1 = LM.hp(G, 0).float()
-    ref = R.Draft(Wt, embed, head, k_fp8=kv8, v_fp8=kv8)                   # FlashAttention's bf16 P
-    ref32 = R.Draft(Wt, embed, head, pv_bf16=False, k_fp8=kv8, v_fp8=kv8)  # fp32 softmax (its own spread)
+    ref = R.Draft(Wt, embed, head, muse=MU)                   # FlashAttention's bf16 P
+    ref32 = R.Draft(Wt, embed, head, pv_bf16=False, muse=MU)  # fp32 softmax (its own spread)
     for b in range(4):
         ref.ctx(b, TAPS[b], list(range(LENS[b]))), ref32.ctx(b, TAPS[b], list(range(LENS[b])))
     st = dict(h=0.0, h32=0.0, u=0.0, hp=0.0, S=0.0, hpmax=0.0, Smax=0.0)
@@ -512,7 +588,7 @@ def gate(kv8, Wt, head):
 
     def kv_of(rows):  # cache rows [n][row] → K, V fp32 [n][8][128]
         k, v = rows[:, :KB].contiguous(), rows[:, KB:].contiguous()
-        t = torch.float8_e4m3fn if kv8 else torch.bfloat16
+        t = torch.bfloat16
         return k.view(t).float().view(-1, D.NKV, 128), v.view(t).float().view(-1, D.NKV, 128)
 
     kvbad = 0.0
@@ -530,22 +606,19 @@ def gate(kv8, Wt, head):
         say(f"1. {tag} layer {l}: context K {e['ck']:.1e} V {e['cv']:.1e} · block K {e['bk']:.1e} V {e['bv']:.1e} "
             f"(max |Δ| / max |ref|, 4 sequences)")
     BAR = 3 * st["h32"]
-    kvbar = 0.13 if kv8 else 2e-2  # one rounding step of the ring's format apart
+    kvbar = 2e-2  # one bf16 rounding step apart
     g1 = bad == 0 and cbad == 0 and selfok and st["h"] < BAR and kvbad < kvbar and split == kdiff
     say(f"1. gate {tag} (world 1 vs the reference): final rows rel {st['h']:.2e} (bar 3 × the reference's own spread "
         f"{st['h32']:.2e}) · unary max |Δ| {st['u']:.4f} · hp max |Δ| {st['hp']:.4f} (|hp| ≤ {st['hpmax']:.2f}) · S max "
         f"|Δ| {st['S']:.4f} (|S| ≤ {st['Smax']:.2f}) · candidate sets differing {cdiff}/{4 * ND} (beyond the 16th "
         f"value's error {cbad}) · drafts off the reference's walk beyond the error {bad} · drafts == walk of the "
         f"engine's own S {selfok} · context K / V rel ≤ {kvbad:.1e} (bar {kvbar}) → {'PASS' if g1 else 'FAIL'}")
-    sat = sorted(k for k, v in ref.mx.items() if v > 448.0)
-    say(f"1. {tag} K / V before rounding: " + " · ".join(f"max |{k}| {v:.1f}" for k, v in ref.mx.items())
-        + (f" — past e4m3's ±448: {sat} (saturated in the fp8 ring; said: the drafts only propose)" if sat else ""))
+    say(f"1. {tag} K / V before rounding: " + " · ".join(f"max |{k}| {v:.1f}" for k, v in ref.mx.items()))
     return G, g1, dict(d1=d1, H1=H1, I1=I1, S1=S1, BAR=BAR, st=st, ROW=ROW)
 
 
-G1, g1, base = gate(True, Wt, head)
-G1b, g1b, _ = gate(False, Wt, head)
-ok &= g1 and g1b
+G1, g1, base = gate(Wt, head)
+ok &= g1
 d1, H1, I1, S1, BAR, st, ROW1 = (base[k] for k in ("d1", "H1", "I1", "S1", "BAR", "st", "ROW"))
 del Wt, Wd, head
 torch.cuda.empty_cache()
@@ -591,7 +664,7 @@ def walk_cmp(dA, iA, sA, dB, iB, sB, anc):
     return dS, None
 
 
-G2 = LM.make(a.draft, 2, False, 4, CROWS, True, embed, hc, hs, float(hg))
+G2 = LM.make(a.draft, 2, False, 4, CROWS, embed, hc, hs, float(hg))
 _, ROW2, _, VP2, gib2, buf2, _ = LM.info(G2)
 rr = [(n_, real_round(n_)) for n_ in REAL[:4]]
 rr = [(n_, t_) for n_, t_ in rr if t_ is not None]
@@ -617,7 +690,7 @@ if rr:
         same2 += div is None
         bad2 += int(div is not None and div[1] > 2 * dS + ulp(div[2]))
     g2_ = rk_same and bad2 == 0 and err2 < 5e-2
-    say(f"2. world 2 (2 ranks, each cutting the whole file, stand-in collectives, kv fp8) on the real taps of "
+    say(f"2. world 2 (2 ranks, each cutting the whole file, stand-in collectives) on the real taps of "
         f"{', '.join(n_ for n_, _ in rr)}: {gib2:.2f} GiB a rank · buffers {buf2:.3f} GiB · cache row {ROW2} B · ranks "
         f"agree {rk_same} · drafts == world 1's {same2}/{len(sq2)}, the others off a near-tie: {bad2 == 0} · final rows rel "
         f"vs world 1 {err2:.2e} (bar 5e-2: TP2's reduction order) · matched S max |Δ| {ds2:.4f} → {'PASS' if g2_ else 'FAIL'}")
@@ -632,7 +705,7 @@ else:
 ok &= g2_
 
 
-# 3. batch invariance and the new paths (world 1, kv fp8)
+# 3. batch invariance and the new paths (world 1)
 def call(h, idx, temp=0.0, lens=None):
     d, q = LM.draft(h, seqs(idx, temp, lens), False, MAXPOS)[0]
     return d, LM.hrows(h, 0, len(idx) * B16), LM.scores(h, 0).clone(), LM.cands(h, 0)[0].long(), q
@@ -704,7 +777,7 @@ say(f"3. batch invariance (sequence 0 alone == in 4, greedy and drawn): {bi} · 
     f"+ pinned ctx == eager (also anchors {FAR}): {gv} → {'PASS' if g3 else 'FAIL'}")
 torch.cuda.empty_cache()
 
-# 5. the target's real taps: s1's first DFlash-2 round of each prompt (kv bf16 instance: the dumps' drafter K / V bf16)
+# 5. the target's real taps: s1's first DFlash-2 round of each prompt (the dumps' drafter K / V bf16, as the ring)
 if os.path.isdir(a.real):
     g5, n5 = True, 0
     for slot, name in enumerate(("short", "ko_short", "code", "doc_long", "image", "video")):
@@ -718,13 +791,13 @@ if os.path.isdir(a.real):
         cpos = T["r0.cpos"].long().tolist()
         P, anc = int(T["rounds.pos"][0]), int(T["rounds.anchor"][0])
         assert cpos[-1] == P - 1 and len(cpos) <= CROWS, (name, cpos[-1], P)
-        LM.ctx(G1b, T["r0.aux"].bfloat16().contiguous(), cpos, [slot] * len(cpos))
-        d, _ = LM.draft(G1b, [(slot, P, anc, 0.0, 0, 1.0, 0.0, 7)], False, MAXPOS)[0]
+        LM.ctx(G1, T["r0.aux"].bfloat16().contiguous(), cpos, [slot] * len(cpos))
+        d, _ = LM.draft(G1, [(slot, P, anc, 0.0, 0, 1.0, 0.0, 7)], False, MAXPOS)[0]
         d = d[0]
-        he = LM.hrows(G1b, 0, B16).float()
-        ie, xe = LM.cands(G1b, 0)
+        he = LM.hrows(G1, 0, B16).float()
+        ie, xe = LM.cands(G1, 0)
         ie, xe = ie.long()[1:], xe[1:]          # block rows 1 … 15
-        se = LM.scores(G1b, 0)                  # [15][16][16] (one sequence)
+        se = LM.scores(G1, 0)                  # [15][16][16] (one sequence)
         rd, rv = T["r0.drafts"].long().tolist(), T["r0.verify"].long().tolist()
         ri, ru, rs = T["r0.cand"].long(), T["r0.unary"].float(), T["r0.scores"].float()
         # matched scores (same predecessor token, same candidate id) along the shared prefix, unary at common ids
@@ -749,7 +822,7 @@ if os.path.isdir(a.real):
                                                <= 2 * dS + ulp(rs[t, pr, cr[rd[t]]]))
         hr = rel(he, T["r0.out"])
         n = len(cpos)
-        ke = LM.cache_rows(G1b, 0, 0, slot, cpos[0], n)
+        ke = LM.cache_rows(G1, 0, 0, slot, cpos[0], n)
         KBb = D.NKV * 128 * 2
         kk = ke[:, :KBb].contiguous().view(torch.bfloat16).float().view(-1, D.NKV, 128)
         vv = ke[:, KBb:].contiguous().view(torch.bfloat16).float().view(-1, D.NKV, 128)
@@ -797,12 +870,11 @@ if not a.no_time:
             say(f"4. {tag} context rows {nb * per_s} ({nb} sequences): {m:.3f} ms (floor {floor_ctx(W, nb * per_s, rowb):.3f})")
         LM.set_sw(h, False, False, False, False, False, False)
 
-    time_group(G1, 1, (1, 4, 8), ROW1, "world 1 kv fp8")
-    time_group(G1b, 1, (1, 4, 8), 2 * ROW1, "world 1 kv bf16", ctx_rows=False)
+    time_group(G1, 1, (1, 4, 8), ROW1, "world 1")
     del G2
-    GT = LM.make(a.draft, 2, True, 16, CROWS, True, embed, hc, hs, float(hg))
+    GT = LM.make(a.draft, 2, True, 16, CROWS, embed, hc, hs, float(hg))
     _, ROWT, _, _, gibT, bufT, _ = LM.info(GT)
-    say(f"4. rank 0 of world 2 alone (16 slots: 256 rows a call, kv fp8): {gibT:.2f} GiB · buffers {bufT:.3f} GiB")
-    time_group(GT, 2, (1, 4, 16), ROWT, "world 2 rank 0 kv fp8")
+    say(f"4. rank 0 of world 2 alone (16 slots: 256 rows a call): {gibT:.2f} GiB · buffers {bufT:.3f} GiB")
+    time_group(GT, 2, (1, 4, 16), ROWT, "world 2 rank 0")
 say("ALL PASS" if ok else "FAILED")
 sys.exit(0 if ok else 1)

@@ -36,7 +36,7 @@ and the API key if one was set.
    If not: a folder with ~20 GB free at the same path on both machines (on the head only with `weights_on = "head"`;
    the same path must be creatable on the worker), and whether to download now.
 3. Optional: a port other than 8888, an API key, fewer requests at once (16 on two machines, 8 on one), a smaller KV
-   pool, or the BF16 KV cache (`[model] kv_dtype = "bf16"`: the official default, half the tokens in the pool).
+   pool, or the BF16 KV cache (`[model] kv_dtype = "bf16"`: every layer bf16, about half the tokens in the pool).
 
 ## 1. Prerequisites (on the head; with two machines the worker's are checked by step 4)
 
@@ -173,14 +173,14 @@ Tell the person:
   NVFP4 checkpoint @ `10be8b0a` with its DFlash-2 drafter @ `29586efd`, as Meta serves them).
 - Context: 1,048,576 tokens a request (set this as the context length in agent clients); a request without
   `max_tokens` may write up to 131,072.
-- Thinking is on by default (the template's xhigh). `reasoning_effort` `none` turns it off (with tools the reply may
-  still open with a call); `minimal` / `low` → the
+- Thinking is on by default (the template's xhigh). `reasoning_effort` `none` turns it off (with tools offered it runs
+  as `low` — Meta's server has no off); `minimal` / `low` → the
   template's low, `medium` → medium, `high` → high, `xhigh` / `max` → xhigh (also when not sent). The reasoning comes
   back as `reasoning_content`.
 - Tools (OpenAI `tools` / `tool_calls`; `tool_choice` `required` and a named function are forced), images
   (`image_url` parts) and video (`video_url` parts).
-- The weights run as Meta serves them. The KV cache is FP8 by default; `[model] kv_dtype = "bf16"` gives the official
-  default (half the tokens in the pool). There is no other precision setting.
+- The weights run as Meta serves them. The KV cache is Meta's form by default (global layers NVFP4, window layers bf16);
+  `[model] kv_dtype = "bf16"` puts every layer in bf16 (about half the tokens in the pool). There is no other precision setting.
 - Up to 16 requests are served at once on two machines, 8 on one; more wait in line. One machine or two: the same
   precision; two are faster and hold a bigger KV pool.
 - `./start.sh status`, `./start.sh logs 100`, `./stop.sh`, `./start.sh restart` (one machine: `./start-tp1.sh status`,

@@ -105,15 +105,13 @@ std::vector<std::tuple<std::string, torch::Tensor>> taps() {
 
 std::vector<int> window_order() { return g_v->window_order(); }
 
-// (inv fp32 [24] cpu, cos [kRopeRows, 24] bf16 cuda, sin)
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> rope() {
-  const auto& h = g_v->rope_inv();
-  auto inv = torch::from_blob(const_cast<float*>(h.data()), {vis::kRopeSlots}, torch::kFloat32).clone();
-  auto o = torch::dtype(torch::kBFloat16).device(torch::kCUDA);
+// (cos [kRopeRows, 24] fp32 cuda, sin)
+std::tuple<torch::Tensor, torch::Tensor> rope() {
+  auto o = torch::dtype(torch::kFloat32).device(torch::kCUDA);
   auto c = torch::empty({vis::kRopeRows, vis::kRopeSlots}, o), s = torch::empty({vis::kRopeRows, vis::kRopeSlots}, o);
-  CUDA_CHECK(cudaMemcpy(c.data_ptr(), g_v->rope_cos(), c.numel() * 2, cudaMemcpyDeviceToDevice));
-  CUDA_CHECK(cudaMemcpy(s.data_ptr(), g_v->rope_sin(), s.numel() * 2, cudaMemcpyDeviceToDevice));
-  return {inv, c, s};
+  CUDA_CHECK(cudaMemcpy(c.data_ptr(), g_v->rope_cos(), c.numel() * 4, cudaMemcpyDeviceToDevice));
+  CUDA_CHECK(cudaMemcpy(s.data_ptr(), g_v->rope_sin(), s.numel() * 4, cudaMemcpyDeviceToDevice));
+  return {c, s};
 }
 
 // staging: out rows [r0, r0 + n) → staging rows [d0, d0 + n), then the first m staging rows (a device copy)

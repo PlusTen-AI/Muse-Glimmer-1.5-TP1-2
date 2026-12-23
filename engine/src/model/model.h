@@ -11,7 +11,7 @@
 //          zeros on the other) → h = bf16(rms(e)) (weightless embed_norm; media rows as they are) → x = layer 0's
 //          input_layernorm
 //   layer  q ‖ k ‖ v ‖ gate = one W4A16 Lin (this rank's heads) → attention (kernels/attn: qk-norm, RoPE on S, the KV
-//          row in [model] kv_dtype's form, window / global softmax, σ(gate)) → o_proj W4A16 (this rank's K columns: a
+//          row: S bf16, G by kv_dtype, window / global softmax, σ(gate)) → o_proj W4A16 (this rank's K columns: a
 //          partial → bf16 all-reduce at world 2) → boundary (post-attention norm (1 + w, ε 1e-8), + h, pre-FFN norm → x)
 //          → gate ‖ up W4A4 (x quantized NVFP4 with the weight's G; SwiGLU quantized for down in the epilogue: kEpiGluQ)
 //          → down W4A4 (this rank's K columns: a partial → bf16 all-reduce) → boundary (post-FFN norm, + h, the next
@@ -80,7 +80,8 @@ struct EngineCfg {
   int logit_rows = 64;    // rows a step may return logits for (decode / verify: slots × 16)
   bool draft = false;     // make the DFlash-2 drafter (init's cfg.draft and P3301 dflash2; its files readable)
   std::string draft_dir;  // its folder (cfg.extra draft_dir; empty: MG15_DFLASH2's folder, /draft, beside the checkpoint)
-  int kv_fmt = kAttnKvFp8;  // [model] kv_dtype: kAttnKvFp8 (default) | kAttnKvBf16 — the target's and the drafter's KV
+  int kv_fmt = kAttnKvNvfp4;  // [model] kv_dtype: the G layers' KV, kAttnKvNvfp4 (default) | kAttnKvBf16 (the S
+                              // layers' and the drafter's: bf16 always)
   // step graphs kept with P531 graph_cache (least recently used out; serve.model.toml [model] graph_cap)
   int graph_cap = 128;
   // [model] ablit (cfg.extra ablit): OpenUncensored's edit file as this rank sees it — empty: off (the forward as
@@ -191,14 +192,15 @@ class Engine {
 
  private:
   EngineCfg c_;
-  int kvh_ = 1, qcols_ = 2048, qkvg_ = 4352, ffn_r_ = kFfn / 2, vocab_r_ = kVocab / 2, row_kv_ = 256;
+  int kvh_ = 1, qcols_ = 2048, qkvg_ = 4352, ffn_r_ = kFfn / 2, vocab_r_ = kVocab / 2;
+  int row_kv_ = 144, row_ring_ = 512;  // bytes of a G layer's KV row (kv_fmt), of an S layer's (bf16: ring, kvw)
   std::unique_ptr<Weights> w_;
   std::unique_ptr<Comm> comm_;
   std::unique_ptr<PComm> pc_;
   cudaStream_t s_ = nullptr;
   ModelW W_;
   float* inv_freq_ = nullptr;  // RoPE [64] (attn_inv_freq)
-  float* emb_g_ = nullptr;     // the embedding's weight_scale_2 on the device [1] (kernels/glue EmbW::g)
+  float* emb_g_ = nullptr;     // the embedding's global scale gs on the device [1] (kernels/glue EmbW::g)
   std::unique_ptr<Vision> vis_;
   std::unique_ptr<KvPool> pool_;
   std::unique_ptr<Caches> cache_;

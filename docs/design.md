@@ -2,26 +2,33 @@
 
 The model's math is [model.md](model.md). This page is how the engine computes it.
 
-## Precision: the checkpoint's labels, as Meta's serving code runs them
+## Precision: the checkpoint's weights, as Meta's own engine computes them
 
 The served weights are the original checkpoint, `meta-models/Muse-Glimmer-1.5-30B-NVFP4` @ `10be8b0a`
 ([README](../README.md#weights)): Meta's quantization-aware NVFP4 model as a modelopt `MIXED_PRECISION` package (five
 safetensors shards, 17.43 GB), with its DFlash-2 assistant @ `29586efd` beside it (1.87 GB). The reference precision is
-that of Meta's own serving code, its SGLang pull request #59492 @ `871b8b40`: the engine computes every tensor at the
-precision the checkpoint labels and that code defines, and nothing below it.
+that of Meta's own engine, muse-inference @ `57869f06`, on its NVFP4 build for SM120 (RTX PRO 6000 / 5090: GB10's
+tensor-core family; ExecuTorch `examples/models/muse-glimmer` and `backends/cuda` @ `3c0b0e2a`, exported with
+`--kv-cache-dtype nvfp4 --nvfp4-attn-act mxfp8_prefill`): the engine computes every tensor in the form that build does
+and rounds where it rounds — also where one rounding fewer would be more exact (1.1.0). Two deliberate differences: the
+vision tower runs the checkpoint's own weights (the reference's CUDA build re-quantizes the tower to a GGUF), and
+batch invariance (below) wins where the reference changes a row's precision with the batch. The global scales are
+recomputed from the stored bf16 amax as the reference's converter does (`amax = bf16(weight_scale_2 · 2688)`,
+`gs = (1 / amax) · 2688`, `pts = amax / 2688`, each fp32-rounded; `model/load.cc`).
 
 | tensors | stored | how they run |
 |---|---|---|
-| FFN `gate_proj`, `up_proj`, `down_proj` (52 × 3) | NVFP4: e2m1 codes, e4m3 scales per 16, F32 global scale, F32 static `input_scale` | **NVFP4 W4A4** — the common `kernels/gemm` library (`kGemmNv4A4`, `kernels/gemm/gemm.cu`): x quantized to NVFP4 by the static `1 / input_scale` (gate‖up share the larger), FP4 MMA with fp32 accumulate, α = `input_scale · weight_scale_2`; gate‖up one GEMM whose epilogue writes SwiGLU already quantized for down. Decode, verify and prefill alike (on GB10 the official SGLang switches this path to a W4A16 kernel; the engine runs the label) |
-| attention `q_proj`, `k_proj`, `v_proj`, `gate_proj` (one GEMM), `o_proj`, `lm_head` | NVFP4 (`W4A16_NVFP4`), no input scale | **NVFP4 W4A16** — the common `kernels/linear`: bf16 activations, the codes decoded in registers, fp32 accumulate; decode, mid-M (P2924) and prefill paths |
-| `embed_tokens` | NVFP4 (`W4A16_NVFP4`) | gathered and dequantized per element, `bf16(e2m1 · fp32(e4m3) · g)`, the official arithmetic (`kernels/glue`) |
-| norms (4 a layer, the final one, the embedding's weightless norm) | BF16 | fp32 math in a fixed order; the sandwich norms' `1 + w` held as fp32 weights (exact) |
-| logits | — | `lm_head` in fp32, × 0.19611613513818404, then `20 · tanh(x / 20)` in fp32 |
-| KV cache (`[model] kv_dtype`) | — | `fp8` (default): E4M3 with unit scales, the bf16 K (after qk-norm and RoPE) and V cast with saturation — the official SGLang `fp8_e4m3` form for a checkpoint without KV scales; `bf16`: the official default. The global layers' rows, the window layers' rings and the drafter's rings alike |
-| vision `attn.{q,k,v,proj}`, `mlp.fc2` | MXFP8: e4m3, E8M0 scales per 32 | **MXFP8 W8A8** — `kGemmMxfp8A8`, the activations MXFP8 per 32 by the official rule (FlashInfer `mxfp8_quantize`'s scale) |
+| FFN `gate_proj`, `up_proj`, `down_proj` (52 × 3) | NVFP4: e2m1 codes, e4m3 scales per 16, F32 global scale, F32 static `input_scale` | **NVFP4 W4A4** — the common `kernels/gemm` library (`kGemmNv4A4`): x quantized to NVFP4 by the static `gs = 1 / input_scale` with the multiplier `gs / bs` (`GemmLin::os_div`), FP4 MMA with fp32 accumulate, α = `fl(1 / gs) · pts`; gate‖up one GEMM whose epilogue takes SwiGLU on the unrounded fp32 halves (`GemmLin::glu_f32`) and writes it already quantized for down. Decode, verify and prefill alike |
+| attention `q_proj`, `k_proj`, `v_proj`, `gate_proj` (one GEMM), `o_proj` — prompt rows | NVFP4 (`W4A16_NVFP4`), no input scale | **MXFP8** — the common `kernels/linear` `lin_forward_mx8` on prefill-kind steps: activations e4m3 per 32 with a ue8m0 scale `ceil(log2(amax / 448))`, the NVFP4 weights converted to MXFP8 per 32 inside the kernel (no copy), block-scaled FP8 MMA, fp32 accumulate, one bf16 rounding |
+| the same — generated and verify rows; `lm_head` | NVFP4 (`W4A16_NVFP4`) | **NVFP4 W4A16** — the common `kernels/linear` in its 16-bit decode form (`lin_nvfp4_muse`): weights `bf16(e2m1 · e4m3 / gs)`, bf16 activations, fp32 accumulate, the sums not scaled; decode, mid-M (P2924) and prefill paths with the same operands |
+| `embed_tokens` | NVFP4 (`W4A16_NVFP4`) | gathered and dequantized per element, `bf16(e2m1 · (e4m3 / gs))` (`kernels/glue`) |
+| norms (4 a layer, the final one, the embedding's weightless norm) | BF16 | fp32 math in a fixed order; the sandwich norms' gain `bf16(1 + w)` (both references fold the +1 into the bf16 weight) |
+| logits | — | `lm_head`'s value rounded to bf16 (the reference head's output), then `20 · tanh(x · 0.19611613513818404 / 20)` in fp32 |
+| KV cache (`[model] kv_dtype`) | — | `nvfp4` (default, the reference's): the global layers' rows NVFP4 (e2m1 codes and an e4m3 scale per 16, unit global scale, K's blocks in the reference's interleaved row order — 144 B a token-row per KV head pair), the window layers' rings bf16; `bf16`: every layer bf16. The drafter's rings bf16 |
+| vision `attn.{q,k,v,proj}`, `mlp.fc2` | MXFP8: e4m3, E8M0 scales per 32 | **MXFP8 W8A8** — `kGemmMxfp8A8`, the activations MXFP8 per 32 (the checkpoint's tower: a deliberate difference) |
 | vision `mlp.fc1` | NVFP4 | **W4A16** (`kernels/vision/tower.cu`) |
 | vision patch embedding, position table, adapter, `vision_projection` | BF16 | bf16 |
-| DFlash-2 drafter | NVFP4 W4A16 linears; conv, hidden projection and code books BF16 | as stored: W4A16 through `kernels/linear`, the bf16 parts bf16; drafts only — the target checks every token |
+| DFlash-2 drafter | NVFP4 W4A16 linears; conv, hidden projection and code books BF16 | W4A16 in the 16-bit decode form `bf16(e2m1 · e4m3 · weight_scale_2)`, the convolution and selector scores in fp32 (`Config::muse_round`), bf16 rings; drafts only — the target checks every token |
 
 Every kernel is deterministic and batch-invariant: a row's result is the same chain of operations whatever M is or
 whatever else is in the step. Decode, verify rows, copy rounds and cache reuse therefore give the same bits for the
@@ -36,7 +43,7 @@ rounding points, deterministic, but not each other's last bits; they are held to
   input columns: one bf16 all-reduce a layer.
 - **FFN**: gate‖up by columns (the rank's half of the 19,968 hidden), down by rows of its input: one bf16 all-reduce.
 - **Embedding and head**: vocabulary halves; a rank's tokens outside its half are 0 rows, so the embedding's all-reduce
-  gives the exact rows; the head's fp32 logits all-gathered.
+  gives the exact rows; the head's logits (fp32 rows of the official bf16 values, soft-capped) all-gathered.
 - **Vision tower**: rank 0 only. Rank 1 writes zero rows at the media positions, and the embedding's all-reduce adds
   them — no collective inside the tower.
 - **DFlash-2**: its KV heads split like the target's; every rank takes rank 0's drafts (P3110), so the verify rows
@@ -57,10 +64,11 @@ before its caches (measured at an 8,192-row chunk); TP1 serves 8 slots and a 72 
 
 ## The layer
 
-The residual is one bf16 stream. A layer: the input norm → q‖k‖v‖gate (one W4A16 GEMM) → the attention (weightless
-qk-norm with q × 3.87, RoPE on the window layers, the KV row in `kv_dtype`'s form, the window or global softmax, the
-sigmoid output gate) → `o_proj` → the boundary → gate‖up (W4A4) → down (W4A4) → the boundary. A boundary — the
-branch's post norm (`1 + w`, ε 1e-8), the residual add and the next norm — is one kernel (`kernels/glue`), after the
+The residual is one bf16 stream. A layer: the input norm → q‖k‖v‖gate (one GEMM: MXFP8 for prompt rows, W4A16 for
+generated rows) → the attention (weightless qk-norm to bf16, q × 3.87 to bf16, RoPE on the window layers from fp32 cos /
+sin of an fp32 angle, the KV row in the layer's form — window bf16, global NVFP4 or bf16 —, the window or global softmax
+at 1/√128, the output gate bf16(attention) × bf16(sigmoid)) → `o_proj` → the boundary → gate‖up (W4A4) → down (W4A4) → the boundary. A boundary — the
+branch's post norm (`bf16(1 + w)`, ε 1e-8), the residual add and the next norm — is one kernel (`kernels/glue`), after the
 all-reduce at TP2; after layers 1, 13, 25, 37 and 49 the new residual is also the drafter's tap. The embedding's
 output passes a weightless RMSNorm first (media rows are taken as they come from the tower).
 
@@ -77,21 +85,23 @@ output passes a weightless RMSNorm first (media rows are taken as they come from
   rendered as Hugging Face renders it (transformers' environment, its `{% generation %}` tag, the tokenizer's special
   tokens); the ids equal `apply_chat_template`'s on every tested conversation. Client text that spells a control token
   stays text.
-- **Reply parser**: the Muse reasoning and tool parsers' Glimmer profile (Meta's vLLM pull request) on token ids,
-  streaming and not. The generation prompt is the bare `<|start|>assistant`; the model writes a header
+- **Reply parser**: the Muse reasoning parser's Glimmer profile (Meta's vLLM pull request) on token ids for the
+  message split, each tool message's calls by Meta's own server parser (muse-inference `atem.py`), streaming and not. The generation prompt is the bare `<|start|>assistant`; the model writes a header
   ` to=<recipient>` up to `<|message|>`, the body, then `<|eom|>` (the turn goes on) or `<|eot|>` (its end). `to=self`
-  is reasoning, `to=user` the answer, `to=commentary` an update between calls (left out of the content, as the vLLM
-  profile does), any other recipient a tool whose body is one `<atem:function_calls>` block, typed by the tool's
-  schema.
+  is reasoning, `to=user` the answer, `to=commentary` an update between calls (content, as Meta's server shows it:
+  each visible message joined to the text before it by a blank line), any other recipient a tool whose body is one
+  `<atem:function_calls>` block (each parameter typed by the tool's JSON schema as Meta's server types it — a
+  string-declared "42" stays a string; a tool without parameters by the empty schema).
+  `tool_choice: "none"` renders the prompt without the tools and parses the reply without them (as Meta's server does).
 - **Efforts**: the template has low / medium / high / xhigh (`Reasoning strength` 8 / 32 / 256 / 512), default xhigh,
   and no off. `minimal` / `low` → low, `medium`, `high`, `xhigh` / `max` → xhigh, not sent → xhigh. `none` (or
   `enable_thinking: false`) is the default prompt with the answer's header ` to=user<|message|>` after the generation
   prompt — the form the template writes for a turn without reasoning; off and on share the prompt up to its end. With
-  tools offered the off prompt ends at the generation prompt (the template's call turn without reasoning is
-  `<|start|>assistant to=<tool><|message|>…`) and the reply gets a thinking budget of 0: a call's header stays the
-  model's, a reasoning header becomes the answer's — at once and later in the reply.
-- **Images and video** (`server/media.py`): the official preprocessing (resize, patch layout, 2 fps frame sampling, up
-  to 600 frames); an image as `<|image_start|>` + its patch tokens + `<|image_end|>`. The tower runs on rank 0 before
+  tools offered off is the official lowest level instead: low's prompt ending at the bare generation prompt, nothing
+  forced (Meta's server rejects off; the model opens every reply with a reasoning header, so a budget of 0 there turned
+  calls into words).
+- **Images and video** (`server/media.py`): the official preprocessing (LANCZOS resize as Meta's engine does, patch
+  layout, 2 fps frame sampling, up to 600 frames); an image as `<|image_start|>` + its patch tokens + `<|image_end|>`. The tower runs on rank 0 before
   the prompt chunk that holds the media.
 - **Model hooks** (`server/model.py`): what the server needs from the model (the worlds, limits, the memory estimate,
   the drafter and its files, the verify rows and the round-cost tables) — the rest of the server is model-independent.
@@ -121,12 +131,15 @@ output passes a weightless RMSNorm first (media rows are taken as they come from
 ## Caches and the KV pool
 
 - The growing caches — the 13 global layers' K / V rows, by position — are counted by P125 `kv_pool` in 2 MiB chunks:
-  3,328 B a token on each node at TP2 (one KV head a rank), 6,656 B at TP1 (FP8; BF16 twice). At start with
-  `memory_free_gib 20` the pool measured 81.5 GiB a rank ≈ 25.8M tokens at TP2 and 72.8 GiB ≈ 11.6M at TP1; it is
-  served fixed at 81 / 72 GiB so every node gets the same pool, shared by the 16 (TP1 8) slots. A request is placed
-  when the pool holds its prompt and its output reservation.
-- What only moves forward has a fixed size, mapped at a slot's first step: the 39 window layers' rings (2,048 + 64
-  rows) and the drafter's five rings (2,048 + 16 + 64 rows). Every cache row is positional — a rejected verify row is
+  1,872 B a token on each node at TP2 (one KV head a rank), 3,744 B at TP1 (NVFP4; `kv_dtype` bf16 6,656 / 13,312 B).
+  The pool is a GiB budget, served fixed at 81 / 72 GiB (`serve.model.toml` `[world.N.server]`, 1.0.x's measurement at
+  `memory_free_gib 20`; the window and drafter rings come out of it too, so the memory left after start is unchanged by
+  the KV form) so every node gets the same pool, shared by the 16 (TP1 8) slots — ≈ 44.1M tokens at TP2 and ≈ 19.4M at
+  TP1 (measured at the 1.1.0 start). A request is placed when the pool holds its prompt and its
+  output reservation.
+- What only moves forward has a fixed size, mapped at a slot's first step: the 39 window layers' bf16 rings (2,048 + 64
+  rows: 40.2 MiB a slot a rank at TP2, 80.4 at TP1) and the drafter's five bf16 rings (2,048 + 16 + 64 rows: 21.3 /
+  42.5 MiB). Every cache row is positional — a rejected verify row is
   rewritten before it is read; nothing rolls back.
 - **Prefix checkpoints** (P146): a checkpoint is a copy of a slot's window rings at a position (the global rows stay
   where they are), taken at a prompt's end and inside long prompts into buffers all slots share (least recently used
@@ -172,11 +185,11 @@ copy rounds of up to 64 tokens — the same tokens.
 
 | family | what |
 |---|---|
-| `attn` | the attention of both layer kinds on the common `kernels/gqa` library: the step's RoPE table, prep (qk-norm, RoPE, the KV row in `kv_dtype`'s form into the ring or the pages), the core (window and global, decode and prefill kinds: P2900 / P2902 / P2910, the decode turns P2928–P2930, the prefill turns P2911 / P2912), the fold with the sigmoid gate |
+| `attn` | the attention of both layer kinds on the common `kernels/gqa` library: the step's RoPE table, prep (qk-norm, q × 3.87, RoPE, the KV row — window bf16, global NVFP4 by muse's quantizer or bf16 — into the ring or the pages), the core (window and global, decode and prefill kinds: P2900 / P2902 / P2910, the decode turns P2928–P2930, the prefill turns P2911 / P2912), the fold with the sigmoid gate |
 | `gemm` | this model's build of the common format GEMM library: NVFP4 W4A4 for the FFN (decode, the dec route past 128 rows P2923, the prefill tiles P2920–P2922) and MXFP8 W8A8 for the tower (P2941 at k ≥ 4096) |
-| `glue` | the NVFP4 embedding, the weightless embedding norm, the sandwich boundary, the logit scale and soft cap |
+| `glue` | the NVFP4 embedding, the weightless embedding norm, the sandwich boundary (with P4733 the FFN's NVFP4 input by the quotient multiplier), the logit scale and soft cap |
 | `vision` | the tower's ops: patch embedding, position lookup, 2D rope (P2938), LayerNorm into MXFP8 (P2936), fc1 W4A16 (P2935 / P2937), pixel shuffle, video pooling, adapter; attention in the common `kernels/vision` vit at head dim 96 (P2934, P2939, P2940) |
-| common `linear`, `dsk`, `sample`, `comm`, `misc` | bf16 / NVFP4 linears (mid-M P2924), the DFlash-2 drafter library, sampling and `spec_accept` (P016), the RDMA collectives, decode PDL and small glue |
+| common `linear`, `dsk`, `sample`, `comm`, `misc` | bf16 / NVFP4 linears (the 16-bit decode form, mid-M P2924, the MXFP8 prefill GEMM `lin_forward_mx8`), the DFlash-2 drafter library (`Config::muse_round`), sampling and `spec_accept` (P016), the RDMA collectives, decode PDL and small glue |
 
 ## Patches (`engine/src/model/patches.def`)
 
@@ -206,30 +219,34 @@ The code: `engine/src/core/comm.*`, `engine/src/kernels/comm/`. TP1 has none of 
 
 ## Numerics against the reference
 
-The reference is Meta's SGLang pull request #59492 @ `871b8b40` (`python/sglang/srt/models/muse_glimmer.py`,
-`dflash.py`, `layers/quantization/modelopt_quant.py`), cross-checked with Meta's vLLM pull request #75696 @ `9a768a06`
-and transformers' `muse_glimmer` @ `6829bfa6`. Its arithmetic is written out in plain PyTorch on the original weights
+The reference is Meta's muse-inference @ `57869f06` on its SM120 NVFP4 build (ExecuTorch `examples/models/muse-glimmer`
+and `backends/cuda` @ `3c0b0e2a`: `model/model.py`, `source_transformations/cuda.py`, `nvfp4_kv.py`,
+`nvfp4_attn_act.py`, `loaders/convert_hf_checkpoint.py`, `triton/kernels/nvfp4_*.py`), with the structure
+cross-checked against Meta's SGLang pull request #59492 @ `871b8b40`, its vLLM pull request #75696 @ `9a768a06` and
+transformers' `muse_glimmer` @ `6829bfa6`. Its arithmetic is written out in plain PyTorch on the original weights
 ([tools/ref/mg15_ref.py](../tools/ref/mg15_ref.py) with the drafter, [mg15_tower_ref.py](../tools/ref/mg15_tower_ref.py)
-for the tower). The rounding points follow it ([model.md](model.md)): the bf16 residual, the NVFP4 activation rule
-with the static input scales, the MXFP8 activation rule, fp32 norms and logits. Where the engine differs, on purpose:
+for the tower). The rounding points follow it ([model.md](model.md)): the recomputed global scales, the MXFP8 prompt
+projections and the 16-bit W4A16 weights, the NVFP4 activation rule with the quotient multiplier, the fp32 SwiGLU, the
+bf16 norm gains, q × 3.87 rounded before RoPE, the bf16 sigmoid gate, the NVFP4 KV of the global layers, the bf16 head
+value before the fp32 soft cap, the drafter's fp32 convolution and scores. Where the engine differs, on purpose:
 
+- the vision tower runs the checkpoint's own weights (the reference's CUDA build reads a 4/8-bit GGUF of the tower);
+- generated and verify rows always run their attention projections on W4A16 (the reference runs every row of a step
+  that mixes prompt and generated rows past 64 on MXFP8);
 - the attention's softmax is online over key tiles, and decode-kind attention folds chunk partials — the same function,
-  its last bits its own;
-- the drafter's rounding points are the common selector kernels' (drafts only: the target verifies);
-- where the official code leaves a choice open (ties, sum orders), the engine fixes one rule.
+  its last bits its own; every kernel keeps one fixed order a row, so a token's bits never depend on the batch (the
+  reference's kernels are chosen by batch size and split);
+- where the reference leaves a choice open (ties, sum orders), the engine fixes one rule.
 
 The gate ([engine/tests/gate.py](../engine/tests/gate.py)) runs both ranks (at TP1 the one) on six prompts — short,
 Korean, code, an image, a video, a 4,974-token document — layer by layer and by the final logits, the whole prompt and
 its last row through the served step, the cached decode path, a drafter round, and greedy draft rounds against plain
-greedy decoding. Greedy with drafts gives plain greedy decoding's tokens on every prompt (TP1 with FP8 and BF16 KV,
-TP2); the served step (TP2: prefill lanes, sequence-parallel projections, asynchronous collectives) gives the eager
-path's bits. The reference's 17 greedy tokens come out in 12 of the 14 runs (every TP1 FP8 prompt); the TP1 BF16
-document and the TP2 video split at a near-tie (KL 0.0995 / 0.035 at the split). The whole-prompt NLL is within
-max(0.05, 1 %) of the reference's on every TP2 and BF16 prompt; at TP1 with FP8 four short prompts are just over it
-(+0.074 … +0.129). That is the noise of the format, not a wrong path: layer differences start at 3.4e-3 at layer 0
-(the same as the single operators' measured distance) and grow with depth through W4A4 code flips, TP2 — which differs
-from TP1 only in its partial sums' rounding — moves the same prompts to +0.052 and +0.017, and the reference itself
-moves the document by 0.051 between FP8 and BF16 KV.
+greedy decoding. 1.1.0 against the muse-inference reference (NVFP4 KV): every prompt passes at TP1 and TP2; greedy with
+drafts gives plain greedy decoding's tokens on all 12 runs, and the served step (TP2's document through prefill lanes,
+sequence-parallel projections and asynchronous collectives) gives the eager path's bits on all 12. The reference's 17
+greedy tokens come out on 4 of 6 prompts at each world; the others split at near-ties (KL 0.015 / 0.076 at TP1, 0.037 /
+0.033 at TP2 at the split). The whole-prompt NLL is within ±0.08 of the reference's on five prompts (the document
+below it); the image is +0.16 at both worlds.
 
 ## Phases
 

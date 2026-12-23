@@ -1,7 +1,8 @@
 // Test binding for the attention family (engine/src/kernels/attn/attn.cu): every entry of attn.h on caller-owned
-// tensors (empty tensor = null pointer), both worlds (kvh 1 / 2) and both kv_dtype forms (fmt 0 bf16, 1 fp8). Caches:
-// G = a page pool [pages, page_rows, row] + a page table [slots, np] (int64 device addresses); S = a ring [slots,
-// kAttnRing, row] (rows as uint8); row = attn_row_bytes(kvh, fmt): 256·kvh (fp8) or 512·kvh (bf16) bytes.
+// tensors (empty tensor = null pointer), both worlds (kvh 1 / 2) and a layer's row forms (fmt 0 bf16 — S layers, and G at
+// kv_dtype bf16 —, 3 nvfp4 — G layers). Caches: G = a page pool [pages, page_rows, row] + a page table [slots, np]
+// (int64 device addresses); S = a ring [slots, kAttnRing, row] (rows as uint8); row = attn_row_bytes(kvh, fmt): 512·kvh
+// (bf16) or 144·kvh (the NVFP4 record) bytes.
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
@@ -47,10 +48,10 @@ E::AttnKv kv_of(const torch::Tensor& table, int page_rows, const torch::Tensor& 
   return kv;
 }
 
-torch::Tensor inv_freq() {
+torch::Tensor inv_freq() {  // the engine's table (muse's host-built inv_freq), on the device as the model uploads it
   auto t = torch::empty({E::kAttnFreqs}, torch::TensorOptions().dtype(torch::kFloat32));
   E::attn_inv_freq(t.data_ptr<float>());
-  return t;
+  return t.to(torch::kCUDA);
 }
 
 void rope(torch::Tensor pos, torch::Tensor slot, torch::Tensor seq, torch::Tensor invf, torch::Tensor cs, int kind) {

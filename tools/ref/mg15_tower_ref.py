@@ -12,7 +12,10 @@ positions, pixel_shuffle :688, _pool_video_features :724, _forward_chunk :763, f
 MuseGlimmerVisionAdapter :856 (gelu(fc2(gelu(fc1)))), get_image_feature / get_video_feature (vision_projection,
 perception_emb_norm: RMSNorm without a weight, rms_norm_eps 1e-5); the window index is transformers.vision_utils
 get_vision_window_index (spatial_merge_size 1, window 448 px / patch 14 = 32), the rotary application
-transformers modeling_muse_glimmer.py:513 apply_rotary_pos_emb_vision (fp32 math on bf16 cos / sin). The formats as the
+transformers modeling_muse_glimmer.py:513 apply_rotary_pos_emb_vision (fp32 math) — its cos / sin as Meta muse-inference
+builds them (12-21: ET examples/models/muse-glimmer vision/preprocess.h make_2d_rope, the CUDA runtime's host tables —
+double angles, cos / sin rounded to fp32 once; model/model.py rotate_interleaved rotates in fp32), in place of SGLang's
+bf16 cast. The formats as the
 checkpoint labels them (modelopt MIXED_PRECISION): q / k / v / proj / fc2 MXFP8 W8A8 (activation MXFP8 1 × 32 by
 FlashInfer mxfp8_quantize's rule: the library's ActMxBc), fc1 W4A16 NVFP4 (Marlin), the rest bf16.
 
@@ -207,17 +210,17 @@ def positions(grids):
 
 
 def inv_freq():
-    """MuseGlimmerVisionRotaryEmbedding: 1 / theta^(arange(0, 48, 2) / 48), fp32 (cpu, as the module builds it)"""
+    """1 / theta^(2j / 48), j < 24, in double (Meta muse-inference vision/preprocess.h make_2d_rope)"""
     sd = HD // 2
-    return 1.0 / (THETA ** (torch.arange(0, sd, 2, dtype=torch.float) / sd))
+    return 1.0 / (THETA ** (torch.arange(0, sd, 2, dtype=torch.float64) / sd))
 
 
-def rope_cos_sin(pos, device, dtype):
-    """cos / sin [P, 48]: (w + 1) freqs then (h + 1) freqs; bf16 as served (cos.to(self.dtype)), fp32 for the truth"""
-    f = pos.to(device).float()[:, :, None] * inv_freq().to(device)[None, None, :]
+def rope_cos_sin(pos, device, dtype=None):
+    """cos / sin [P, 48] fp32: (w + 1) freqs then (h + 1) freqs — angles, cos and sin in double, rounded to fp32 once
+    (Meta muse-inference make_2d_rope: the CUDA runtime's tables); the same for both forms (dtype unused)"""
+    f = pos.cpu().double()[:, :, None] * inv_freq()[None, None, :]
     f = torch.cat([f[:, 0], f[:, 1]], dim=-1)
-    c, s = f.cos(), f.sin()
-    return (c.to(BF), s.to(BF)) if dtype == BF else (c, s)
+    return f.cos().float().to(device), f.sin().float().to(device)
 
 
 def rotate_half(x):

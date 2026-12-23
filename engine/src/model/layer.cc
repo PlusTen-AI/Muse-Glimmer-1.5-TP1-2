@@ -9,10 +9,10 @@
 // A program layer = a decoder layer (52). Kinds: S / G (the attention's cache: ring / positional rows) × the drafter's
 // tap index (layers 1 / 13 / 25 / 37 / 49 write h into TAP at their FFN boundary) × last (layer 51: its boundary's next
 // norm is the final norm — x = the head's input). Ops a layer:
-//   attn.qkvg  (heads)   q ‖ k ‖ v ‖ gate W4A16 of x
+//   attn.qkvg  (heads)   q ‖ k ‖ v ‖ gate of x: W4A16 (decode-kind), MXFP8 (prefill-kind: lin_forward_mx8)
 //   attn.core  (heads, causal)  kernels/attn prep (qk-norm, RoPE on S, the KV row) + core (window / global, σ(gate))
 //              + (prefill-kind S) the ring store — one op: kvw (the chunk's own S rows) is its private workspace
-//   attn.o     (cols)    o_proj W4A16 → bf16 all-reduce of PART (world 2)
+//   attn.o     (cols)    o_proj (as attn.qkvg: W4A16 | MXFP8) → bf16 all-reduce of PART (world 2)
 //   attn.out   (rep, SP) post-attention norm + h + pre-FFN norm → x (P4733 ffn_inq, set at load: x → NVFP4 by gate ‖
 //                        up's G in the same kernel — FQ / FQS, the bytes ffn.gu's quantization wrote; x not written)
 //   ffn.gu     (heads)   x → NVFP4 (gate ‖ up's G; P4733: already) → gate ‖ up W4A4, SwiGLU quantized for down in the
@@ -72,7 +72,7 @@ AttnRows Engine::attn_rows(const View& v) const {
 }
 AttnKv Engine::attn_kv(int l) const {
   AttnKv kv;
-  kv.fmt = c_.kv_fmt;
+  kv.fmt = is_global(l) ? c_.kv_fmt : kAttnKvBf16;  // (S layers bf16; G layers [model] kv_dtype's)
   if (is_global(l)) {
     kv.pages = PageView{glob_tbl_ + size_t(gindex(l)) * c_.slots, 1, int(glob_stride_ / row_kv_), row_kv_, 1, 1, 0,
                         glob_stride_};
@@ -118,7 +118,9 @@ void Engine::build_program() {
   qkvg.run = [=](const PCtx& c) {
     Bufs& b = *b_;
     if (tapping(c)) tap(tl(c, "a"), b.X, H * 2, {H}, 0, c.s);
-    lin_forward(LW(c).qkvg, R0(c, b.X, H), R0(c, b.QKVG, qkvg_), c.n, c.s);
+    // prefill-kind steps: muse-inference's MXFP8 route (--nvfp4-attn-act mxfp8_prefill); decode-kind: W4A16
+    if (prefill_) lin_forward_mx8(LW(c).qkvg, R0(c, b.X, H), R0(c, b.QKVG, qkvg_), c.n, c.s);
+    else lin_forward(LW(c).qkvg, R0(c, b.X, H), R0(c, b.QKVG, qkvg_), c.n, c.s);
   };
   qkvg.weights = [this](int L, std::vector<L2Range>& v) { lw(W_.L[L].qkvg, v); };
   auto core = [&](bool glob) {
@@ -149,7 +151,8 @@ void Engine::build_program() {
   POp wo = op("attn.o", {b.bY}, {b.bPART}, Rows::kCols);
   wo.run = [=](const PCtx& c) {
     Bufs& b = *b_;
-    lin_forward(LW(c).o, R0(c, b.Y, qcols_), R0(c, b.PART, H), c.n, c.s);
+    if (prefill_) lin_forward_mx8(LW(c).o, R0(c, b.Y, qcols_), R0(c, b.PART, H), c.n, c.s);  // (as attn.qkvg)
+    else lin_forward(LW(c).o, R0(c, b.Y, qcols_), R0(c, b.PART, H), c.n, c.s);
   };
   wo.weights = [this](int L, std::vector<L2Range>& v) { lw(W_.L[L].o, v); };
   ar(wo, b.bPART, 0);
@@ -162,8 +165,8 @@ void Engine::build_program() {
     if (tapping(c)) tap(tl(c, "y"), b.PART, H * 2, {H}, 0, c.s);
     if (inq)  // (x itself only for the taps: a tapped step runs eagerly; [model] ablit: o_proj's edit in the same kernel)
       post_add_norm_q(R0(c, b.PART, H), H, w.n_pa, R0(c, b.H, H), H, w.n_pf, tapping(c) ? R0(c, b.X, H) : nullptr, H,
-                      w.gu.gs, w.gu.rgs, R0(c, b.FQ, kFq), kFq, R0(c, b.FQS, kFqs), kFqs, c.n, !prefill_, c.s, w.ab_pa,
-                      w.ab_s_pa);
+                      w.gu.gs, w.gu.rgs, w.gu.os_div, R0(c, b.FQ, kFq), kFq, R0(c, b.FQS, kFqs), kFqs, c.n, !prefill_,
+                      c.s, w.ab_pa, w.ab_s_pa);
     else
       post_add_norm(R0(c, b.PART, H), H, w.n_pa, R0(c, b.H, H), H, w.n_pf, R0(c, b.X, H), H, nullptr, 0, c.n, !prefill_,
                     c.s, w.ab_pa, w.ab_s_pa);  // ([model] ablit: o_proj's edit; null when off)
@@ -286,7 +289,7 @@ void Engine::build_program() {
       float* lg = solo ? b.LOG : b.LOGP;
       gather_rows(b.X, H * 2, d_lr_, R_, b.HR, H * 2, H * 2, c.s);
       lin_forward_f32(W_.head, b.HR, lg, R_, c.s);
-      logit_softcap(lg, R_, vocab_r_, c_.rank * vocab_r_, kVocab, c.s);  // (× 0.196 → 20·tanh(·/20), fp32)
+      logit_softcap(lg, R_, vocab_r_, c_.rank * vocab_r_, kVocab, c.s);  // (muse: bf16 head, fp32 × 0.196, softcap)
     };
     hd.weights = [this](int, std::vector<L2Range>& v) { lw(W_.head, v); };
     if (!solo) {

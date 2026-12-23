@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """gate.py — the correctness gate of Muse Glimmer 1.5: the engine (TP2, both ranks — or one GPU at world 1) against the
-reference forward (tools/ref/mg15_ref.py: SGLang PR #59492's arithmetic in torch, --tp 1, --kv fp8 | bf16; its dumps
+reference forward (tools/ref/mg15_ref.py in torch, --tp 1, --kv nvfp4 | bf16 (the global layers' KV); its dumps
 <ref>/<name>.safetensors, .gen.safetensors, .draft.safetensors, .vision.safetensors). Mistral 5 Nano's gate with
 Glimmer's dump keys. Run through tools/tp2.sh (it appends --rank and --head-ip):
   tools/tp2.sh gate python3 /work/src/engine/tests/gate.py --ref /work/ref/s1 --prompts engine/tests/gate_prompts.json
 World 1 (one GPU): MG15_WORLD=1 (ext.run_world) and --rank 0, no --head-ip:
   MG15_WORLD=1 python3 engine/tests/gate.py --rank 0 --ref /work/ref/s1 --table /work/ref/s1/table-w1.tsv
-The KV form is the engine's [model] kv_dtype (MG15_MODEL_KV_DTYPE: fp8 default | bf16) — the reference dir must be the
-same form (s1: <ref> fp8, <ref>/kv-bf16 bf16). The dumps are --tp 1: at world 2 the engine's o_proj / down partials
+The KV form is the engine's [model] kv_dtype (MG15_MODEL_KV_DTYPE: nvfp4 default | bf16 — the global layers' rows; the
+window layers' and the drafter's bf16 either way) — the reference dir must be the same form (<ref> nvfp4, <ref>/kv-bf16
+bf16). The dumps are --tp 1: at world 2 the engine's o_proj / down partials
 round per rank (the reference's --tp 2 form) — judged by the same columns, not bitwise.
 Step kinds as the server's: every prompt step a prefill step, every decode step a decode step. Per prompt:
   A. the prompt as prefill: one step (≤ 4096 tokens) or chunks of --chunk, taps at the dump's rows (pos_sel): per layer

@@ -1,7 +1,7 @@
 // lp.cc — the optional iface call prompt_lp (docs/iface.md §1.2): Muse Glimmer 1.5's hook on the common pass
 // (kernels/lp/lp.h). The head is the step's head op's (layer.cc): lm_head W4A16 NVFP4 through kernels/linear
-// (lin_forward_f32, fp32 logits — every row bitwise the decode kernel's at any M) and the logit soft cap (× 0.196 →
-// 20·tanh(·/20), glue logit_softcap) over hidden(), the final norm's rows every step writes for all its rows (prompt
+// (lin_forward_f32, fp32 sums — every row bitwise the decode kernel's at any M) and muse's logit path (the head's
+// bf16 value, × 0.196 and 20·tanh(·/20) in fp32: glue logit_softcap) over hidden(), the final norm's rows every step writes for all its rows (prompt
 // steps run every row of every layer: no prompt_lp_next); this rank's vocabulary part [vocab_r_ · rank, +vocab_r_)
 // (world 1: all of it) — the records' one row gather puts the parts together in rank order.
 #include <cstdio>
