@@ -9,11 +9,12 @@
 #                   .safetensors (17.43 GB); the DFlash-2 assistant beside it (server/model.py EXTRA_FILES, 1.87 GB)
 #   server.slots    every round verifies all decoding sequences in one target step (≤ 16 rows each; a request decoding
 #                   alone: its copy round ≤ decode.copy_rows 64). A slot's fixed
-#                   state (made at start): the 39 window layers' 2,048-row rings + the drafter's window ring —
-#                   ~79 MiB world 1, ~40 MiB a node world 2 at kv_dtype fp8 (bf16: ~118 / ~59; server/model.py
-#                   SLOT_BYTES, estimate)
-#   server.context  1,048,576 (the model's positions); 6,656 B a token world 1 at kv_dtype fp8 (13 global layers' K / V),
-#                   3,328 B on each node world 2 (heads split); bf16: twice that
+#                   state (mapped from the KV pool at its first step): the 39 window layers' 2,112-row rings (bf16) +
+#                   the drafter's 5 window rings (2,176 rows, bf16) — 122.9 MiB world 1, 61.5 MiB a node world 2,
+#                   either kv_dtype (server/model.py SLOT_BYTES)
+#   server.context  1,048,576 (the model's positions); the 13 global layers' K / V a token: 3,744 B world 1 at kv_dtype
+#                   nvfp4, 1,872 B on each node world 2 (heads split); bf16 13,312 / 6,656 B (server/model.py
+#                   TOKEN_BYTES)
 #   server.checkpoints  each a copy of a slot's window rings at its position (the global layers' rows stay)
 #   decode.draft    DFlash-2 (the checkpoint's assistant, W4A16 NVFP4): a block of 15 drafts a round; how many a round
 #                   verifies: the drafter rule (12-13)
@@ -37,6 +38,9 @@ weights_revision = "10be8b0abc62ea899ac715f7d9ad29517b203604"
 # confirms the value
 slots = 16
 memory_free_gib = 20
+# the system prompt's "Current date" (the template's strftime_now) by the node's local time, as Meta's muse-inference
+# server renders it (the server's local time zone) — not the image's UTC (serve.toml server.host_tz; boss 12-21: KST)
+host_tz = true
 kv_pool_gib = 0.0
 # the memory floors (boss 12-18, every new engine: admission 3, hard 2): below memory_floor_gib new requests wait (then
 # 503); below memory_hard_floor_gib 503 at once and no new step graphs; the start's post-load check reserves what the
@@ -88,12 +92,13 @@ prediction = true
 # step graphs kept (P531 graph_cache, least recently used out; at least 32): the bound on graph memory after start,
 # reserved by the post-load check — DeepSeek-V4.1's / Nano's cap
 graph_cap = 128
-# kv_dtype: the K / V cache (MG15_MODEL_KV_DTYPE): the 39 window layers' rings, the 13 global layers' rows and the
-# DFlash-2 drafter's window rings alike.
-#   "fp8" (default, boss 12-19): FP8 E4M3 with unit scale (SGLang --kv-cache-dtype fp8_e4m3 with the checkpoint's KV
-#     scales — it has none), 6,656 B a token world 1 / 3,328 B a rank world 2; ~41 MiB of window rings a slot world 1.
-#   "bf16" (the official default of both serving stacks): twice that.
-kv_dtype = "fp8"
+# kv_dtype: the 13 global layers' K / V cache (MG15_MODEL_KV_DTYPE); the 39 window layers' rings and the DFlash-2
+# drafter's rings are bf16 either way (muse-inference's SM120 export: nvfp4_kv_layer_dtypes, export_dflash bf16 KV).
+#   "nvfp4" (default, boss 12-21: the numerics of Meta's muse-inference SM120 NVFP4 path, --kv-cache-dtype nvfp4): its
+#     NVFP4 KV — e2m1 codes with an e4m3 scale a block of 16, unit global scale, read back exactly (attn.h "KV row");
+#     3,744 B a token world 1 / 1,872 B a rank world 2.
+#   "bf16" (the bf16 cache of the reference stacks): the global layers in bf16 as well, 13,312 / 6,656 B a token.
+kv_dtype = "nvfp4"
 # ablit (MG15_MODEL_ABLIT): "" = off (default: the forward as always). "on": OpenUncensored's refusal edit at run time —
 # their Muse-Glimmer-1.5-30B-Uncensored's abliteration_edit.safetensors (@ c3dfca9f, 6,983,184 B; published unchanged as
 # Plus-Ten/Muse-Glimmer-1.5-Uncensored-Edit — server/model.py ABLIT_RELEASE): per layer a unit v and a strength s for
@@ -108,7 +113,8 @@ ablit = ""
 # The template's efforts (reasoning_effort low / medium / high / xhigh → "Reasoning strength: 8 / 32 / 256 / 512",
 # default xhigh) and how requests map onto them (server/chat_model.py EFFORT_LEVEL): minimal, low → low; medium; high;
 # xhigh, max → xhigh; none named → xhigh; none / no_think / enable_thinking false → off (the template has none: the
-# server's form, the default's prompt with the answer's header ` to=user<|message|>` after the generation prompt);
+# server's form, the default's prompt with the answer's header ` to=user<|message|>` after the generation prompt; with
+# tools offered the official lowest level instead — low's prompt, nothing forced, boss 12-23);
 # any other effort → 400. Thinking-token budget per level (0 = no budget): 0 at every level — served defaults are the
 # model maker's behaviour; a request's `thinking_budget` still sets one.
 budget_low = 0
@@ -120,12 +126,17 @@ budget_xhigh = 0
 # serve.local.toml / the environment / --set) — boss 12-19 D5: 16 slots at world 2, 8 at world 1
 [world.2.server]
 slots = 16
-# the pool measured at world 2 (S3 srv2, A–B 12-19): memory_free_gib 20 gave 81.5 GiB a rank (≈ 25.8M tokens) and
-# MemAvailable A 19.1 / B 22.3 GiB after ready (rank 0 holds the tower) — fixed here (memory_free_gib still applies)
+# the pool measured at world 2 (S3 srv2, A–B 12-19): memory_free_gib 20 gave 81.5 GiB a rank and MemAvailable A 19.1 /
+# B 22.3 GiB after ready (rank 0 holds the tower) — fixed here (memory_free_gib still applies). The pool is a size in
+# GiB: the KV forms change what it holds, not what it takes (the S / drafter rings come out of it too), so the value
+# stays with kv_dtype nvfp4 and its bf16 rings (glfix2 12-21; the S rows' prefill workspace +2 MiB) — estimate: 16 slots'
+# rings 0.96 GiB, the rest at 1,872 B: measured 12-23 ≈ 44.15M tokens a rank (fp8 12-19: ≈ 25.8M)
 kv_pool_gib = 81.0
 
 [world.1.server]
 slots = 8
-# the pool measured at world 1 (S3 srv1, D alone 12-19): memory_free_gib 20 gave 72.8 GiB (≈ 11.6M tokens) and
-# MemAvailable 19.7 GiB after ready — fixed here so every node gets the same pool (memory_free_gib still applies)
+# the pool measured at world 1 (S3 srv1, D alone 12-19): memory_free_gib 20 gave 72.8 GiB and MemAvailable 19.7 GiB
+# after ready — fixed here so every node gets the same pool (memory_free_gib still applies). The same value with
+# kv_dtype nvfp4 (as world 2; the prefill workspace +4 MiB) — estimate: 8 slots' rings 0.96 GiB, measured 12-23
+# ≈ 19.44M tokens at 3,744 B (fp8 12-19: ≈ 11.6M)
 kv_pool_gib = 72.0

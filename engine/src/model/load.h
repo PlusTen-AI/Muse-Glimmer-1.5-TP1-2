@@ -2,19 +2,25 @@
 // --world 1|2) in the forms the kernels take (docs/model.md "Precision"). The engine calls load_model() once at start;
 // everything is allocated there and nothing later (no growth while serving). The page cache of the shards is dropped by
 // the caller (weights_done) after its own reads (the vision tower, the drafter).
+// Global scales (Meta muse-inference's converter, MU loaders/convert_hf_checkpoint.py:433-485 — load.cc muse_scale): a
+// group = the linears sharing one weight_scale_2 ws2; amax = bf16(fl(ws2 · 2688)) (ws2 within 8 ulps of fl(amax /
+// 2688), else the start fails), gs = fl(fl(1 / amax) · 2688), pts = fl(amax / 2688).
 //   W4A16 NVFP4 (Lin, kernels/linear lin_load_nvfp4 — the stored codes, e4m3 block scales and one global scale; this
-//     rank's rows concatenated along n): attention [q ‖ k ‖ v ‖ gate] (world 2: 2048 + 128 + 128 + 2048 rows, world 1
-//     4096 + 256 + 256 + 4096; the checkpoint shares one weight_scale_2 across the four — checked here, as the QAT spec
-//     says), o_proj (the rank's K columns: a partial at world 2), lm_head (the rank's vocabulary rows, fp32 logits)
+//     rank's rows concatenated along n — then lin_nvfp4_muse(L, gs, div): muse's 16-bit decode, each weight
+//     bf16(fl(e2m1 · fl(e4m3 / gs))), the sums not scaled): attention [q ‖ k ‖ v ‖ gate] (world 2: 2048 + 128 + 128 +
+//     2048 rows, world 1 4096 + 256 + 256 + 4096; the checkpoint shares one weight_scale_2 across the four — checked
+//     here, as the QAT spec says), o_proj (the rank's K columns: a partial at world 2), lm_head (the rank's vocabulary
+//     rows, fp32 sums — the logit path rounds them to bf16)
 //   W4A4 NVFP4 (GemmLin kGemmNv4A4: the common format library's packing — kernels/gemm gemm_upload of the checkpoint's
 //     U8 weight + F8_E4M3 weight_scale + weight_scale_2 + input_scale): gate ‖ up fused along n (glu 1: the rank's
-//     gate rows, then its up rows) with SGLang's merged-module scales α = max(input_scale) · max(weight_scale_2), G =
-//     1 / max(input_scale) (SG modelopt_quant.py:2147-2152 — gemm_upload's rule); down with its own (the rank's K
-//     columns at world 2). (S3: gemm_upload in place of the stored-layout Fp4A4 + LoadOpts::a4 hook — glim-s2a §8)
-//   embedding (Fp4Rows: the rank's vocabulary rows' codes + scale bytes + g; the gather dequantizes
-//     bf16(e2m1 · fp32(e4m3 · g)), SG modelopt_quant.py:831-855; then the weightless embed_norm)
-//   norms: the 4 a layer as fp32 (1 + w) (transformers' centered norm), the final one fp32 w as stored (its weight is
-//     the scale itself; kernels/glue post_add_norm takes fp32 weights)
+//     gate rows, then its up rows), down (the rank's K columns at world 2); gs = fl(1 / input_scale) and rgs = fl(1 /
+//     gs) (gemm_upload's), then muse's arithmetic: α = fl(rgs · pts) (CB nvfp4_quantized_gemm.py _global_scale),
+//     GemmLin::os_div (the quantizer's os = gs / e4m3) and, gate ‖ up, GemmLin::glu_f32 (SwiGLU on the fp32 halves)
+//     (S3: gemm_upload in place of the stored-layout Fp4A4 + LoadOpts::a4 hook — glim-s2a §8)
+//   embedding (Fp4Rows: the rank's vocabulary rows' codes + scale bytes + g = the group's gs; the gather dequantizes
+//     bf16(e2m1 · fl(e4m3 / gs)), muse's _embedding with DIV_PTS; then the weightless embed_norm)
+//   norms: the 4 a layer as fp32 of bf16(1 + w) (muse's gain, convert_hf_checkpoint.py:301-308), the final one fp32 w
+//     as stored (its weight is the scale itself; kernels/glue post_add_norm takes fp32 weights)
 // Not here: the vision tower (rank 0, its own loader), the DFlash-2 drafter (core/drafter.h reads its file).
 #pragma once
 #include <functional>
@@ -33,14 +39,14 @@ struct Fp4Rows {
   int rows = 0, row0 = 0, k = 0;
   uint8_t* codes = nullptr;      // [rows][k / 2]
   uint8_t* scales = nullptr;     // [rows][k / 16] e4m3 bytes
-  float g = 1.f;                 // weight_scale_2
+  float g = 1.f;                 // the embedding's global scale gs (muse: the gather divides by it)
 };
 struct LayerW {
   bool global = false;           // G: full attention, NoPE · S: window 2048, RoPE (consts.h kLayerKind)
-  float *n_in = nullptr, *n_pa = nullptr, *n_pf = nullptr, *n_pff = nullptr;  // (1 + w) fp32 [kHidden]: input,
+  float *n_in = nullptr, *n_pa = nullptr, *n_pf = nullptr, *n_pff = nullptr;  // bf16(1 + w) fp32 [kHidden]: input,
                                  // post-attention (ε 1e-8), pre-FFN, post-FFN (ε 1e-8)
   Lin qkvg, o;                   // W4A16
-  GemmLin gu, down;              // W4A4 (kGemmNv4A4: gu glu 1 [gate ‖ up], α both halves, gs / rgs)
+  GemmLin gu, down;              // W4A4 (kGemmNv4A4: gu glu 1 [gate ‖ up], α both halves, gs / rgs, os_div, glu_f32)
   // [model] ablit (load_ablit; null: off): the writers' unit v fp32 [kHidden] (device) and strengths — o_proj's
   // (the attention boundary) and down_proj's (the FFN boundary); kernels/glue post_add_norm applies a ← a − s·v·(vᵀa)
   const float *ab_pa = nullptr, *ab_pff = nullptr;

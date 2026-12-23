@@ -11,9 +11,10 @@ num_frames 600, max_video_frame_tokens 256, video_compression_ratio 4).
 
 - image: decoded by PIL (first frame, EXIF orientation applied as transformers' load_image, transparency composited
   over white as its convert_to_rgb), resized to the patch grid nearest its aspect ratio under max_image_tokens 28-px
-  cells (smart_resize / get_aspect_ratio_preserving_size, the same in all three) by torchvision's antialiased bicubic on
-  the uint8 tensor (SGLang: "BICUBIC stands in for LANCZOS"; transformers falls back to it the same way off CPU /
-  torchvision < 0.27), the frame repeated over the temporal patch. Grid (1, h, w) in 14-px patches; tokens h·w / 4.
+  cells (smart_resize / get_aspect_ratio_preserving_size, the same in all three) by PIL's LANCZOS on the uint8 RGB
+  picture, uint8 out (the processor's resample 1; muse-inference vision/preprocess.h resize_rgb_lanczos reproduces
+  Pillow's LANCZOS bit for bit on its uint8 RGB, then normalises — boss 12-21; SGLang's stand-in BICUBIC not taken),
+  the frame repeated over the temporal patch. Grid (1, h, w) in 14-px patches; tokens h·w / 4.
 - video: decoded by OpenCV (vLLM's default loader; the frame count from the container, corrected by an end seek), frames
   at linspace(0, n − 1, k) with k = int(n · 2 / source fps) clamped to [2, min(600, n)] and cut to an even count (vLLM
   _sample_video_indices = SGLang sample_frame_indices; an unknown rate counts as 24, SGLang's), padded to an even
@@ -32,7 +33,7 @@ Limits: none by count (vLLM: none); the request's image / video tokens by server
 headers / the clip's metadata before any pixel is decoded). Media: data: URLs and http(s) URLs of public addresses
 (server/mediaurl.py). The server calls Media.items in its media threads (app.py); feed runs on the scheduler thread
 before each prefill chunk. `python server/media.py --selftest` checks the pure parts (geometry, sampling, layout,
-expansion) against the reference formulas; with torchvision / OpenCV present also the resize and the decode."""
+expansion, the PIL resizes) against the reference formulas; with OpenCV present also the video decode."""
 from __future__ import annotations
 
 import hashlib
@@ -121,20 +122,9 @@ def norm_table() -> np.ndarray:
 
 
 # ------------------------------------------------------------------------------------------------ pixels → patches
-def _resize_bicubic(img: np.ndarray, h: int, w: int) -> np.ndarray:
-    """H×W×3 uint8 → h×w×3: torchvision's antialiased bicubic on the uint8 tensor (transformers' TorchvisionBackend
-    resize with SGLang's BICUBIC)."""
-    import torch
-    from torchvision.transforms.v2 import InterpolationMode
-    from torchvision.transforms.v2 import functional as F
-    t = torch.from_numpy(np.ascontiguousarray(img)).permute(2, 0, 1).unsqueeze(0).contiguous()
-    out = F.resize(t, [h, w], interpolation=InterpolationMode.BICUBIC, antialias=True)
-    assert out.dtype == torch.uint8
-    return out[0].permute(1, 2, 0).contiguous().numpy()
-
-
 def _resize_lanczos(img: np.ndarray, h: int, w: int) -> np.ndarray:
-    """a video frame: PIL's LANCZOS (vLLM _resize_video_frames, SGLang preprocess_video)"""
+    """H×W×3 uint8 → h×w×3 uint8: PIL's LANCZOS — a picture (the processor's resample 1, muse-inference's
+    resize_rgb_lanczos) and a video frame (vLLM _resize_video_frames, SGLang preprocess_video)"""
     from PIL import Image
     if img.shape[0] == h and img.shape[1] == w:
         return img
@@ -150,7 +140,7 @@ def patchify(frames: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(x.transpose(0, 2, 4, 1, 6, 3, 5)).reshape(g * gh * gw, ROW)
 
 
-def image_patches(rgb: np.ndarray, resize=_resize_bicubic):
+def image_patches(rgb: np.ndarray, resize=_resize_lanczos):
     """an H×W×3 uint8 picture → (patches [h·w, 1176], (1, h, w))"""
     H, W = rgb.shape[:2]
     h, w = image_size(H, W)
@@ -499,8 +489,8 @@ def feed(eng, plan, c0, c1):
 
 # ------------------------------------------------------------------------------------------------------ selftest
 def _selftest(model_dir: str, clips: list) -> bool:
-    """the pure parts against the reference formulas (written out here from the three sources); the resize / decode
-    with torchvision / OpenCV when importable"""
+    """the pure parts against the reference formulas (written out here from the three sources); the video decode with
+    OpenCV when importable"""
     import importlib.util
     ok = True
 
@@ -587,6 +577,16 @@ def _selftest(model_dir: str, clips: list) -> bool:
         assert np.array_equal(a, b)
         return "frame resize == vLLM / SGLang PIL LANCZOS"
 
+    def image_lanczos():
+        from PIL import Image
+        rng = np.random.default_rng(2)
+        img = rng.integers(0, 256, (300, 500, 3), dtype=np.uint8)
+        got, grid = image_patches(img)
+        h, w = image_size(300, 500)
+        ref = np.asarray(Image.fromarray(img, "RGB").resize((w, h), Image.Resampling.LANCZOS))
+        assert ref.dtype == np.uint8 and np.array_equal(patchify(np.repeat(ref[None], 2, 0)), got)
+        return f"300×500 → {h}×{w} by PIL LANCZOS (uint8), grid {grid}"
+
     def image_decode():
         from PIL import Image
         a = Image.new("RGBA", (30, 20), (10, 200, 30, 128))
@@ -599,24 +599,11 @@ def _selftest(model_dir: str, clips: list) -> bool:
 
     print("media selftest (pure parts):")
     for n, f in (("geometry", geometry), ("sampling", sampling), ("layout", layout), ("normalize", normalize),
-                 ("expansion", expansion), ("video resize", video_frames_lanczos), ("image decode", image_decode)):
+                 ("expansion", expansion), ("image resize", image_lanczos), ("video resize", video_frames_lanczos),
+                 ("image decode", image_decode)):
         check(n, f)
     if model_dir:
         check("processor_config", lambda: (Media(model_dir), "the checkpoint's numbers")[1])
-    if importlib.util.find_spec("torchvision"):
-        def bicubic():
-            from torchvision.transforms.v2 import InterpolationMode
-            from torchvision.transforms.v2 import functional as F
-            rng = np.random.default_rng(2)
-            img = rng.integers(0, 256, (300, 500, 3), dtype=np.uint8)
-            got, grid = image_patches(img)
-            h, w = image_size(300, 500)
-            t = F.resize(torch_u8(img), [h, w], interpolation=InterpolationMode.BICUBIC, antialias=True)
-            assert np.array_equal(patchify(np.repeat(t[0].permute(1, 2, 0).numpy()[None], 2, 0)), got)
-            return f"300×500 → {h}×{w}, grid {grid}"
-        check("image resize (torchvision)", bicubic)
-    else:
-        print("  skip  image resize: torchvision not importable here (the image has it)")
     if importlib.util.find_spec("cv2"):
         for c in clips:
             def one(c=c):
@@ -627,11 +614,6 @@ def _selftest(model_dir: str, clips: list) -> bool:
     else:
         print("  skip  video decode: OpenCV not importable here (the image has it)")
     return ok
-
-
-def torch_u8(img):
-    import torch
-    return torch.from_numpy(np.ascontiguousarray(img)).permute(2, 0, 1).unsqueeze(0).contiguous()
 
 
 if __name__ == "__main__":

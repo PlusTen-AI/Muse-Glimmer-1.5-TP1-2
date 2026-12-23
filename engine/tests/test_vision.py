@@ -24,9 +24,9 @@ Tower), plus the common vit attention's old paths (head_dim 64 and 128) against 
               of 8 frames 336 × 224 (4 groups of 16 × 24 patches: pooled), an image 420 × 616 (44 × 30) — synthetic
               pictures through the processor's normalization and patch layout (resizing is the server's):
               order   the engine's window order = transformers' get_vision_window_index, bitwise
-              rope    the engine's cos / sin tables bitwise torch's (cos / sin of fp32(pos) · inv on the GPU, bf16) on its
-                      inverse frequencies, and those within 1 ulp of this torch's module buffer (cpu pow: torch builds
-                      differ there; the counts printed)
+              rope    the engine's cos / sin tables (fp32) bitwise Meta muse-inference's make_2d_rope (vision/preprocess.h:
+                      inv = 1 / pow(10000, 2j / 48), cos / sin of pos · inv, all double, → fp32) computed here with
+                      Python's math (the same libm as the engine's host)
               kernels every stage on the engine's own previous tap: rms error vs the fp32 op ≤ 1.25 × the served bf16 op's
               end     the output rows' rms error vs the fp32 forward ≤ 1.25 × the served bf16 forward's
               batch   the small image alone and the video alone: their rows bitwise their rows in the three-item call
@@ -373,20 +373,18 @@ def check_tower(a):
     ok &= o_ok
     print(f"[vision] window order vs get_vision_window_index: {'bitwise' if o_ok else 'DIFFER'}")
     # rope tables
-    inv, cos, sin = m.rope()
-    want_inv = R.inv_freq()  # this torch's (the engine's constants are torch 2.15's on the cpu)
-    ulp = (inv.view(torch.int32) - want_inv.view(torch.int32)).abs()
-    f = torch.arange(cos.shape[0], device="cuda").float()[:, None] * inv.cuda()[None, :]
-    nc = int((cos.view(torch.int16) != f.cos().to(BF).view(torch.int16)).sum())
-    ns = int((sin.view(torch.int16) != f.sin().to(BF).view(torch.int16)).sum())
-    fw = torch.arange(cos.shape[0], device="cuda").float()[:, None] * want_inv.cuda()[None, :]
-    nw = int((cos.view(torch.int16) != fw.cos().to(BF).view(torch.int16)).sum() +
-             (sin.view(torch.int16) != fw.sin().to(BF).view(torch.int16)).sum())
-    r_ok = int(ulp.max()) <= 1 and nc == 0 and ns == 0
+    cos, sin = m.rope()
+    import math
+    nslot = cos.shape[1]
+    invd = [1.0 / math.pow(10000.0, (2 * j) / (2 * nslot)) for j in range(nslot)]  # (head_dim / 2 = 48 = 2 · 24)
+    wc = torch.tensor([[math.cos(p * v) for v in invd] for p in range(cos.shape[0])], dtype=torch.float64).float()
+    ws = torch.tensor([[math.sin(p * v) for v in invd] for p in range(cos.shape[0])], dtype=torch.float64).float()
+    nc = int((cos.cpu().view(torch.int32) != wc.view(torch.int32)).sum())
+    ns = int((sin.cpu().view(torch.int32) != ws.view(torch.int32)).sum())
+    r_ok = cos.dtype == torch.float32 and nc == 0 and ns == 0
     ok &= r_ok
-    print(f"[vision] rope: inv_freq vs this torch's: {int((ulp > 0).sum())} of 24 differ (max {int(ulp.max())} ulp) · the "
-          f"tables vs torch on the engine's inv: cos {nc} / sin {ns} of {cos.numel()} differ · vs this torch's inv: {nw} · "
-          f"{'ok' if r_ok else 'FAIL'}")
+    print(f"[vision] rope: the fp32 tables vs muse-inference's make_2d_rope (double, → fp32): cos {nc} / sin {ns} of "
+          f"{cos.numel()} differ · {'ok' if r_ok else 'FAIL'}")
     # kernels: every stage on the engine's own input
     torch.backends.cuda.matmul.allow_tf32 = False
     sd = R.load_vision_state(md)

@@ -22,7 +22,7 @@ void norm_weight(torch::Tensor w, bool offset, torch::Tensor out) {
   E::norm_weight(B(w), int(w.numel()), offset, out.data_ptr<float>(), st());
 }
 
-// codes U8 [nv][3328], scales U8 (e4m3 bytes) [nv][416], g fp32 [1] (device)
+// codes U8 [nv][3328], scales U8 (e4m3 bytes) [nv][416], g fp32 [1] (device: the global scale gs — the gather divides)
 void embed_gather(torch::Tensor tok, torch::Tensor codes, torch::Tensor scales, torch::Tensor g, int v0, torch::Tensor e,
                   bool dec) {
   TORCH_CHECK(tok.dtype() == torch::kInt32 && codes.dtype() == torch::kUInt8 && scales.dtype() == torch::kUInt8);
@@ -53,23 +53,26 @@ void post_add_norm_ab(torch::Tensor a, torch::Tensor w_post, torch::Tensor h, to
 }
 
 // P4733: the boundary handing x on as gate ‖ up's NVFP4 input — q U8 [M][3328] codes, qs U8 [M][416] scales, gs / rgs
-// the weight's (fp32 values); x empty: not written (the engine's untapped form); ab_v empty: no edit
+// the weight's (fp32 values), div its GemmLin::os_div; x empty: not written (the engine's untapped form); ab_v empty: no
+// edit
 void post_add_norm_q(torch::Tensor a, torch::Tensor w_post, torch::Tensor h, torch::Tensor w_next, torch::Tensor x,
-                     double gs, double rgs, torch::Tensor q, torch::Tensor qs, bool dec, torch::Tensor ab_v, double ab_s) {
+                     double gs, double rgs, bool div, torch::Tensor q, torch::Tensor qs, bool dec, torch::Tensor ab_v,
+                     double ab_s) {
   TORCH_CHECK(q.dtype() == torch::kUInt8 && qs.dtype() == torch::kUInt8 && q.size(1) == E::kGlueH / 2 &&
               qs.size(1) == E::kGlueH / 16 && q.size(0) == h.size(0) && qs.size(0) == h.size(0));
   TORCH_CHECK(!has(ab_v) || (ab_v.dtype() == torch::kFloat32 && ab_v.numel() == E::kGlueH && ab_v.is_contiguous()));
-  E::post_add_norm_q(B(a), L(a), F(w_post), B(h), L(h), F(w_next), B(x), L(x), float(gs), float(rgs),
+  E::post_add_norm_q(B(a), L(a), F(w_post), B(h), L(h), F(w_next), B(x), L(x), float(gs), float(rgs), div ? 1 : 0,
                      q.data_ptr<uint8_t>(), L(q), qs.data_ptr<uint8_t>(), L(qs), int(h.size(0)), dec, st(), F(ab_v),
                      float(ab_s));
 }
 
 // the ffn_inq-off path's quantization (layer.cc ffn.gu): x bf16 [M][6656] → q / qs by gemm_act_quant_nv4 with gs / rgs
-void act_quant_nv4(torch::Tensor x, double gs, double rgs, torch::Tensor q, torch::Tensor qs) {
+// and os_div = div
+void act_quant_nv4(torch::Tensor x, double gs, double rgs, bool div, torch::Tensor q, torch::Tensor qs) {
   TORCH_CHECK(q.dtype() == torch::kUInt8 && qs.dtype() == torch::kUInt8 && x.size(1) == E::kGlueH &&
               q.size(1) == E::kGlueH / 2 && qs.size(1) == E::kGlueH / 16 && q.size(0) == x.size(0));
   E::GemmLin Lq;
-  Lq.fmt = E::kGemmNv4A4, Lq.k = E::kGlueH, Lq.gs = float(gs), Lq.rgs = float(rgs);
+  Lq.fmt = E::kGemmNv4A4, Lq.k = E::kGlueH, Lq.gs = float(gs), Lq.rgs = float(rgs), Lq.os_div = div ? 1 : 0;
   E::gemm_act_quant_nv4(Lq, B(x), int(L(x)), int(x.size(0)), q.data_ptr<uint8_t>(), int(L(q)), qs.data_ptr<uint8_t>(), 0,
                         st());
 }

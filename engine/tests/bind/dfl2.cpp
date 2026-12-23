@@ -6,6 +6,7 @@
 // 0 of world W alone with no-op collectives (a rank's work, for timing). Reads of the last draft call: drafts / q
 // probabilities, the final-norm rows, the merged candidates (ids, unary), the selector scores S, the hidden_projection
 // rows, the q rows kept for the accept, the cache rows.
+#include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
 #include <chrono>
@@ -20,6 +21,7 @@
 #include "core/log.h"
 #include "core/program.h"
 #include "core/spec.h"
+#include "kernels/dsk/dfl2.h"
 #include "kernels/dsk/dsk.h"
 #include "kernels/linear/linear.h"
 #include "model/dflash.h"
@@ -145,12 +147,13 @@ struct Group {
   dsk::Switches sw;
 };
 std::vector<std::unique_ptr<Group>> G;
+bool g_zlab = false;  // set_zlab: the next make()s at z-lab's forms (Config::muse_round off)
 
-// file: the assistant's model.safetensors (every rank cuts its part at load); kv_fp8: the ring's K / V e4m3 (kv_dtype
-// fp8) or bf16; embed: cuda bf16 [V][H] (shared, the target's raw embedding rows); hc / hs: cpu uint8 NVFP4 head codes
-// [V][H/2] / scales [V][H/16], global scale g
-int make(const std::string& file, int world, bool null, int slots, int ctx_rows, bool kv_fp8, torch::Tensor embed,
-         torch::Tensor hc, torch::Tensor hs, double g) {
+// file: the assistant's model.safetensors (every rank cuts its part at load; the ring bf16 — Dflash2 12-21); embed:
+// cuda bf16 [V][H] (shared, the target's raw embedding rows); hc / hs: cpu uint8 NVFP4 head codes [V][H/2] / scales
+// [V][H/16], global scale g
+int make(const std::string& file, int world, bool null, int slots, int ctx_rows, torch::Tensor embed, torch::Tensor hc,
+         torch::Tensor hs, double g) {
   TORCH_CHECK(embed.is_cuda() && embed.is_contiguous() && embed.size(0) == kV && embed.size(1) == kH);
   TORCH_CHECK(hc.is_cpu() && hc.is_contiguous() && hc.size(0) == kV && hc.size(1) == kH / 2 && hs.is_cpu() &&
               hs.is_contiguous() && hs.size(0) == kV && hs.size(1) == kH / 16);
@@ -173,7 +176,7 @@ int make(const std::string& file, int world, bool null, int slots, int ctx_rows,
     hk.head = [hp](const bf16* h, int M, float* out, cudaStream_t s) { lin_forward_f32(*hp, h, out, M, s); };
     Dflash2::Init ei;
     ei.file = file, ei.rank = rk, ei.world = world, ei.comm = in->comm.get(), ei.slots = slots, ei.ctx_rows = ctx_rows;
-    ei.kv_fp8 = kv_fp8;
+    ei.zlab = g_zlab;
     in->e.load(ei, hk, in->s);
     dsk::Drafter& d = in->e.d;
     const long long R = d.ring_rows(), row = (long long)d.row_bytes();
@@ -191,6 +194,43 @@ int make(const std::string& file, int world, bool null, int slots, int ctx_rows,
   }
   G.push_back(std::move(gr));
   return int(G.size()) - 1;
+}
+void set_zlab(bool on) { g_zlab = on; }
+// the dfl2 kernels alone (all cuda, contiguous): conv2 — x [M][H] bf16, coef [M][4 · H / group] bf16, base [2][H] bf16
+// (the side's base_kernel) → y [M][H] bf16; sel_edges — prow / srow [B · N · 16][rank] bf16, x [M][16] fp32, hp [M][rank]
+// bf16 (M = B · block) → S [B · N][16][16] fp32. muse: Meta muse-inference's rounding points (Config::muse_round)
+torch::Tensor k_conv2(torch::Tensor x, torch::Tensor coef, int side, torch::Tensor base, int block, int group, bool muse) {
+  const int M = int(x.size(0)), H = int(x.size(1));
+  auto y = torch::empty_like(x);
+  const auto st = c10::cuda::getCurrentCUDAStream().stream();
+  dsk::conv2(reinterpret_cast<const bf16*>(x.data_ptr()), reinterpret_cast<const bf16*>(coef.data_ptr()), side,
+             reinterpret_cast<const bf16*>(base.data_ptr()), M, block, H, group, reinterpret_cast<bf16*>(y.data_ptr()),
+             st, false, muse);
+  return y;
+}
+torch::Tensor k_edges(torch::Tensor prow, torch::Tensor srow, torch::Tensor x, torch::Tensor hp, int B, int block,
+                      int row0, int N, bool muse) {
+  const int rank = int(hp.size(1));
+  auto S = torch::empty({int64_t(B) * N, dsk::kSelTop, dsk::kSelTop}, x.options());
+  const auto st = c10::cuda::getCurrentCUDAStream().stream();
+  dsk::sel_edges(reinterpret_cast<const bf16*>(prow.data_ptr()), reinterpret_cast<const bf16*>(srow.data_ptr()),
+                 x.data_ptr<float>(), reinterpret_cast<const bf16*>(hp.data_ptr()), B, block, row0, N, rank,
+                 S.data_ptr<float>(), st, false, muse);
+  return S;
+}
+// cand_pack alone: records ids int32 / x fp32 [M][kSparseK] (cuda; sorted as sample_cands writes them) → (ids int32,
+// x fp32) [M][kSelTop]. muse: ranked by the bf16 value (Config::muse_round)
+py::tuple k_cands(torch::Tensor rid, torch::Tensor rx, bool muse) {
+  const int M = int(rid.size(0));
+  TORCH_CHECK(rid.size(1) == kSparseK && rx.size(1) == kSparseK && rid.is_cuda() && rx.is_cuda());
+  auto rec = torch::zeros({M, kSparseRec, 2}, rid.options());  // SparseCand {id, x} as two 4-byte words
+  rec.index_put_({torch::indexing::Slice(), torch::indexing::Slice(0, kSparseK), 0}, rid);
+  rec.index_put_({torch::indexing::Slice(), torch::indexing::Slice(0, kSparseK), 1}, rx.view(torch::kInt32));
+  auto out = torch::empty({M, dsk::kSelTop, 2}, rid.options());
+  const auto st = c10::cuda::getCurrentCUDAStream().stream();
+  dsk::cand_pack(reinterpret_cast<const SparseCand*>(rec.data_ptr()), M, reinterpret_cast<dsk::Cand*>(out.data_ptr()),
+                 st, false, muse);
+  return py::make_tuple(out.select(2, 0).contiguous(), out.select(2, 1).contiguous().view(torch::kFloat32));
 }
 // a patch's switch in this process (patch::set) — e.g. P3340 dfl_whole_m before make(): Dflash2::load reads it
 void set_patch(const std::string& name, bool on) { patch::set(name, on); }
@@ -367,6 +407,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("make", &make);
   m.def("set_sw", &set_sw);
   m.def("set_patch", &set_patch);
+  m.def("set_zlab", &set_zlab);
+  m.def("k_conv2", &k_conv2);
+  m.def("k_edges", &k_edges);
+  m.def("k_cands", &k_cands);
   m.def("ring", &ring);
   m.def("info", &info);
   m.def("ctx", &ctx);

@@ -12,6 +12,7 @@
 //     one warp a row. No PDL, no graph (an encode is a few hundred launches on one stream).
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 #include "core/log.h"
 #include "kernels/expert/fmt_nvfp4.cuh"  // expert::nvfp4::hmul2
@@ -516,18 +517,9 @@ __global__ void k_pack_bytes(const uint8_t* __restrict__ bytes, const float* __r
   *reinterpret_cast<uint4*>(x + size_t(j) * kPatchLd + c0) = *reinterpret_cast<const uint4*>(o);
 }
 
-__global__ void k_rope_table(const float* __restrict__ inv, bf16* cos, bf16* sin) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= kRopeRows * kRopeSlots) return;
-  const int p = i / kRopeSlots, j = i % kRopeSlots;
-  const float f = __fmul_rn(float(p), inv[j]);
-  cos[i] = __float2bfloat16_rn(cosf(f));
-  sin[i] = __float2bfloat16_rn(sinf(f));
-}
-
 // one warp per (row, q or k head): lane l turns pair l, and pair l + 32 when l < 16 (48 pairs)
-__global__ void k_rope(bf16* qkv, int P, const short2* __restrict__ pos, const bf16* __restrict__ cos,
-                       const bf16* __restrict__ sin) {
+__global__ void k_rope(bf16* qkv, int P, const short2* __restrict__ pos, const float* __restrict__ cos,
+                       const float* __restrict__ sin) {
   const int wid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
   if (wid >= P * 2 * kHeads) return;
   const int row = wid / (2 * kHeads), hh = wid % (2 * kHeads);  // hh < 16: q head, else k head
@@ -538,7 +530,7 @@ __global__ void k_rope(bf16* qkv, int P, const short2* __restrict__ pos, const b
     const int i = lane + 32 * r;
     if (i >= kHeadDim / 2) break;
     const int p = i < kRopeSlots ? ps.x : ps.y, j = i % kRopeSlots;
-    const float c = __bfloat162float(cos[p * kRopeSlots + j]), s = __bfloat162float(sin[p * kRopeSlots + j]);
+    const float c = cos[p * kRopeSlots + j], s = sin[p * kRopeSlots + j];
     const float x0 = __bfloat162float(x[i]), x1 = __bfloat162float(x[i + kHeadDim / 2]);
     x[i] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(x0, c), __fmul_rn(-x1, s)));
     x[i + kHeadDim / 2] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(x1, c), __fmul_rn(x0, s)));
@@ -546,10 +538,10 @@ __global__ void k_rope(bf16* qkv, int P, const short2* __restrict__ pos, const b
 }
 
 // P2938 vis_rope_v: one thread per (row, q / k head, 8 consecutive pairs i = 8gi … 8gi + 7): 16-B loads of x_i and
-// x_{i+48}, of the 8 cos / sin slots (i mod 24: a group never crosses 24), 16-B stores — k_rope's float operations per
-// element (same bits)
-__global__ void k_rope_v(bf16* qkv, int P, const short2* __restrict__ pos, const bf16* __restrict__ cos,
-                         const bf16* __restrict__ sin) {
+// x_{i+48}, two of the 8 fp32 cos / sin slots each (i mod 24: a group never crosses 24; 32-B aligned), 16-B stores —
+// k_rope's float operations per element (same bits)
+__global__ void k_rope_v(bf16* qkv, int P, const short2* __restrict__ pos, const float* __restrict__ cos,
+                         const float* __restrict__ sin) {
   const long id = long(blockIdx.x) * blockDim.x + threadIdx.x;
   constexpr int G = kHeadDim / 2 / 8;  // 6 groups a head
   if (id >= long(P) * 2 * kHeads * G) return;
@@ -559,16 +551,17 @@ __global__ void k_rope_v(bf16* qkv, int P, const short2* __restrict__ pos, const
   const int i0 = gi * 8;
   const short2 ps = pos[row];
   const int p = i0 < kRopeSlots ? ps.x : ps.y, j0 = i0 % kRopeSlots;
-  const uint4 cu = *reinterpret_cast<const uint4*>(cos + p * kRopeSlots + j0);
-  const uint4 su = *reinterpret_cast<const uint4*>(sin + p * kRopeSlots + j0);
+  const float4* cp = reinterpret_cast<const float4*>(cos + p * kRopeSlots + j0);
+  const float4* sp = reinterpret_cast<const float4*>(sin + p * kRopeSlots + j0);
+  const float4 c4[2] = {cp[0], cp[1]}, s4[2] = {sp[0], sp[1]};
   const uint4 au = *reinterpret_cast<const uint4*>(x + i0);
   const uint4 bu = *reinterpret_cast<const uint4*>(x + i0 + kHeadDim / 2);
-  const bf16 *cb = reinterpret_cast<const bf16*>(&cu), *sb = reinterpret_cast<const bf16*>(&su);
+  const float *cb = reinterpret_cast<const float*>(c4), *sb = reinterpret_cast<const float*>(s4);
   const bf16 *ab = reinterpret_cast<const bf16*>(&au), *bb = reinterpret_cast<const bf16*>(&bu);
   bf16 ya[8], yb[8];
 #pragma unroll
   for (int e = 0; e < 8; e++) {
-    const float c = __bfloat162float(cb[e]), s = __bfloat162float(sb[e]);
+    const float c = cb[e], s = sb[e];
     const float x0 = __bfloat162float(ab[e]), x1 = __bfloat162float(bb[e]);
     ya[e] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(x0, c), __fmul_rn(-x1, s)));
     yb[e] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(x1, c), __fmul_rn(x0, s)));
@@ -849,12 +842,24 @@ void pack_bytes(const uint8_t* bytes, const float* table, const int* orig, int P
   CUDA_CHECK(cudaGetLastError());
 }
 
-void rope_table(const float* inv, bf16* cos, bf16* sin, cudaStream_t s) {
-  k_rope_table<<<(kRopeRows * kRopeSlots + 255) / 256, 256, 0, s>>>(inv, cos, sin);
-  CUDA_CHECK(cudaGetLastError());
+void rope_table(float* cos, float* sin, cudaStream_t s) {
+  // Meta muse-inference vision/preprocess.h make_2d_rope (the CUDA runtime's host preprocessing): inv_freq_j = 1.0 /
+  // pow(10000.0, 2j / 48.0), angle = pos · inv_freq_j, cos / sin — all double — then static_cast<float>
+  std::vector<float> c(size_t(kRopeRows) * kRopeSlots), sn(c.size());
+  for (int j = 0; j < kRopeSlots; j++) {
+    const double inv = 1.0 / std::pow(10000.0, static_cast<double>(2 * j) / (kHeadDim / 2));
+    for (int p = 0; p < kRopeRows; p++) {
+      const double f = p * inv;
+      c[size_t(p) * kRopeSlots + j] = static_cast<float>(std::cos(f));
+      sn[size_t(p) * kRopeSlots + j] = static_cast<float>(std::sin(f));
+    }
+  }
+  CUDA_CHECK(cudaMemcpyAsync(cos, c.data(), c.size() * 4, cudaMemcpyHostToDevice, s));
+  CUDA_CHECK(cudaMemcpyAsync(sin, sn.data(), sn.size() * 4, cudaMemcpyHostToDevice, s));
+  CUDA_CHECK(cudaStreamSynchronize(s));  // (the host tables go out of scope)
 }
 
-void rope(bf16* qkv, int P, const short2* pos, const bf16* cos, const bf16* sin, cudaStream_t s, bool vec) {
+void rope(bf16* qkv, int P, const short2* pos, const float* cos, const float* sin, cudaStream_t s, bool vec) {
   if (P <= 0) return;
   if (vec) {  // P2938
     const long n = long(P) * 2 * kHeads * (kHeadDim / 16);

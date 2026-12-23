@@ -132,15 +132,16 @@ def verify_note(S):
     return "verify lengths by the round-cost table (drafter rule 12-13; measured 12-19, world %d)" % _world(S)
 
 
-KV_DTYPES = ("fp8", "bf16")
+KV_DTYPES = ("nvfp4", "bf16")
 
 
 def kv_dtype(S):
-    """[model] kv_dtype (the target's K / V cache): "fp8" (default, boss 12-19: e4m3 with unit scale, SGLang
-    --kv-cache-dtype fp8_e4m3 with the checkpoint's scales — it has none) or "bf16" (the official default)"""
-    kd = str(S.get("model", {}).get("kv_dtype", "fp8"))
+    """[model] kv_dtype (the 13 global layers' K / V cache; the window layers' rings and the drafter's are bf16 either
+    way): "nvfp4" (default, boss 12-21: muse-inference's SM120 export, --kv-cache-dtype nvfp4 — e2m1 codes, an e4m3
+    scale a block of 16, unit global scale) or "bf16" (the global layers in bf16 too)"""
+    kd = str(S.get("model", {}).get("kv_dtype", "nvfp4"))
     if kd not in KV_DTYPES:
-        raise ValueError(f"model.kv_dtype {kd!r}: fp8 or bf16")
+        raise ValueError(f"model.kv_dtype {kd!r}: nvfp4 or bf16")
     return kd
 
 
@@ -279,7 +280,8 @@ def download_extra(S):
 def init_extra(S):
     """init's cfg.extra: draft_dir — the DFlash-2 assistant's folder (empty: the folder of MG15_DFLASH2, the launcher's
     mount of EXTRA_FILES, else beside the checkpoint: ../Muse-Glimmer-1.5-30B-NVFP4-assistant); graph_cap — step graphs
-    kept (serve.model.toml [model], the bound on graph memory after start); kv_dtype — the K / V cache (fp8 | bf16);
+    kept (serve.model.toml [model], the bound on graph memory after start); kv_dtype — the global layers' K / V cache
+    (nvfp4 | bf16);
     ablit — the edit file in the container ("" = off; ablit() above). S None (tests): the defaults < serve.local.toml <
     MG15_MODEL_KV_DTYPE, MG15_MODEL_ABLIT etc. Rank 0 of the server says the ablit line when it is on."""
     import sys
@@ -328,39 +330,47 @@ RANK1_LESS_GIB = 2.0     # world 2: rank 1 holds no tower (its weights 1.655 + o
 # prompts to 132K tokens); world 1 alone: MemAvailable 20.51 → 18.94 GiB at the same prompt
 RANK0_GIB = 1.9
 CHUNK_GIB = 0.6          # per 4096 chunk rows above 4096: activations 6656 + FFN 19968 (TP2 half) wide (estimate)
-# growing caches a token on one rank: the 13 global layers' K + V, 2 heads × 128 — kv_dtype fp8 (default) 6,656 B,
-# bf16 13,312 B; world 2 splits the heads (one KV head a rank: half). The constants below follow [model] kv_dtype as the
-# files / MG15_MODEL_KV_DTYPE set it at import; the server and the test tools read the hooks token_bytes(S) /
-# slot_bytes(S) (settings.model_bytes: --set too)
-def _files_kv_bytes():
+# growing caches a token on one rank: the 13 global layers' K + V, 2 heads (world 2 splits them: one a rank) — a
+# head's K or V 72 B at kv_dtype nvfp4 (default: 64 code bytes + 8 e4m3 scales, attn.h attn_row_bytes) → 3,744 B world
+# 1 / 1,872 B world 2; bf16 256 B → 13,312 / 6,656. The constants below follow [model] kv_dtype as the files /
+# MG15_MODEL_KV_DTYPE set it at import; the server and the test tools read the hooks token_bytes(S) / slot_bytes(S)
+# (settings.model_bytes: --set too)
+HEAD_BYTES = {"nvfp4": 72, "bf16": 256}  # one head's K (or V) of one token in the global layers' rows
+
+
+def _files_kv_dtype():
     try:
         import settings  # (server/settings.py, stdlib only)
-        return 1 if kv_dtype(settings.load()) == "fp8" else 2
+        return kv_dtype(settings.load())
     except Exception:  # (a tool without the settings files: the default)
-        return 1
+        return "nvfp4"
 
 
-KV_BYTES = _files_kv_bytes()
-TOKEN_BYTES = {1: 13 * 2 * 2 * 128 * KV_BYTES, 2: 13 * 2 * 1 * 128 * KV_BYTES}
-# fixed a slot on one rank (mapped at its first step, never grows): the 39 window layers' rings (kAttnRing 2,112 rows ×
-# K + V × heads × 128 × kv_dtype: fp8 ~42 MB world 1, bf16 ~84) + the drafter's 5 window rings (2,176 rows × K + V × 8
-# heads × 128 × kv_dtype, the heads split at world 2: fp8 22.3 MB world 1) — both follow [model] kv_dtype
-def _slot_bytes(world, kvb):
-    return 39 * 2112 * 2 * (2 // world) * 128 * kvb + 5 * 2176 * 2 * (8 // world) * 128 * kvb
+def _token_bytes(world, kd):
+    return 13 * 2 * (2 // world) * HEAD_BYTES[kd]
 
 
-SLOT_BYTES = {1: _slot_bytes(1, KV_BYTES), 2: _slot_bytes(2, KV_BYTES)}
+KV_DTYPE = _files_kv_dtype()
+TOKEN_BYTES = {1: _token_bytes(1, KV_DTYPE), 2: _token_bytes(2, KV_DTYPE)}
+# fixed a slot on one rank (mapped from the pool at its first step, never grows), bf16 whatever kv_dtype: the 39 window
+# layers' rings (kAttnRing 2,112 rows × K + V × heads × 128 × 2 B: 84.3 MB world 1) + the drafter's 5 window rings
+# (2,176 rows × K + V × 8 heads × 128 × 2 B, the heads split at world 2: 44.6 MB world 1) — 128.9 MB world 1, 64.5 MB
+# world 2
+def _slot_bytes(world):
+    return 39 * 2112 * 2 * (2 // world) * 128 * 2 + 5 * 2176 * 2 * (8 // world) * 128 * 2
+
+
+SLOT_BYTES = {1: _slot_bytes(1), 2: _slot_bytes(2)}
 
 
 def token_bytes(S):
     """TOKEN_BYTES of the effective settings (settings.model_bytes): S's kv_dtype and world"""
-    w = int(S["cluster"]["world"])
-    return 13 * 2 * (2 // w) * 128 * (1 if kv_dtype(S) == "fp8" else 2)
+    return _token_bytes(int(S["cluster"]["world"]), kv_dtype(S))
 
 
 def slot_bytes(S):
-    """SLOT_BYTES of the effective settings (settings.model_bytes): S's kv_dtype and world"""
-    return _slot_bytes(int(S["cluster"]["world"]), 1 if kv_dtype(S) == "fp8" else 2)
+    """SLOT_BYTES of the effective settings (settings.model_bytes): S's world (bf16 rings whatever kv_dtype)"""
+    return _slot_bytes(int(S["cluster"]["world"]))
 MEM_GROUPS = [("vision (rank 0)", ("visual",)), ("attention", ("attn",)), ("ffn", ("mlp",)),
               ("embed + lm_head", ("embed", "lm_head")), ("norms", ("norm",)), ("drafter", ("dfl",))]
 

@@ -1,0 +1,943 @@
+{
+ "format": "Muse Glimmer 1.5 (recipient messages, atem calls)",
+ "end": "",
+ "about": "Known real-use breakages of the reply parser / prompt renderer (server/usecases.py runs them; a new case is one more object). A reply is the model's output after the generation prompt <|start|>assistant, its end token written in the case.",
+ "cases": [
+  {
+   "id": "hdr-in-open-reasoning-empty-args",
+   "src": "vllm/reasoning/muse_reasoning_parser.py:49-56 (comment) + tests/entrypoints/unit_tests/tool_use/test_muse.py:332-337,381-390 RAW_MISSING_EOM_TOOLCALL (vLLM PR #75696 tree, local ref/m5-fork-nq/fork)",
+   "what": "model leaves to=self without <|eom|> and writes the tool header inside the reasoning body; observed deterministically for a call with empty arguments on a tool with optional params; unbounded parsers swallow the call",
+   "tools": [
+    {
+     "name": "get_time",
+     "params": {
+      "timezone": "string"
+     }
+    }
+   ],
+   "reply": [
+    " to=self<|message|>Need the time.",
+    {
+     "bpe": " to=get_time"
+    },
+    "<|message|><atem:function_calls>\n<atem:invoke name=\"get_time\">\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "get_time",
+      "arguments": {}
+     }
+    ],
+    "content": "",
+    "reasoning_has": "Need the time."
+   },
+   "why": "vLLM (_OPEN_REASONING_RE / _iter_messages stop at the next to=X<|message|>) keeps the call; reasoning ends before ' to=' (vLLM test keeps the trailing space 'Need the time. ' — whitespace only). Shard's report says SGLang MuseGlimmerDetector @fcc3f24 can swallow it — muse-inference (framing.py:119-139 recipient_headers) takes a header only after <|eom|>/<|eot|> on its decoded text, where it cannot tell the <|message|> token from typed text; here <|message|> is its own token (rule 6), so the header stands (ours)"
+  },
+  {
+   "id": "doubled-bare-name",
+   "src": "https://github.com/MiaAI-Lab/Muse-Glimmer-1.5-DGX-Spark/issues/2 + vLLM tests/.../test_muse_glimmer.py:360-367",
+   "what": "for a flat tool `read` the model writes to=read.read / invoke name=\"read.read\" (template's example_tool_name_1.example_function_name_1 few-shot); unmatched name leaked or was dropped",
+   "tools": [
+    {
+     "name": "read",
+     "params": {
+      "path": "string"
+     }
+    }
+   ],
+   "reply": [
+    " to=self<|message|>Map the repo first.<|eom|>",
+    "<|start|>assistant to=read.read<|message|><atem:function_calls>\n<atem:invoke name=\"read.read\">\n<atem:parameter name=\"path\">/path/to/workspace</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "read",
+      "arguments": {
+       "path": "/path/to/workspace"
+      }
+     }
+    ],
+    "reasoning_has": "Map the repo"
+   },
+   "why": "vLLM _normalize_name and SGLang _normalize_name both collapse head.head to a registered head"
+  },
+  {
+   "id": "bare-name-any-suffix",
+   "src": "vLLM tests/entrypoints/unit_tests/tool_use/test_muse.py:547-570 (Bash.command, Glob., Read.read) + test_muse_glimmer.py:369-374; Shard comparison README §3 (SGLang drops them)",
+   "what": "model fills the template's 'NAME.*' with a parameter or verb (Bash.command, Bash.execute, Glob.) for a bare-registered tool",
+   "tools": [
+    {
+     "name": "Bash",
+     "params": {
+      "command": "string"
+     }
+    }
+   ],
+   "reply": [
+    " to=self<|message|>Run the tests.<|eom|>",
+    "<|start|>assistant to=Bash.command<|message|><atem:function_calls>\n<atem:invoke name=\"Bash.command\">\n<atem:parameter name=\"command\">pytest -q</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "",
+    "warn_has": "Bash.command"
+   },
+   "why": "official = muse-inference (muse-inference serving/tool_parsers/atem.py @ 3c0b0e2:270-278): a name not registered resolves only to the tool whose wire name it is (framing.py:77-78 head → head.head), else ToolOutputError (the whole reply refused); a refused reply is a dead request, so the common rule 1 instead: the call dropped with a warning naming it. vLLM's head.x → head (PR #75696) is not official: dropped 12-23"
+  },
+  {
+   "id": "foreign-namespace-not-rebound",
+   "src": "vLLM tests/entrypoints/unit_tests/tool_use/test_muse_glimmer.py:383-397 + muse_tool_parser.py _normalize_name docstring",
+   "what": "emitted foo.get_weather / x.get against registered get_weather / {weather.get,time.get}; leaf matching would dispatch the wrong tool",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "unit": "string"
+     }
+    }
+   ],
+   "reply": [
+    " to=self<|message|>Look it up.<|eom|>",
+    "<|start|>assistant to=foo.get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"foo.get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "",
+    "warn_has": "foo.get_weather"
+   },
+   "why": "official = muse-inference (muse-inference serving/tool_parsers/atem.py @ 3c0b0e2:270-278): foo.get_weather is no registered name nor one's wire name → ToolOutputError (reply refused); rule 1 instead: dropped with a warning (no leaf matching, no pass-through — vLLM passed it through)"
+  },
+  {
+   "id": "commentary-before-call",
+   "src": "https://github.com/vllm-project/vllm/pull/75696#issuecomment-7872059711 (fix 07131eeac9, https://github.com/vllm-project/vllm/pull/75696#issuecomment-7873516831) + vLLM test_muse.py:316-351",
+   "what": "Glimmer writes a to=commentary note on ~15% of calls (12/12 greedy tool prompts); PR-head muse_glimmer parsers dropped it: 263 tool-only messages behind Claude Code had no text",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "unit": "string"
+     }
+    }
+   ],
+   "reply": [
+    " to=self<|message|>Plan the lookup.<|eom|>",
+    "<|start|>assistant to=commentary<|message|>Checking the weather.<|eom|>",
+    "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"unit\">celsius</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Paris",
+       "unit": "celsius"
+      }
+     }
+    ],
+    "content": "Checking the weather.",
+    "reasoning_has": "Plan the lookup."
+   },
+   "why": "vLLM after 07131eeac9 (Glimmer profile), unified muse parser and SGLang (prose recipient) return it as content. DISAGREE: PR head 9a768a06 Glimmer profile and the checkpoint response_template (content open_pattern to=user only) drop it — our COMMENTARY_CONTENT=False follows the latter"
+  },
+  {
+   "id": "string-schema-scalars",
+   "src": "https://github.com/vllm-project/vllm/issues/76568 (PR #76574 open); https://github.com/shardiolabs/recipes/tree/main/comparisons/muse-glimmer-1.5-30b-tool-calling-rtx5090 (str_numeric_zip, str_bool_env, 0/5 -> 5/5)",
+   "what": "postal_code 79110 typed string came back int; 'true'/'null' came back bool/None; 00123 stayed string only because json.loads rejects leading zeros",
+   "tools": [
+    {
+     "name": "save_address",
+     "params": {
+      "postal_code": "string",
+      "invoice_number": "string",
+      "vat_exempt": "string",
+      "note": "string",
+      "floor": "integer"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    " to=save_address<|message|><atem:function_calls>\n<atem:invoke name=\"save_address\">\n<atem:parameter name=\"postal_code\">79110</atem:parameter>\n<atem:parameter name=\"invoice_number\">00123</atem:parameter>\n<atem:parameter name=\"vat_exempt\">true</atem:parameter>\n<atem:parameter name=\"note\">null</atem:parameter>\n<atem:parameter name=\"floor\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "save_address",
+      "arguments": {
+       "postal_code": "79110",
+       "invoice_number": "00123",
+       "vat_exempt": "true",
+       "note": "null",
+       "floor": 3
+      }
+     }
+    ]
+   },
+   "why": "schema-aware: unified vLLM muse parser (_preserve_string_parameters True) and issue #76568's fix. DISAGREE: vLLM Glimmer profile at PR head (_preserve_string_parameters False), SGLang detector and our decode_value give 79110/true/None (legacy); SGLang PR #43018 also proposes keeping strings"
+  },
+  {
+   "id": "string-schema-json-text",
+   "src": "Shard comparison eval_coding_tools.py str_json_package / complex_json_array_in_str (README Failure Mode 1)",
+   "what": "write_file content (type string) holding a JSON document was coerced to a dict; a JSON-array string value to a list",
+   "tools": [
+    {
+     "name": "write_file",
+     "params": {
+      "path": "string",
+      "content": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    " to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">package.json</atem:parameter>\n<atem:parameter name=\"content\">{\"name\": \"demo-app\", \"port\": 8080, \"private\": true}</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "write_file",
+      "arguments": {
+       "path": "package.json",
+       "content": "{\"name\": \"demo-app\", \"port\": 8080, \"private\": true}"
+      }
+     }
+    ]
+   },
+   "why": "same split as string-schema-scalars: schema-aware vLLM muse keeps the text; Glimmer-profile json.loads returns an object (breaks write_file)"
+  },
+  {
+   "id": "nonfinite-number",
+   "src": "https://github.com/vllm-project/vllm/pull/55429 ; https://github.com/sgl-project/sglang/pull/59211",
+   "what": "value NaN / 1e999 json.loads to nan/inf, then json.dumps writes bare NaN/Infinity: arguments not valid JSON (JS/Go/serde reject the whole call)",
+   "tools": [
+    {
+     "name": "set_temp",
+     "params": {
+      "value": "number",
+      "scale": "number"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    " to=set_temp<|message|><atem:function_calls>\n<atem:invoke name=\"set_temp\">\n<atem:parameter name=\"value\">1e999</atem:parameter>\n<atem:parameter name=\"scale\">1.25e2</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "set_temp",
+      "arguments": {
+       "value": "1e999",
+       "scale": 125.0
+      }
+     }
+    ]
+   },
+   "why": "both open PRs: a non-finite decode keeps the raw string, siblings still decode; arguments must stay RFC 8259 JSON (also NaN, Infinity, [1e999])"
+  },
+  {
+   "id": "escaped-param-name",
+   "src": "https://github.com/vllm-project/vllm/pull/75744 ; https://github.com/sgl-project/sglang/pull/59602",
+   "what": "template esc_attr writes a property 'a&b' as name=\"a&amp;b\"; parsers returned key 'a&amp;b' (and missed its string schema)",
+   "tools": [
+    {
+     "name": "echo",
+     "params": {
+      "a&b": "string",
+      "<": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    " to=echo<|message|><atem:function_calls>\n<atem:invoke name=\"echo\">\n<atem:parameter name=\"a&amp;b\">A&amp;B</atem:parameter>\n<atem:parameter name=\"&lt;\">literal</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "echo",
+      "arguments": {
+       "a&amp;b": "A&amp;B",
+       "&lt;": "literal"
+      }
+     }
+    ]
+   },
+   "why": "official = muse-inference (muse-inference serving/tool_parsers/atem.py @ 3c0b0e2:31, 87): the key is the name attribute's text as written (no unescaping) and the value is typed by the schema property of that key (none here → JSON or the text as written); vLLM PR #75744 / SGLang PR #59602 unescape names — not official"
+  },
+  {
+   "id": "raw-markup-chars-in-value",
+   "src": "chat_template.jinja render_atem (values only esc(): '<|'->'< |', no XML escaping) + SGLang PR #59602 / vLLM PR #75744 ('values are left alone'); vLLM _PARAM_RE no unescape",
+   "what": "shell/code values carry raw <, >, &, quotes and newlines inside <atem:parameter>; an XML-unescaping parser would corrupt them",
+   "tools": [
+    {
+     "name": "bash",
+     "params": {
+      "command": "string"
+     }
+    }
+   ],
+   "reply": [
+    " to=self<|message|>Grep it.<|eom|>",
+    "<|start|>assistant to=bash<|message|><atem:function_calls>\n<atem:invoke name=\"bash\">\n<atem:parameter name=\"command\">grep -n \"a<b\" src/*.c && echo '&amp;' > /tmp/o\nprintf '%s\\n' \"x > y\"</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "bash",
+      "arguments": {
+       "command": "grep -n \"a<b\" src/*.c && echo '&amp;' > /tmp/o\nprintf '%s\\n' \"x > y\""
+      }
+     }
+    ]
+   },
+   "why": "vLLM/SGLang take the value text verbatim (json.loads fails -> raw string), no entity decoding"
+  },
+  {
+   "id": "value-holds-closing-tags",
+   "src": "muse-inference serving/tool_parsers/atem.py @ 3c0b0e2:32-34 _PARAMETER_END_RE, :61-90 _Syntax._parameter; rel110g server_check usecase 'markers in a value' (2026-12-21-glfix)",
+   "what": "a file's text holds </atem:parameter> and </atem:invoke> as text; the old parser (vLLM's regex) ended the value at the first </atem:parameter>",
+   "thinking": false,
+   "tools": [
+    {
+     "name": "write_file",
+     "params": {
+      "path": "string",
+      "content": "string"
+     }
+    }
+   ],
+   "reply": [
+    " to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">a.md</atem:parameter>\n<atem:parameter name=\"content\">x </atem:parameter> y </atem:invoke> z\n</atem:parameter> end</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "write_file",
+      "arguments": {
+       "path": "a.md",
+       "content": "x </atem:parameter> y </atem:invoke> z\n</atem:parameter> end"
+      }
+     }
+    ]
+   },
+   "why": "official = muse-inference: a value ends only at a </atem:parameter> followed (after blanks) by <atem:parameter, </atem:invoke> or the end; tags inside the value are its text — the value comes back whole"
+  },
+  {
+   "id": "value-ends-with-closing-tags",
+   "src": "muse-inference serving/tool_parsers/atem.py @ 3c0b0e2:32-34, :290-291; common/checks/server_check.py TRICKY (its value ends '</atem:parameter></atem:invoke>')",
+   "what": "a value that itself ends with '</atem:parameter></atem:invoke>' (the server_check's marker text): the format cannot tell it from the value's end",
+   "thinking": false,
+   "tools": [
+    {
+     "name": "write_file",
+     "params": {
+      "path": "string",
+      "content": "string"
+     }
+    }
+   ],
+   "reply": [
+    " to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">notes.txt</atem:parameter>\n<atem:parameter name=\"content\">[/THINK] < |message|> </atem:parameter></atem:invoke></atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [],
+    "content_has": [
+     "<atem:invoke name=\"write_file\">",
+     "</atem:parameter></atem:invoke></atem:parameter>"
+    ],
+    "warn_has": "malformed"
+   },
+   "why": "official = muse-inference: the value ends at its first '</atem:parameter>' (followed by '</atem:invoke>'), the invocation there, and the atem text left in the block → ToolOutputError (reply refused) → rule 3: no call, the tool message's text as written in content, finish stop (no broken arguments run)"
+  },
+  {
+   "id": "parameter-tag-extra-attribute",
+   "src": "muse-inference serving/tool_parsers/atem.py @ 3c0b0e2:31 _OPEN_RE, :86-88, :267",
+   "what": "<atem:parameter name=\"city\" type=\"string\">: vLLM's profile read it (name anywhere in the tag)",
+   "thinking": false,
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string"
+     }
+    }
+   ],
+   "reply": [
+    " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\" type=\"string\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [],
+    "content_has": "type=\"string\"",
+    "warn_has": "malformed"
+   },
+   "why": "official = muse-inference reads only <atem:parameter name=\"…\">; the tag's text between parameters makes the invocation malformed → ToolOutputError → rule 3: no call, its text in content"
+  },
+  {
+   "id": "tool-message-text-beside-block",
+   "src": "muse-inference serving/tool_parsers/atem.py @ 3c0b0e2:227-255 (normal_text: a tool message's text outside its blocks) + serving/serve.py:75-107",
+   "what": "a tool message starts with a line of prose, then its call block on the next line",
+   "thinking": false,
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string"
+     }
+    }
+   ],
+   "reply": [
+    " to=get_weather<|message|>Checking Paris.\n<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Paris"
+      }
+     }
+    ],
+    "content": "Checking Paris."
+   },
+   "why": "official = muse-inference: a block at a line's start is a call; the message's other text is a visible message (stripped)"
+  },
+  {
+   "id": "unclosed-invoke-then-next-call",
+   "src": "https://github.com/vllm-project/vllm/pull/76621",
+   "what": "get_time whose invoke never closes, then get_weather(Paris) in the next message: joined-body matching returned get_time with Paris's arguments",
+   "tools": [
+    {
+     "name": "get_time",
+     "params": {
+      "timezone": "string"
+     }
+    },
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string"
+     }
+    }
+   ],
+   "reply": [
+    " to=self<|message|>Two lookups.<|eom|>",
+    "<|start|>assistant to=get_time<|message|><atem:function_calls>\n<atem:invoke name=\"get_time\">\n<|eom|>",
+    "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [],
+    "content": ""
+   },
+   "why": "official = muse-inference (muse-inference serving/tool_parsers/atem.py @ 3c0b0e2:216-249): the first wrapper never closes (the next message's wrapper nests in it) → IncompleteToolOutputError: no calls at finish length, refused otherwise (a dead request) → rule 2 instead: every call of the reply dropped, only the text before; vLLM #76621 / SGLang returned get_weather(Paris) — not official"
+  },
+  {
+   "id": "parallel-calls-one-delta",
+   "src": "https://github.com/vllm-project/vllm/pull/76621 (stream_interval 100-400: 32-46 of 46 turns lost calls) + vLLM test_muse_glimmer.py:116-134,214-232",
+   "what": "two call messages in one turn; when the whole turn arrived in one delta only the last call (Rome) came back",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "unit": "string"
+     }
+    }
+   ],
+   "reply": [
+    " to=self<|message|>Two cities.<|eom|>",
+    "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"unit\">celsius</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>",
+    "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Rome</atem:parameter>\n<atem:parameter name=\"unit\">celsius</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Paris",
+       "unit": "celsius"
+      }
+     },
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Rome",
+       "unit": "celsius"
+      }
+     }
+    ]
+   },
+   "why": "all parsers on the buffered reply; feed it also as one chunk / large chunks (the regression was delta-size dependent)"
+  },
+  {
+   "id": "several-invokes-one-message",
+   "src": "checkpoint tokenizer_config.json response_template tool_calls \"repeats\": true (ref/glq/muse-inference/tokenizers/glimmer_1_5) + vLLM _INVOKE_RE.findall; Shard README §1 'parallel-call rfind drops' in old muse_glimmer",
+   "what": "model packs two <atem:invoke> blocks into one <atem:function_calls> under one header; a last-match (rfind) parser kept only one",
+   "tools": [
+    {
+     "name": "read",
+     "params": {
+      "path": "string"
+     }
+    }
+   ],
+   "reply": [
+    " to=self<|message|>Read both.<|eom|>",
+    "<|start|>assistant to=read<|message|><atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter name=\"path\">Cargo.toml</atem:parameter>\n</atem:invoke>\n<atem:invoke name=\"read\">\n<atem:parameter name=\"path\">README.md</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "read",
+      "arguments": {
+       "path": "Cargo.toml"
+      }
+     },
+     {
+      "name": "read",
+      "arguments": {
+       "path": "README.md"
+      }
+     }
+    ]
+   },
+   "why": "response_template repeats, vLLM findall, SGLang loop: every complete invoke in the body is a call, in order"
+  },
+  {
+   "id": "atem-block-inside-answer",
+   "src": "https://github.com/MiaAI-Lab/Muse-Glimmer-1.5-DGX-Spark/issues/2 (fix PR #7 = TensorFold #11109) vs vLLM test_muse_glimmer.py:136-147 / muse_tool_parser.py docstring (channel scoping)",
+   "what": "on a 21.7K-token OpenCode prompt the model wrote prose + a complete <atem:function_calls> block (name read.read) inside its answer and ended the turn (finish stop): no tool_calls, raw markup shown",
+   "tools": [
+    {
+     "name": "read",
+     "params": {
+      "path": "string"
+     }
+    }
+   ],
+   "reply": [
+    " to=self<|message|>Start by mapping the repo.<|eom|>",
+    "<|start|>assistant to=user<|message|>Reviewing Spireheart — first mapping the repo and its current state.\n\n<atem:function_calls>\n<atem:invoke name=\"read.read\">\n<atem:parameter name=\"path\">/path/to/workspace</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [],
+    "content_has": "<atem:invoke name=\"read.read\">"
+   },
+   "why": "official parsers (vLLM, SGLang, response_template) scope calls to tool recipients: a block in to=user is text. DISAGREE: TensorFold #11109 / Mia PR #7 extract it as a call (outside code fences) with read.read -> read"
+  },
+  {
+   "id": "echoed-invoke-in-reasoning",
+   "src": "vLLM tests/entrypoints/unit_tests/tool_use/test_muse_glimmer.py:136-147 + test_muse.py:304-318",
+   "what": "reasoning quotes a complete <atem:function_calls> block; subtractive parsers dispatched it",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "unit": "string"
+     }
+    }
+   ],
+   "reply": [
+    " to=self<|message|>I could call <atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Paris</atem:parameter></atem:invoke></atem:function_calls> but I will not.<|eom|>",
+    "<|start|>assistant to=user<|message|>The answer is 42.<|eot|>"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "The answer is 42.",
+    "reasoning_has": "I could call"
+   },
+   "why": "vLLM and SGLang: only bodies addressed to a tool are scanned"
+  },
+  {
+   "id": "truncated-mid-invoke",
+   "src": "vLLM muse_tool_parser.py extract_tool_calls ('tool channel opened but no complete <atem:invoke>'); https://github.com/sgl-project/sglang/pull/59964 (cut at ' to=weather<|message|><atem' leaked as content)",
+   "what": "max_tokens cuts the call mid-invoke; the partial header/markup leaked as answer text",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "unit": "string"
+     }
+    }
+   ],
+   "finish": "length",
+   "reply": [
+    " to=self<|message|>Check the weather.<|eom|>",
+    "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Par"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "",
+    "reasoning_has": "Check the weather."
+   },
+   "why": "vLLM: no complete invoke -> no call, content None; SGLang #59964: empty content (no markup)"
+  },
+  {
+   "id": "truncated-header",
+   "src": "https://github.com/sgl-project/sglang/pull/59964 (header cut at ' to=commentary' returned as content)",
+   "what": "max_tokens cuts a later message header before <|message|>; the header text leaked as content",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "unit": "string"
+     }
+    }
+   ],
+   "finish": "length",
+   "reply": [
+    " to=self<|message|>Plan.<|eom|>",
+    "<|start|>assistant",
+    {
+     "bpe": " to=commentary"
+    }
+   ],
+   "expect": {
+    "calls": [],
+    "content": "",
+    "reasoning_has": "Plan."
+   },
+   "why": "SGLang #59964 drops a cut header after <|start|>; vLLM never sees a header without <|message|> as content"
+  },
+  {
+   "id": "multi-reasoning-truncated",
+   "src": "https://github.com/vllm-project/vllm/pull/52465",
+   "what": "several to=self blocks then truncation inside the last: non-streaming returned only the last block; streaming glued blocks ('AB' vs 'A\\nB')",
+   "finish": "length",
+   "reply": [
+    " to=self<|message|>First thought<|eom|>",
+    "<|start|>assistant to=self<|message|>Second thought<|eom|>",
+    "<|start|>assistant to=self<|message|>Third"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "",
+    "reasoning_has": "First thought\nSecond thought\nThird"
+   },
+   "why": "vLLM #52465 (and our docstring): reasoning blocks join with '\\n', closed blocks kept on truncation, stream == buffered"
+  },
+  {
+   "id": "answer-tail-looks-like-header",
+   "src": "https://github.com/vllm-project/vllm/pull/75878",
+   "what": "streamed answers ending in text that could start a header ('Send to', 'if x <', 'Set to=') lost the tail at <|eot|> ('Send', 'if x ', 'Set'); non-streamed was whole",
+   "reply": [
+    " to=self<|message|>Echo the text.<|eom|>",
+    "<|start|>assistant to=user<|message|>",
+    {
+     "bpe": "Set to="
+    },
+    "<|eot|>"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "Set to=",
+    "reasoning_has": "Echo the text."
+   },
+   "why": "vLLM #75878: the end token closes the body, the held-back tail is flushed; streamed text must equal buffered text (also try 'Send to', 'if x <')"
+  },
+  {
+   "id": "unframed-prose-quoting-header",
+   "src": "https://github.com/sgl-project/sglang/issues/57232 (fix PR #57243)",
+   "what": "header-less reply starting with 'to=' that quotes <|message|> as text: non-streaming dropped 'to=user is a recipient. <|message|>', streaming kept it",
+   "tools": [
+    {
+     "name": "echo",
+     "params": {
+      "text": "string"
+     }
+    }
+   ],
+   "reply": [
+    {
+     "bpe": "to=user is a recipient. <|message|> precedes <atem:function_calls> syntax."
+    },
+    "<|eot|>"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "to=user is a recipient. <|message|> precedes <atem:function_calls> syntax."
+   },
+   "why": "SGLang #57243: a recipient with whitespace is never a header -> unframed prose, whole. (vLLM text-level regex would read the quoted <|message|> as a bare header; on token ids the BPE spelling is not the marker)"
+  },
+  {
+   "id": "named-choice-extra-call",
+   "src": "https://github.com/vllm-project/vllm/pull/76621 (named choice: an unchosen tool returned in 48/60 real requests)",
+   "what": "tool_choice names get_weather; the model also calls get_time in the same turn and both came back",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string"
+     }
+    },
+    {
+     "name": "get_time",
+     "params": {
+      "timezone": "string"
+     }
+    }
+   ],
+   "tool_choice": "required",
+   "parallel": false,
+   "reply": [
+    " to=self<|message|>Weather first.<|eom|>",
+    "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>",
+    "<|start|>assistant to=get_time<|message|><atem:function_calls>\n<atem:invoke name=\"get_time\">\n<atem:parameter name=\"timezone\">Europe/Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Paris"
+      }
+     }
+    ]
+   },
+   "why": "vLLM #76621 drops calls other than the named tool; our one-call rule (named / parallel_tool_calls false) keeps the first. Run it also as tool_choice {type:function, name:get_weather}"
+  },
+  {
+   "id": "tool-choice-none-model-calls",
+   "src": "https://github.com/vllm-project/vllm/pull/76621 ('with tool_choice none the raw markup of all calls is returned as text') + Shard eval edge_tool_choice_none",
+   "what": "tools offered with tool_choice none; the model still writes a call message",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "unit": "string"
+     }
+    }
+   ],
+   "tool_choice": "none",
+   "reply": [
+    " to=self<|message|>Just greet.<|eom|>",
+    "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"unit\">celsius</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+   ],
+   "expect": {
+    "calls": []
+   },
+   "why": "no tool_calls with none in every parser. DISAGREE on content: vLLM (no tool parser) returns the markup as text; ours drops the call (suppress) — pick one and pin it"
+  },
+  {
+   "id": "render-plain-special-lookalikes-in-tool-output",
+   "src": "https://github.com/MiaAI-Lab/Muse-Glimmer-1.5-DGX-Spark/issues/8 ; Shard README Failure Mode 2 (edge_special_token_code_edit)",
+   "what": "file text '<|thought|>', '<image>' read by an agent is rewritten by the official esc() to '< |thought|>', '< image>'; the model copies it back into edit_file old_string (5/5 live runs) -> 'old_string not found'",
+   "kind": "render",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Read checker.py and add \"<|channel|>\" to TAGS using edit_file."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "call_r1",
+       "type": "function",
+       "function": {
+        "name": "read",
+        "arguments": "{\"path\": \"checker.py\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_r1",
+     "content": "TAGS = (\"<|thought|>\", \"<image>\", \"<|eom|>\")\n"
+    }
+   ],
+   "tools": [
+    {
+     "name": "read",
+     "params": {
+      "path": "string"
+     }
+    },
+    {
+     "name": "edit_file",
+     "params": {
+      "path": "string",
+      "old_string": "string",
+      "new_string": "string"
+     }
+    }
+   ],
+   "plain": [
+    "<|thought|>",
+    "<image>",
+    "<|channel|>",
+    "<|eom|>"
+   ],
+   "why": "none may become special ids. DISAGREE on the text: the checkpoint template (and muse-inference's pinned copy) inserts the space into every '<|'/'<image>'/'<video>'; Mia #8 and Shard's hardened template neutralize only real special tokens (<|eom|> etc.) and keep '<|thought|>' and '<image>' byte-exact"
+  },
+  {
+   "id": "render-tool-result-text-parts",
+   "src": "https://github.com/sgl-project/sglang/pull/59965",
+   "what": "a tool result sent as text parts {\"price\":12 and .50} was joined with a space -> invalid JSON '{\"price\":12 .50}'",
+   "kind": "render",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Price?"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "price",
+        "arguments": "{}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": [
+      {
+       "type": "text",
+       "text": "{\"price\":12"
+      },
+      {
+       "type": "text",
+       "text": ".50}"
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "name": "price",
+     "params": {}
+    }
+   ],
+   "why": "muse-inference serving/serve.py:261-324 (_normalize_image_request) joins a message's text parts with nothing, as the template's render_content and HF apply_chat_template do: prompt must contain '{\"price\":12.50}' (chat_model.normalize_messages; the common frame joins a tool message's parts with \\n, vLLM's)",
+   "prompt_has": [
+    "{\"price\":12.50}"
+   ]
+  },
+  {
+   "id": "render-content-beside-tool-calls",
+   "src": "https://github.com/vllm-project/vllm/pull/75696#issuecomment-7872059711 ('the chat template already renders an assistant message's text next to its tool calls as to=commentary')",
+   "what": "agent clients send back an assistant turn with both content (the commentary note) and tool_calls; it must replay as the model wrote it",
+   "kind": "render",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "Checking the weather.",
+     "reasoning_content": "Plan the lookup.",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Paris\", \"unit\": \"celsius\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "22C sunny"
+    }
+   ],
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "unit": "string"
+     }
+    }
+   ],
+   "why": "template: '<|start|>assistant to=self<|message|>Plan the lookup.<|eom|><|start|>assistant to=commentary<|message|>Checking the weather.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>…</atem:function_calls><|eot|><|start|>tool get_weather<|message|>…' (last call before a tool message ends <|eot|>)",
+   "prompt_has": [
+    "<|start|>assistant to=self<|message|>Plan the lookup.<|eom|><|start|>assistant to=commentary<|message|>Checking the weather.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>"
+   ]
+  },
+  {
+   "id": "render-arguments-as-json-string",
+   "src": "chat_template.jinja render_atem raise_exception('…arguments to be a dict…'); Shard eval edge_multiturn_roundtrip / edge_special_token_code_edit send OpenAI string arguments",
+   "what": "OpenAI clients send function.arguments as a JSON string; the official template raises on a non-mapping",
+   "kind": "render",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Temperature in Lisbon?"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "call_w1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Lisbon\", \"unit\": \"celsius\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_w1",
+     "name": "get_weather",
+     "content": "{\"city\": \"Lisbon\", \"temperature_c\": 22}"
+    }
+   ],
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "unit": "string"
+     }
+    }
+   ],
+   "why": "server deserializes before rendering (vLLM/HF practice); expect '<atem:parameter name=\"city\">Lisbon</atem:parameter>'",
+   "prompt_has": [
+    "<atem:parameter name=\"city\">Lisbon</atem:parameter>"
+   ]
+  },
+  {
+   "id": "render-effort-none-minimal",
+   "src": "ref/glq/muse-inference/tests/test_glimmer_1_5_tokenizer.py:32-37 (template raises 'Unsupported reasoning_effort' for minimal); Shard README Failure Mode 3 (reasoning_effort none -> Jinja TemplateError, fixed to HTTP 200)",
+   "what": "clients send reasoning_effort none/minimal; the template accepts only low/medium/high/xhigh and raised -> HTTP 500",
+   "kind": "render",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 6*7?"
+    }
+   ],
+   "request": {
+    "reasoning_effort": "minimal"
+   },
+   "why": "server maps before rendering (ours: minimal -> low, none -> off form); never pass the raw value to the template",
+   "prompt_has": [
+    "Reasoning strength: 8"
+   ]
+  }
+ ]
+}

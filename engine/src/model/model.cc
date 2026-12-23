@@ -8,11 +8,13 @@
 // Decided here (S3, 12-19):
 //   · caches: G layers' KV rows by position (pos kind, split 1 — the heads are split, not the positions: each rank holds
 //     its KV heads of every position), one page a slot (PageView pages 1); S layers' rings of kAttnRing (2112) rows
-//     (ring kind); the drafter's 5 rings of ring_rows() (2176) rows (ring kind). Row bytes by [model] kv_dtype:
-//     attn_row_bytes(kvh, fmt) — fp8 world 1 512 B, world 2 256 B (bf16 twice). Nothing rolls back: commit moves the
-//     history (Ergo's rule).
-//   · lm_head logits fp32 (W4A16, the reference's fp32 head), × 0.196 → soft cap on each rank's part, then the
-//     all-gather (world 2) — the drafter's head hook takes the raw logits of the same Lin.
+//     (ring kind); the drafter's 5 rings of ring_rows() (2176) rows (ring kind). Row bytes attn_row_bytes(kvh, fmt):
+//     G layers by [model] kv_dtype — nvfp4 (default) world 1 288 B, world 2 144 B (bf16 1,024 / 512) —, S layers bf16
+//     (1,024 / 512 B; the drafter's rings bf16 too: model/dflash.h). Nothing rolls back: commit moves the history
+//     (Ergo's rule).
+//   · lm_head logits: W4A16 fp32 sums, then the official path on each rank's part (SGLang: the head's bf16 value, its
+//     bf16 × 0.196, the soft cap in fp32 — glue logit_softcap), then the all-gather (world 2) — the drafter's head hook
+//     takes the raw fp32 sums of the same Lin (its candidates' values rounded to bf16 by the drafter, dsk cand_merge).
 //   · o_proj / down partials bf16 → bf16 all-reduce (the reference's --tp 2 rounding: tools/ref/mg15_ref.py).
 //   · the drafter's context rows: every row of a decode-kind step, a prompt chunk's last ring_rows() rows a sequence
 //     (the ring keeps the newest: earlier rows are never read), from the taps (h after layers 1, 13, 25, 37, 49).
@@ -62,10 +64,11 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     qlog::fail("model", "config: %d slots, ctx %ld, %d rows (≤ %d), %d logit rows", c_.slots, c_.ctx, c_.max_rows,
                kMaxRows, c_.logit_rows);
   if (c_.world != 1 && c_.world != 2) qlog::fail("model", "world %d (2: the pair, 1: one GPU)", c_.world);
-  if (c_.kv_fmt != kAttnKvFp8 && c_.kv_fmt != kAttnKvBf16) qlog::fail("model", "kv format %d", c_.kv_fmt);
+  if (c_.kv_fmt != kAttnKvNvfp4 && c_.kv_fmt != kAttnKvBf16) qlog::fail("model", "kv format %d", c_.kv_fmt);
   const int W = c_.world;
   kvh_ = kKvHeads / W, qcols_ = attn_qcols(kvh_), qkvg_ = 2 * qcols_ + 2 * kAttnHd * kvh_;
   ffn_r_ = kFfn / W, vocab_r_ = kVocab / W, row_kv_ = attn_row_bytes(kvh_, c_.kv_fmt);
+  row_ring_ = attn_row_bytes(kvh_, kAttnKvBf16);
   c_.logit_rows = std::max(c_.logit_rows, c_.slots);
   const double mem0 = mem_available_gib(false);
   CUDA_CHECK(cudaSetDevice(0));
@@ -74,8 +77,8 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
     CUDA_CHECK(cudaStreamCreateWithPriority(&s_, cudaStreamNonBlocking, hi < lo ? hi + 1 : lo));
   }
-  qlog::info("model", "rank %d · world %d · KV %s · patches: %s", c_.rank, W, c_.kv_fmt == kAttnKvFp8 ? "fp8" : "bf16",
-             patch::active().c_str());
+  qlog::info("model", "rank %d · world %d · KV G %s · S bf16 · patches: %s", c_.rank, W,
+             c_.kv_fmt == kAttnKvNvfp4 ? "nvfp4" : "bf16", patch::active().c_str());
   w_ = std::make_unique<Weights>(c_.model_dir, c_.table, c_.rank, W);
   {  // (world 2: the pair's bootstrap and transport; world 1: no bootstrap, the collectives pass through)
     Topo t;
@@ -87,11 +90,11 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   pc_ = std::make_unique<CommP>(*comm_);
   W_ = load_model(*w_);
   if (!c_.ablit.empty()) load_ablit(W_, c_.ablit);  // [model] ablit (off: nothing loaded, every boundary as always)
-  emb_g_ = dmalloc<float>(1);
+  emb_g_ = dmalloc<float>(1);  // the embedding's global scale gs (muse: the gather's e4m3 / gs — kernels/glue)
   CUDA_CHECK(cudaMemcpy(emb_g_, &W_.embed.g, 4, cudaMemcpyHostToDevice));
   {
     float f[kAttnFreqs];
-    attn_inv_freq(f);
+    attn_inv_freq(f);  // (muse's host-built table: kernels/attn)
     inv_freq_ = dmalloc<float>(kAttnFreqs);
     CUDA_CHECK(cudaMemcpy(inv_freq_, f, sizeof f, cudaMemcpyHostToDevice));
   }
@@ -108,10 +111,10 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   if (patch::on(patch::kv_pool)) pool_ = std::make_unique<KvPool>(1);
   cache_ = std::make_unique<Caches>(c_.slots, c_.ctx, kSlack, pool_.get(), c_.rank, W);
   k_glob_ = cache_->pos_kind("kv.glob", size_t(row_kv_), kLayers / 4);
-  k_ring_ = cache_->ring_kind("kv.ring", size_t(row_kv_), kLayers - kLayers / 4, kAttnRing);
+  k_ring_ = cache_->ring_kind("kv.ring", size_t(row_ring_), kLayers - kLayers / 4, kAttnRing);
   if (dfl_) k_dfl_ = cache_->ring_kind("dfl.ring", dfl_->d.row_bytes(), kDflLayers, dfl_->d.ring_rows());
   ws_attn_ = cache_->workspace("attn.dec", attn_ws_bytes(dec_rows_, kvh_), 1);
-  ws_kvw_ = cache_->workspace("attn.kvw", size_t(row_kv_), R);
+  ws_kvw_ = cache_->workspace("attn.kvw", size_t(row_ring_), R);  // (prefill-kind S rows)
   if (pool_) {  // the slots' whole contexts when they fit (tests), else a warm-up's room — the same on every rank;
                 // kv_pool_init sizes it by the free memory (the server)
     const auto f = all_ranks(*comm_, float(mem_available_gib(false)), s_);
@@ -160,9 +163,10 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   cache_->streams({s_});
   CUDA_CHECK(cudaDeviceSynchronize());
   qlog::ok("model", "rank %d ready · world %d · weights %.2f GiB · %d slots × %ld positions · %d rows a step · %d logit "
-           "rows · %d decode-kind rows · KV %s (%d B a row) · KV pool %zu chunks · vision %s · DFlash-2 %s · "
-           "MemAvailable %.2f → %.2f GiB", c_.rank, W, W_.bytes / double(1 << 30), c_.slots, c_.ctx, MR, c_.logit_rows,
-           dec_rows_, c_.kv_fmt == kAttnKvFp8 ? "fp8" : "bf16", row_kv_, cache_->total_chunks(),
+           "rows · %d decode-kind rows · KV G %s (%d B a row) · S bf16 (%d B) · KV pool %zu chunks · vision %s · "
+           "DFlash-2 %s · MemAvailable %.2f → %.2f GiB", c_.rank, W, W_.bytes / double(1 << 30), c_.slots, c_.ctx, MR,
+           c_.logit_rows, dec_rows_, c_.kv_fmt == kAttnKvNvfp4 ? "nvfp4" : "bf16", row_kv_, row_ring_,
+           cache_->total_chunks(),
            vis_ ? "here" : "rank 0", dfl_ ? "on" : "off", mem0, mem_available_gib(false));
 }
 
@@ -248,7 +252,7 @@ void Engine::draft_load() {
   dfl_ = std::make_unique<Dflash2>();
   Dflash2::Init in;
   in.file = file, in.rank = c_.rank, in.world = c_.world, in.comm = pc_.get(), in.slots = c_.slots;
-  in.ctx_rows = kDflCtxRows, in.kv_fp8 = c_.kv_fmt == kAttnKvFp8;
+  in.ctx_rows = kDflCtxRows;  // (its rings' K / V bf16 whatever kv_dtype: muse's DFlash-2 KV, model/dflash.h)
   dsk::Hooks hk;
   hk.embed = [this](const int* tok, int B, bf16* out, cudaStream_t s) {
     EmbW e;
@@ -265,9 +269,9 @@ void Engine::draft_load() {
     if (fd >= 0) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED), ::close(fd);
   }
   qlog::ok("dflash", "rank %d · DFlash-2 %s · weights %.2f GiB (linears %.2f · convs %.2f · selector %.2f) · buffers "
-           "%.3f GiB · ring %d rows × %zu B · KV %s · context %s", c_.rank, dir.c_str(), dfl_->d.weight_gib(),
+           "%.3f GiB · ring %d rows × %zu B · KV bf16 · context %s", c_.rank, dir.c_str(), dfl_->d.weight_gib(),
            dfl_->d.part_gib(0), dfl_->d.part_gib(1), dfl_->d.part_gib(2), dfl_->d.buffer_gib(), dfl_->d.ring_rows(),
-           dfl_->d.row_bytes(), in.kv_fp8 ? "fp8" : "bf16", dfl_->d.ctx_by_layer() ? "by layer" : "fused");
+           dfl_->d.row_bytes(), dfl_->d.ctx_by_layer() ? "by layer" : "fused");
 }
 
 dsk::Switches Engine::sw() const {

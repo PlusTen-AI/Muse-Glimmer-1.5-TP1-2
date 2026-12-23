@@ -24,6 +24,11 @@ dsk::Config Dflash2::config() {
   c.mrank = 256, c.sel_topk = 16, c.conv_group = 16;
   c.confidence = false, c.draw_trunc = false;  // draws at the temperature only (the maker's selector walk)
   c.eps = 1e-5f, c.theta = 5e5f;
+  // Meta muse-inference's forms (the official reference, boss 12-21): the conv and the selector at its rounding points
+  // (model/dflash2.py: the conv's fp32 coefficients and taps rounded once, S = unary.float() + pair.float() kept fp32)
+  // and its 16-bit decode of the NVFP4 W4A16 linears — dflash_loader.py:476-535 per_tensor_scale = weight_scale_2, no
+  // global_scale; nvfp4_small_m_gemm.py:20-45: w = bf16(fl(e2m1 · fl(e4m3 · weight_scale_2))), the sums not scaled
+  c.muse_round = true;
   return c;
 }
 
@@ -91,7 +96,8 @@ std::string Dflash2::cfg_check(const std::string& j) {
 }
 
 void Dflash2::load(const Init& in, const dsk::Hooks& hooks, cudaStream_t s) {
-  const dsk::Config c = config();
+  dsk::Config c = config();
+  if (in.zlab) c.muse_round = false;
   const size_t sl = in.file.rfind('/');
   const std::string dir = sl == std::string::npos ? "." : in.file.substr(0, sl);
   std::string j;
@@ -108,9 +114,9 @@ void Dflash2::load(const Init& in, const dsk::Hooks& hooks, cudaStream_t s) {
   dsk::Drafter::Init di;
   di.cfg = c, di.rank = in.rank, di.world = in.world, di.comm = in.comm, di.slots = in.slots;
   di.max_rows = std::max(64, c.block * in.slots);
-  // kv_dtype fp8: K and V e4m3, unit scale (the official form — SGLang --speculative-draft-kv-cache-dtype fp8_e4m3 with
-  // the attention's k_scale / v_scale 1.0: the assistant checkpoint carries no k / v scales); bf16: both bf16
-  di.ctx_rows = in.ctx_rows, di.k_fp8 = in.kv_fp8, di.v_fp8 = in.kv_fp8;
+  // K and V bf16 whatever [model] kv_dtype says (Init::kv_fp8 is not read): Meta muse-inference keeps the DFlash-2
+  // drafter's cache bf16 (export_dflash.py:399, 1525 — the target's NVFP4 / bf16 KV form is the target's only)
+  di.ctx_rows = in.ctx_rows, di.k_fp8 = false, di.v_fp8 = false;
   di.pre_cut = false;                                                // the whole file: each rank cuts its part
   // P3340 dfl_whole_m: every linear at its call's whole M (block rows 16 · B, context rows) — one weight read a call,
   // the same bits as the 64-row passes

@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-# Portions: Copyright contributors to the vLLM project (Apache-2.0) — the reply parser below follows Meta's vLLM PR
+# Portions: Copyright contributors to the vLLM project (Apache-2.0) — the reply's message split follows Meta's vLLM PR
 # #75696 @ 9a768a06 (vllm/tool_parsers/muse_tool_parser.py with its Glimmer profile muse_glimmer_tool_parser.py,
 # vllm/reasoning/muse_reasoning_parser.py with _glimmer_compat) and, for the parts that file leaves to the stream,
 # Meta's SGLang PR #59492 @ 871b8b40 (python/sglang/srt/parser/reasoning_parser.py MuseGlimmerDetector,
-# function_call/muse_glimmer_{detector,format}.py); see NOTICE.
+# function_call/muse_glimmer_{detector,format}.py). Portions: Copyright (c) Meta Platforms, Inc. and affiliates
+# (BSD-style) — the tool-call parser (_Syntax, _Fences, _blocks, parse_tool_body), ToolArgs and the visible-message
+# join follow muse-inference (pytorch/executorch @ 3c0b0e2a examples/models/muse-glimmer serving/tool_parsers/atem.py,
+# schema.py, serving/framing.py, serving/serve.py); see NOTICE.
 """The model's part of the chat side (server/chat.py is the common frame, docs/iface.md §2): Muse Glimmer 1.5's
 protocol — the checkpoint's chat_template.jinja (server/proto/, unchanged) rendered as Hugging Face renders it, a reply
 of recipient-addressed messages, the official parsers' channel rules on its token ids.
@@ -30,10 +33,10 @@ none / no_think / enable_thinking false → the server's off (boss D3, Nano's pr
 (xhigh's system message: off and on share the prompt up to its end) with the generation prompt followed by
 ` to=user<|message|>` — the form the template writes for an assistant turn without reasoning — so the reply starts in
 the answer's body. A next turn renders that reply the same way: nothing to give back (Rendered.tail 0). With tools
-offered the off prompt ends at the generation prompt instead (Rendered.no_think): the template's call turn without
-reasoning is `<|start|>assistant to=<tool><|message|>…`, so the reply writes its own header — a call's stays the
-model's; the common scheduler gives it no thinking (budget 0: a ` to=self` header becomes ` to=user`, also later in the
-reply).
+offered (boss 12-23, D3 amended) off renders the official lowest level instead: low's prompt ("Reasoning strength:
+8.") ending at the bare generation prompt, nothing forced — muse rejects off (muse-inference _glimmer_chat.py:19-36,
+serving/serve.py:430-436) and its lowest is low; the model opens every reply with ` to=self` (glfix glnode.md: ` to=user`
+−10, a tool −15), so budget 0 there turned calls into words. Rendered.no_think stays for the hook (unused here).
 
 Thinking budget / loop guard (the common scheduler's header mode: Chat.think_open the reasoning message's whole header
 `<|start|>assistant to=self<|message|>` as token ids, think_end <|eom|>): only a reasoning body counts — the reply's
@@ -49,7 +52,7 @@ official servers' native decode — vLLM supports_required_and_named False, SGLa
 opening is a whole message as the template writes a call — `<|start|>assistant to=NAME<|message|><atem:function_calls>
 \\n<atem:invoke name="NAME` (the name's last piece left to the model when it would merge with `">`) — forced where the
 reply's header leaves ` to=self` (or after the reasoning's <|eom|>; thinking off: the same — with tools offered the
-reply writes its own header, Rendered.no_think). The recipient is the tool's name, so required has one opening a tool
+low form, as thinking on). The recipient is the tool's name, so required has one opening a tool
 (force_ids with tools=): their common tokens are forced and the reply draws the name among them (a token no offered
 name goes on with: the first tool's — the common scheduler, Req.fsel); one tool offered = named. One call (named,
 parallel_tool_calls false): the forced call message's <|eom|> ends the reply (the scheduler's one_call; the parser also
@@ -61,16 +64,33 @@ after <|eom|>); its recipient `to=NAME` (NAME [A-Za-z0-9_.-]+, vLLM's) right bef
 at <|eom|> / <|eot|> / <|end_of_text|>, at <|start|>, or at a <|message|> inside it — a header the model wrote without
 closing the body (vLLM: "observed deterministically for a call with empty arguments"): the trailing
 `[^\\S\\n]*to=NAME` of the body is that header (held back while it could still be one). Bodies: self → reasoning (a
-later reasoning message after "\\n", as SGLang and vLLM's non-streaming join); user, none → content; commentary →
-dropped (the Glimmer profile of vLLM's parsers and the checkpoint's response_template; SGLang shows it as content —
-COMMENTARY_CONTENT); a tool recipient → its <atem:invoke name="…"> … </atem:invoke> blocks are calls, emitted as each
-closes: parameters by vLLM's regex, each value json.loads'ed when it parses, else the raw string (no schema typing —
-the Glimmer profile), the name mapped back to an offered one as vLLM's _normalize_name (`get_weather.get_weather` →
-`get_weather`); a tool body without one complete invoke gives nothing (vLLM). Without tools offered a tool body comes
-back as content text (the common frame's rule). A reply that does not start with a header (text that cannot become
-` to=NAME`) is content (SGLang's unframed prose); a header cut off at the reply's start is content, one after
-<|start|> is dropped."""
+later reasoning message after "\\n", as SGLang and vLLM's non-streaming join); user, none, commentary → content
+(muse-inference serving/serve.py:98-107 and SGLang show commentary; vLLM's Glimmer profile and the checkpoint's
+response_template drop it — COMMENTARY_CONTENT), a later visible message after CONTENT_SEP "\\n\\n" (muse-inference's
+join of its visible bodies; a blank one adds nothing; each body's own text as written — MI strips it); a tool recipient
+→ parsed when it ends by muse-inference's atem parser, the official server's (serving/tool_parsers/atem.py; the
+message borders stay the tokens above — muse-inference reads a header only after <|eom|> / <|eot|> on its decoded text,
+where it cannot tell a token from typed text; here they are token ids, rule 6): its call blocks (a
+<atem:function_calls> wrapper or a bare <atem:invoke>, not in a Markdown fence, opening the body or its line); a value
+runs to the first </atem:parameter> followed (after blanks) by <atem:parameter, </atem:invoke> or the body's end — tag
+text inside a value is the value; each value typed by the tool's parameters schema as muse-inference types it (ToolArgs:
+a string parameter's text as written; a tool without parameters: the empty schema); a name not offered goes to the
+offered tool whose wire name it is (`get_weather.get_weather` → `get_weather`, framing.py wire_tool_name); the body's
+text outside its blocks is a visible message (stripped). Without tools offered a tool body comes back as content text
+(the common frame's rule). A reply that does not start with a header (text that cannot become ` to=NAME`) is content
+(SGLang's unframed prose); a header cut off at the reply's start is content, one after <|start|> is dropped.
+Where muse-inference refuses a reply (ToolOutputError: a dead request) the engines' common rule (proto/toolstd.py)
+stands instead: a name still not offered → that call dropped with a warning (rule 1); a call block left open when its
+message ends (max_tokens or the end token or <|eom|>) → no calls at all (those closed before it dropped too), only the
+visible text before it, nothing visible after (rule 2 — at finish "length" muse-inference's own rule, atem.py
+detect_and_parse: IncompleteToolOutputError → calls = []); a block muse-inference does not read (text or a tag between
+parameters, atem text between invocations, a nested wrapper, a parameter twice, an invocation without a name it reads)
+→ no calls at all and that tool message's text as written in content (and any later tool message's), finish "stop"
+(rule 3). So the calls are held to the reply's end (streamed: each call one delta, at the end). Not taken from
+muse-inference: its validation of the whole arguments against the schema (a refusal; jsonschema is not in the image —
+the arguments are the conversion by the whole schema, its first try)."""
 import json
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -86,7 +106,9 @@ TEMPLATE = os.path.join(HERE, "proto", "chat_template.jinja")  # the served copy
 START, MESSAGE, EOM, EOT, END_OF_TEXT = "<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"
 IMAGE, VIDEO = "<|patch|>", "<|video|>"     # the template's image / video placeholders (server/media.py expands them)
 OFF_HEADER = " to=user" + MESSAGE           # thinking off: after the generation prompt (the template's no-reasoning turn)
-COMMENTARY_CONTENT = False                  # to=commentary bodies: dropped (vLLM Glimmer profile, response_template)
+COMMENTARY_CONTENT = True                   # to=commentary bodies: content (muse-inference, SGLang; False: dropped —
+#                                             vLLM's Glimmer profile, the checkpoint's response_template)
+CONTENT_SEP = "\n\n"                        # between a reply's visible messages (muse-inference: "\n\n".join)
 FORCE_TOOL_CHOICE = True                    # tool_choice required / named forced (boss 12-19); False: decoded natively
 
 # the common Jinja frame's names (proto/render.py reads them; chat.Chat is replaced by this file's Chat)
@@ -102,11 +124,13 @@ OFF_CLOSES_THINK = False
 # ---- efforts ----------------------------------------------------------------------------------------------------------
 EFFORT_LEVEL = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh"}
 EFFORT_DEFAULT = "xhigh"   # the template's default (reasoning_effort | default('xhigh'))
+OFF_TOOLS_LEVEL = "low"    # thinking off with tools offered: the official lowest level (boss 12-23)
 TEMPLATE_EFFORTS = ("low", "medium", "high", "xhigh")
 
 
 # (proto/render.py reads the names above from this module when it is imported: after them)
 from proto import render as hr  # noqa: E402
+from proto import toolstd  # noqa: E402
 from proto.stream import Detok, add_call, qlog  # noqa: E402
 from proto.tokens import SpanTokenizer  # noqa: E402
 
@@ -147,6 +171,8 @@ def normalize_messages(messages):
         c = m.get("content")
         if role == "assistant" and isinstance(m.get("refusal"), str) and m["refusal"] and not c:
             c = [{"type": "refusal", "refusal": m["refusal"]}]
+        if role == "tool" and isinstance(c, list):  # muse-inference serve.py:261-324 joins its text parts with nothing
+            c = "".join(frame._text(i, role, [p], mp) for p in c)  # (the common frame: "\n", vLLM's)
         n = {"role": role, "content": frame._text(i, role, c, mp)}
         if role == "assistant":
             rs = m.get("reasoning") if m.get("reasoning") is not None else m.get("reasoning_content")
@@ -198,9 +224,8 @@ def load_template(path=TEMPLATE):
 class Rendered:
     """spans: (client, text) pieces in order (proto/render.py); reasoning: the reply starts with its header (the
     scheduler follows it from there); media: the image / video parts in authored order; tail: the prompt's last tokens a
-    next turn renders otherwise — none (the off form is the template's own); no_think: thinking off with tools
-    offered — the reply writes its own header (a call's: ` to=<tool>`), the scheduler gives it no thinking (app.py:
-    budget 0, no thinking header later)."""
+    next turn renders otherwise — none (the off form is the template's own); no_think: the common hook (app.py:
+    budget 0, no thinking header later) — not set here since 12-23 (thinking off with tools = the official low form)."""
     spans: tuple
     reasoning: bool
     media: tuple = ()
@@ -230,6 +255,10 @@ def esc_attr(v):
 
 class Chat:
     media_tokens = 0  # a request's image / video tokens at most (server.max_media_tokens, set by main.py; 0 = no cap)
+    # tool_choice "none": the prompt rendered without the tools, the reply parsed as one without tools (app.py; the
+    # official server, muse-inference serving/serve.py:513, and SGLang) — so thinking off takes the tool-less off form
+    none_drops_tools = True
+    tool_std = True  # the common tool-call rule (proto/toolstd.py; grammar.py: schema aliases, never a 400)
 
     def __init__(self, model_dir, plain_specials=True):
         self.model_dir, self.plain, self._media = model_dir, plain_specials, None
@@ -281,8 +310,10 @@ class Chat:
                add_generation_prompt=True):
         """→ Rendered. thinking on: the prompt ends with the generation prompt `<|start|>assistant` (the reply writes
         its header); off: + ` to=user<|message|>` (template text: the answer's header, so the reply is the answer) —
-        with tools offered the generation prompt alone (no_think: the reply's header may name a tool, the scheduler
-        keeps it from thinking)."""
+        with tools offered the official low form (low's prompt, the bare generation prompt, the reply thinks as at
+        low — boss 12-23)."""
+        if not thinking and tools and add_generation_prompt:
+            thinking, level = True, OFF_TOOLS_LEVEL  # (the official lowest level: the reply as at low)
         try:
             rd = hr.render(self.template, messages, tools, self.template_vars(thinking, level), kwargs,
                            add_generation_prompt, self.plain)
@@ -294,8 +325,6 @@ class Chat:
                 raise TemplateError("the template's generation prompt is not <|start|>assistant")
             if thinking:
                 reasoning = True
-            elif tools:
-                reasoning = no_think = True
             else:
                 spans = spans[:-1] + ((False, spans[-1][1] + OFF_HEADER),)
         return Rendered(spans, reasoning, tuple(getattr(messages, "media", ())), no_think=no_think)
@@ -352,50 +381,381 @@ class Chat:
         return self.tok.decode(list(ids), skip_special_tokens=skip_special_tokens)
 
 
-# ---- tool calls (vLLM muse_tool_parser.py, the Glimmer profile) --------------------------------------------------------
+# ---- tool calls (muse-inference serving/tool_parsers/atem.py @ 3c0b0e2a: the official server parser) ------------------
 _RCPT = r"[A-Za-z0-9_.\-]+"
 _HEADER_RCPT_RE = re.compile(r"to=(" + _RCPT + r")\Z")                 # a header's recipient, right before <|message|>
 _BODY_HEADER_RE = re.compile(r"[^\S\n]*to=(" + _RCPT + r")\Z")         # a header written inside an unclosed body
 _HOLD_TO_RE = re.compile(r"[^\S\n]*to=[A-Za-z0-9_.\-]*\Z")             # text that may still become such a header
 _HOLD_WS_RE = re.compile(r"[^\S\n]+(?:to?)?\Z")                        # … or its start (" ", " t", " to")
-_INVOKE_RE = re.compile(r"(<atem:invoke\b.*?</atem:invoke>)", re.DOTALL)
-_NAME_RE = re.compile(r'<atem:invoke\b[^<>]*?\bname="([^"]+)"')
-_PARAM_RE = re.compile(
-    r'<atem:parameter\b[^<>]*?\bname="(?P<key>[^"]+)"[^<>]*?>(?P<value>.*?)</atem:parameter>', re.DOTALL)
-_INVOKE_CLOSE = "</atem:invoke>"
+_FUNCTION_CALLS_OPEN = "<atem:function_calls>"
+_INVOKE_OPEN = "<atem:invoke"
+_ATEM_TAG_RE = re.compile(r"</?atem:(?:function_calls|invoke|parameter)\b")          # atem.py:30
+_ATEM_OPEN_RE = re.compile(r'<atem:(invoke|parameter)\s+name="([^"]*)"\s*>')        # atem.py:31
+_PARAMETER_END_RE = re.compile(r"</atem:parameter>\s*(?=<atem:parameter|</atem:invoke>|\Z)")  # atem.py:32-34
+
+
+class _Invocation:
+    __slots__ = ("start", "name", "body", "end", "parameters", "malformed")
+
+    def __init__(self, start, name, body):
+        self.start, self.name, self.body, self.end, self.parameters, self.malformed = start, name, body, None, [], False
+
+
+class _Syntax:
+    """muse-inference atem.py:48-125 _Syntax on one tool message's body: the tags in order; a parameter's value runs from
+    its opening tag to the first </atem:parameter> followed (after blanks) by <atem:parameter, </atem:invoke> or the
+    body's end — tags inside it are its text (skipped); an invocation is malformed when text other than blanks stands
+    between its parameters or an invocation opens inside it."""
+
+    def __init__(self, text):
+        self.invocations, self.markers, self.wrapper_ends, self.nested_wrappers = {}, [], {}, set()
+        self._wrappers, self.parameters, self.text = [], [], text
+        self._parameter_ends = list(_PARAMETER_END_RE.finditer(text))
+        self._close_index, self._active, self._cursor = 0, None, 0
+        skip = 0
+        for tag in _ATEM_TAG_RE.finditer(text):
+            if tag.start() < skip:
+                continue
+            skip = self._parameter(tag)
+            if not skip:
+                self._record_tag(tag)
+
+    def _parameter(self, tag):
+        active = self._active
+        if tag.group() != "<atem:parameter" or active is None:
+            return 0
+        opening = _ATEM_OPEN_RE.match(self.text, tag.start())
+        closes = self._parameter_ends
+        while self._close_index < len(closes) and closes[self._close_index].start() < tag.start():
+            self._close_index += 1
+        if opening is None:
+            return 0
+        if self._close_index == len(closes):
+            self.parameters.append((opening.end(), len(self.text)))
+            return len(self.text)
+        close = closes[self._close_index]
+        active.malformed |= bool(self.text[self._cursor:tag.start()].strip())
+        active.parameters.append((opening.group(2), opening.end(), close.start()))
+        self.parameters.append((opening.end(), close.start()))
+        self._cursor = close.end()
+        return close.end()
+
+    def _record_tag(self, tag):
+        start, text = tag.start(), self.text
+        if tag.group() == "<atem:invoke":
+            self.markers.append(start)
+            if self._active is not None:
+                self._active.malformed = True
+            opening = _ATEM_OPEN_RE.match(text, start)
+            self._active = _Invocation(start, opening.group(2) if opening else None,
+                                       opening.end() if opening else tag.end())
+            self.invocations[start] = self._active
+            self._cursor = self._active.body
+        elif text.startswith("</atem:invoke>", start) and self._active is not None:
+            self._active.malformed |= bool(text[self._cursor:start].strip())
+            self._active.end = start + len("</atem:invoke>")
+            self._active = None
+        elif text.startswith(_FUNCTION_CALLS_OPEN, start):
+            self.markers.append(start)
+            if self._wrappers:
+                self.nested_wrappers.add(self._wrappers[0])
+            self._wrappers.append(start)
+        elif text.startswith("</atem:function_calls>", start):
+            if self._wrappers:
+                self.wrapper_ends[self._wrappers.pop()] = start + len("</atem:function_calls>")
+            self._active = None
+
+    def block_end(self, start):
+        if self.text.startswith(_INVOKE_OPEN, start):
+            return self.invocations[start].end
+        return self.wrapper_ends.get(start)
+
+
+class _Fences:
+    """muse-inference framing.py:27-74 FenceTracker: whole Markdown fence lines (a call block inside one is text)"""
+
+    def __init__(self):
+        self.marker, self.width, self.indent = None, 3, 0
+
+    def scan(self, text, start, end):
+        for pos in range(start, end):
+            ch = text[pos]
+            if ch == "\n":
+                self.indent = 0
+            elif ch in " \t" and self.indent <= 3:
+                self.indent += 1 if ch == " " else 4 - self.indent % 4
+            elif self.indent <= 3 and ch in "`~":
+                self._line(text, pos)
+                self.indent = 4
+            else:
+                self.indent = 4
+
+    def _line(self, text, pos):
+        end = text.find("\n", pos)
+        line = text[pos:end if end >= 0 else len(text)]
+        run = len(line) - len(line.lstrip(line[0]))
+        suffix = re.split(r"<\|eo[mt]\|>", line[run:], maxsplit=1)[0]
+        if self.marker is None:
+            if run >= 3 and (line[0] == "~" or "`" not in suffix):
+                self.marker, self.width = line[0], run
+        elif line[0] == self.marker and run >= self.width and not suffix.strip(" \t\r"):
+            self.marker = None
+
+
+def _blocks(text, syntax):
+    """muse-inference atem.py:128-186 _tool_blocks within one tool message: (start, end or None) of each call block — a
+    <atem:function_calls> wrapper or a bare <atem:invoke> — that is not inside a Markdown fence and either opens the
+    body (only blanks before it) or starts its line; a wrapper passed over owns its children"""
+    visible, at = [], 0
+    for begin, stop in syntax.parameters:  # framing.py _masked_text: values blanked
+        visible += [text[at:begin], " " * (stop - begin)]
+        at = stop
+    visible = "".join(visible) + text[at:]
+    offset = scanned = excluded = 0
+    fences, line_text, header, header_text = _Fences(), False, True, False
+    for start in syntax.markers:
+        if start < max(offset, excluded):
+            continue
+        prefix = visible[scanned:start]
+        line_text = (line_text if "\n" not in prefix else False) or bool(prefix.rsplit("\n", 1)[-1].strip())
+        header_text |= bool(prefix.strip())
+        fences.scan(visible, scanned, start)
+        scanned = start
+        if fences.marker is not None or (not (header and not header_text) and line_text):
+            if text.startswith(_FUNCTION_CALLS_OPEN, start):
+                excluded = syntax.block_end(start) or len(text)
+            continue
+        end = syntax.block_end(start)
+        yield start, end
+        if end is None:
+            return
+        offset = scanned = end
+        fences, line_text, header = _Fences(), False, False
+
+
+def wire_tool_name(name):
+    """muse-inference framing.py:77-78: the name a tool goes by on the wire (`head` → `head.head`)"""
+    return name if "." in name else f"{name}.{name}"
+
+
+def parse_tool_body(text, names, schemas):
+    """One tool message's body → (status, calls, text), muse-inference AtemToolCallDetector.detect_and_parse /
+    _parse_calls (atem.py:216-292) on it: "ok" — calls [(name, raw name, arguments)] in order (a name not offered goes
+    to the one offered name whose wire name it is, `read.read` → read, atem.py:271-276; still not offered: name None —
+    the caller drops it, rule 1) and text the body outside its blocks; "incomplete" — a block not closed (text: the body
+    before it); "malformed" — anything muse-inference refuses (ToolOutputError: a block without a complete invocation,
+    atem text between or after invocations, text between parameters, a tag it does not read, a nested wrapper, a
+    parameter twice; text: the body). schemas: offered name → ToolArgs."""
+    syntax = _Syntax(text)
+    invs = iter(syntax.invocations.values())
+    inv = next(invs, None)
+    normal, calls, offset = [], [], 0
+    for start, end in _blocks(text, syntax):
+        normal.append(text[offset:start])
+        if end is None:
+            return "incomplete", [], "".join(normal)
+        offset = end
+        if start in syntax.nested_wrappers:
+            return "malformed", [], text
+        selected = []
+        while inv is not None and inv.start < end:
+            if inv.start >= start:
+                selected.append(inv)
+            inv = next(invs, None)
+        if not selected:
+            return "malformed", [], text
+        cursor = start
+        for v in selected:
+            gap = text[cursor:v.start].replace(_FUNCTION_CALLS_OPEN, "")
+            if "atem:" in gap or v.end is None or v.malformed or v.name is None:
+                return "malformed", [], text
+            cursor = v.end
+            raw = {}
+            for key, b, e in v.parameters:
+                if key in raw:
+                    return "malformed", [], text
+                raw[key] = text[b:e]
+            name = v.name
+            if name not in names:
+                hits = [k for k in names if wire_tool_name(k) == name]
+                name = hits[0] if len(hits) == 1 else None
+            args = {} if name is None else {k: schemas[name].coerce(k, x) for k, x in raw.items()}
+            calls.append((name, v.name, args))
+        if "atem:" in text[cursor:end].replace("</atem:function_calls>", ""):
+            return "malformed", [], text
+    normal.append(text[offset:])
+    return "ok", calls, "".join(normal)
 
 
 def decode_value(raw):
-    """a parameter's value: JSON when it parses, else the raw string (vLLM _decode_value; SGLang's; the
-    response_template's json value parser with allow_non_json, strip false)"""
+    """a parameter's value without a schema (a tool offered without parameters, a name no offered tool has): JSON when
+    it parses, else the raw string (vLLM _decode_value; SGLang's; the response_template's json value parser with
+    allow_non_json, strip false)"""
     try:
         return json.loads(raw)
     except (json.JSONDecodeError, ValueError, RecursionError):
         return raw
 
 
-def normalize_name(emitted, registered):
-    """vLLM MuseToolParser._normalize_name: an emitted name back to an offered one — `head.head` → head; `head.x` → head
-    when no offered name lives under `head.`; anything else as written."""
-    if not registered or emitted in registered:
-        return emitted
-    head, sep, tail = emitted.partition(".")
-    if sep and head in registered and (head == tail or not any(n.startswith(f"{head}.") for n in registered)):
-        return head
-    if qlog:
-        qlog.warn("parse", f"tool name {emitted!r} matches no offered tool; passed through")
-    return emitted
+class _Spent(Exception):
+    pass
 
 
-def parse_invoke(block, registered):
-    """one complete <atem:invoke …>…</atem:invoke> → (name, arguments) or None (no name)"""
-    m = _NAME_RE.search(block)
-    if not m:
-        return None
-    args = {}
-    for pm in _PARAM_RE.finditer(block):
-        args[pm.group("key")] = decode_value(pm.group("value"))
-    return normalize_name(m.group(1), registered), args
+class ToolArgs:
+    """muse-inference's lossless ATEM scalar conversion (serving/tool_parsers/schema.py @ 3c0b0e2a ToolSchema.coerce,
+    _property, _declares; boss 12-21: the official side): a parameter's raw text typed by the tool's `parameters` JSON
+    Schema — the key's schema (properties, additionalProperties, $ref to a local fragment, anyOf / oneOf / allOf), then
+    null when it says "null" and declares null; the raw text unchanged when it declares string and the text is a valid
+    string for it; true / false (any case, stripped) when it declares boolean; else JSON (a JSON string, NaN or
+    ±Infinity → the raw text); text that is no JSON but a plain number → int / float when it declares integer /
+    number; else the raw text. The string test is MI's scalar validation (type, enum, const, minLength / maxLength,
+    allOf / anyOf / oneOf / not, if / then / else, $ref) without its two regex keywords (pattern, patternProperties:
+    Python's re has no timeout and the parser runs on the server's event loop; MI's regex has 100 ms). Not taken: MI's
+    whole-arguments validation and its retry over the schema's object alternatives, which ends in a 502 when none
+    validates — here the arguments are the conversion by the whole schema (its first try) and the call is returned as
+    written."""
+    BUDGET = 65536  # schema visits a call (MI ToolOutputBudget); past it: the schema-less decode_value
+
+    def __init__(self, schema):
+        self.root = schema
+        self.legacy = "draft-07" in str(schema.get("$schema", ""))  # draft 7: $ref replaces its siblings
+        self.left = 0
+
+    def _spend(self):
+        self.left -= 1
+        if self.left < 0:
+            raise _Spent
+
+    def _resolve(self, ref):
+        if not isinstance(ref, str) or not ref.startswith("#"):
+            return {}
+        node = self.root
+        for part in [p for p in ref[1:].split("/") if p]:
+            part = part.replace("~1", "/").replace("~0", "~")
+            if isinstance(node, dict) and part in node:
+                node = node[part]
+            elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+                node = node[int(part)]
+            else:
+                return {}
+        return node if isinstance(node, (dict, bool)) else {}
+
+    def _property(self, schema, key, seen=()):
+        self._spend()
+        if not isinstance(schema, dict) or id(schema) in seen:
+            return {}
+        seen = (*seen, id(schema))
+        if "$ref" in schema and self.legacy:
+            return self._property(self._resolve(schema["$ref"]), key, seen)
+        pieces = []
+        if "$ref" in schema:
+            pieces.append(self._property(self._resolve(schema["$ref"]), key, seen))
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        if key in props:
+            pieces.append(props[key])
+        elif "additionalProperties" in schema:  # (patternProperties not read: see the class)
+            pieces.append(schema["additionalProperties"])
+        for kw in ("anyOf", "oneOf", "allOf"):
+            if isinstance(schema.get(kw), list):
+                # a property can occur in more than one oneOf branch even when whole objects match one branch (MI)
+                pieces.append({"anyOf" if kw == "oneOf" else kw: [self._property(c, key, seen) for c in schema[kw]]})
+        return {"allOf": pieces} if pieces else {}
+
+    def _declares(self, schema, kind, seen=()):
+        self._spend()
+        if not isinstance(schema, dict) or id(schema) in seen:
+            return False
+        seen = (*seen, id(schema))
+        if "$ref" in schema and self.legacy:
+            return self._declares(self._resolve(schema["$ref"]), kind, seen)
+        declared = schema.get("type", [])
+        if kind == declared or isinstance(declared, list) and kind in declared:
+            return True
+        enum = schema.get("enum") if isinstance(schema.get("enum"), list) else []
+        if kind == "string" and (isinstance(schema.get("const"), str) or any(isinstance(v, str) for v in enum)):
+            return True
+        if "$ref" in schema and self._declares(self._resolve(schema["$ref"]), kind, seen):
+            return True
+        return any(self._declares(c, kind, seen) for kw in ("anyOf", "oneOf", "allOf")
+                   for c in (schema.get(kw) if isinstance(schema.get(kw), list) else ()))
+
+    def _valid(self, schema, v, seen=()):
+        """JSON Schema validation of a scalar v (a str or None) — the keywords that can reject one"""
+        self._spend()
+        if isinstance(schema, bool):
+            return schema
+        if not isinstance(schema, dict):
+            return True
+        if "$ref" in schema:
+            if id(schema) in seen:
+                return True
+            ok = self._valid(self._resolve(schema["$ref"]), v, (*seen, id(schema)))
+            if self.legacy or not ok:
+                return ok
+        t = schema.get("type")
+        if t is not None:
+            kind = "null" if v is None else "string"
+            if not (kind == t or isinstance(t, list) and kind in t):
+                return False
+        if "enum" in schema and isinstance(schema["enum"], list) and \
+                not any(type(x) is type(v) and x == v for x in schema["enum"]):
+            return False
+        if "const" in schema and not (type(schema["const"]) is type(v) and schema["const"] == v):
+            return False
+        if isinstance(v, str):
+            n = len(v)
+            if isinstance(schema.get("minLength"), int) and n < schema["minLength"]:
+                return False
+            if isinstance(schema.get("maxLength"), int) and n > schema["maxLength"]:
+                return False
+        subs = lambda kw: schema.get(kw) if isinstance(schema.get(kw), list) else None  # noqa: E731
+        if subs("allOf") is not None and not all(self._valid(c, v, seen) for c in subs("allOf")):
+            return False
+        if subs("anyOf") is not None and not any(self._valid(c, v, seen) for c in subs("anyOf")):
+            return False
+        if subs("oneOf") is not None and sum(bool(self._valid(c, v, seen)) for c in subs("oneOf")) != 1:
+            return False
+        if "not" in schema and self._valid(schema["not"], v, seen):
+            return False
+        if "if" in schema:
+            branch = "then" if self._valid(schema["if"], v, seen) else "else"
+            if branch in schema and not self._valid(schema[branch], v, seen):
+                return False
+        return True
+
+    def coerce(self, key, value):
+        """MI ToolSchema.coerce (raw text → typed value); past the visit budget: decode_value"""
+        self.left = self.BUDGET
+        try:
+            return self._coerce(self._property(self.root, key), value)
+        except (_Spent, RecursionError):
+            return decode_value(value)
+
+    def _coerce(self, schema, value):
+        stripped = value.strip()
+        if stripped == "null" and self._declares(schema, "null") and self._valid(schema, None):
+            return None
+        if self._declares(schema, "string") and self._valid(schema, value):
+            return value
+        if self._declares(schema, "boolean") and stripped.lower() in ("true", "false"):
+            return stripped.lower() == "true"
+        try:
+            parsed = json.loads(stripped)
+        except RecursionError:
+            return value  # (MI: a 502 "nested too deeply")
+        except ValueError:
+            numeric = self._declares(schema, "integer") or self._declares(schema, "number")
+            if not numeric or not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", stripped):
+                return value
+            try:
+                parsed = float(stripped) if any(ch in stripped for ch in ".eE") else int(stripped)
+            except ValueError:
+                return value
+        if isinstance(parsed, str):
+            return value
+        if isinstance(parsed, float) and not math.isfinite(parsed):
+            return value
+        return parsed
 
 
 def could_start_header(text):
@@ -419,17 +779,26 @@ def held(text):
 class Parser:
     """Token ids of a reply → events (kind, value): ("reasoning", text), ("content", text), ("tool_delta", chunk),
     ("tool", call). thinking: the reply starts with its header (the prompt ends with the generation prompt), else in
-    the answer's body (the off form); tools: the request's tool list (None: tool bodies are content text); suppress:
-    tool_choice "none" (calls dropped); max_calls: parallel_tool_calls false / named → the first call only."""
+    the answer's body (the off form); tools: the request's tool list (None: tool bodies are content text — also for
+    tool_choice "none", Chat.none_drops_tools); suppress: calls dropped (vLLM's tool_choice "none"); max_calls:
+    parallel_tool_calls false / named → the first call only."""
 
     def __init__(self, chat, thinking, tools=None, suppress=False, max_calls=None):
         self.c, self.tools, self.suppress = chat, (tools or None), bool(tools) and suppress
         self.names = {t["function"]["name"] for t in self.tools} if self.tools else set()
+        # a tool without parameters takes muse-inference's empty schema {} (its values typed by the same rules)
+        self.schemas = {t["function"]["name"]: ToolArgs(p if isinstance(p := t["function"].get("parameters"), dict)
+                                                        else {}) for t in self.tools or ()}
         self.max_calls, self.ncall = max_calls, 0
         self.det = Detok(chat, skip=False)
         self.saw_reasoning = False
+        self.saw_content, self.cwait = False, None  # content text out so far; a later content body's held lead
         self.hdr, self.lead = [], True    # header ids; lead: a header with no <|start|> (could be unframed text)
-        self.kind = self.pend = self.tbuf = None
+        self.kind = self.pend = None
+        self.out = []  # the calls' events, held to the reply's end
+        # cut: a tool message left a call block open (no calls; nothing visible after it); broken: one muse-inference
+        # refuses (no calls; each tool message's text shown from there on)
+        self.cut = self.broken = False
         if thinking:
             self.state = "head"
         else:
@@ -455,37 +824,64 @@ class Parser:
 
     # -- bodies
     def _open(self, rcpt, ev=None):
-        self.state, self.kind, self.pend, self.tbuf = "body", self._kind(rcpt), "", ""
-        self.ncalls_body = 0
+        self.state, self.kind, self.pend = "body", self._kind(rcpt), ""
+        self.tbody = ""  # a tool body's whole text (parsed when it ends)
+        self.cwait = "" if self.kind == "content" and self.saw_content else None
         if self.kind == "reasoning":
             if self.saw_reasoning and ev is not None:
                 self._emit(ev, "reasoning", "\n")
             self.saw_reasoning = True
 
     def _deliver(self, ev, txt):
-        if not txt:
+        if not txt or self.cut and self.kind != "reasoning":
             return
-        if self.kind in ("reasoning", "content"):
+        if self.kind == "content":
+            if self.cwait is not None:  # a later visible message: CONTENT_SEP before it, none for a blank one (MI)
+                self.cwait += txt
+                if not self.cwait.strip():
+                    return
+                txt, self.cwait = CONTENT_SEP + self.cwait, None
+            self._emit(ev, "content", txt)
+            self.saw_content = self.saw_content or bool(txt.strip())
+        elif self.kind == "reasoning":
             self._emit(ev, self.kind, txt)
         elif self.kind == "tool":
-            self.tbuf += txt
-            self._calls(ev)
+            self.tbody += txt
 
-    def _calls(self, ev):
-        """complete invokes in the tool body so far → calls (text between them dropped)"""
-        while _INVOKE_CLOSE in self.tbuf:
-            m = _INVOKE_RE.search(self.tbuf)
-            if m is None:  # a close without an open: drop up to it
-                self.tbuf = self.tbuf[self.tbuf.index(_INVOKE_CLOSE) + len(_INVOKE_CLOSE):]
+    def _visible(self, ev, txt):
+        """a tool body's text as a visible message (CONTENT_SEP before a later one, a blank one adds nothing)"""
+        if txt.strip() and not self.cut:
+            self._emit(ev, "content", (CONTENT_SEP if self.saw_content else "") + txt)
+            self.saw_content = True
+
+    def _tool_body(self, ev, body):
+        """a tool message's body ended: muse-inference's parse of it (parse_tool_body) and the client-side rule —
+        ok: its calls (an undeclared name dropped with a warning, rule 1), its text outside the blocks shown (stripped,
+        as muse-inference strips a visible message); incomplete: no calls in the reply, the text before the open block
+        shown, nothing visible after it (rule 2; muse-inference: dropped at finish length, refused otherwise);
+        malformed: no calls in the reply, this body's text as written shown (rule 3: muse-inference refuses the whole
+        reply, ToolOutputError), and every later tool body's text too."""
+        if self.broken:
+            self._visible(ev, body)
+            return
+        status, calls, text = parse_tool_body(body, self.names, self.schemas)
+        if status == "malformed":
+            if qlog:
+                qlog.warn("parse", "malformed tool call (muse-inference does not read it): no calls, its text "
+                                   "returned as content")
+            self.broken = True
+            self._visible(ev, body)
+            return
+        self._visible(ev, text.strip())
+        if status == "incomplete":
+            self.cut = True
+            return
+        for name, raw, args in calls:
+            if not toolstd.declared(raw if name is None else name, self.names):
                 continue
-            self.tbuf = self.tbuf[m.end():]
-            p = parse_invoke(m.group(1), self.names)
-            if p is None:
-                continue
-            self.ncalls_body += 1
             if self.suppress or (self.max_calls is not None and self.ncall >= self.max_calls):
                 continue
-            add_call(ev, self.ncall, p[0], p[1])
+            add_call(self.out, self.ncall, name, args)
             self.ncall += 1
 
     def _text(self, ev, txt):
@@ -499,9 +895,9 @@ class Parser:
         """the body ends (<|eom|> / <|eot|> / <|start|> / the reply's end): what was held is body text"""
         self.pend += self.det.flush()
         self._deliver(ev, self.pend)
-        if self.kind == "tool" and not self.ncalls_body and qlog:
-            qlog.warn("parse", "tool message without a complete <atem:invoke> (cut off?): no call")
-        self.pend, self.tbuf, self.kind = "", "", None
+        if self.kind == "tool" and not self.cut:
+            self._tool_body(ev, self.tbody)
+        self.pend, self.tbody, self.kind = "", "", None
 
     # -- tokens
     def feed(self, ids, final=False):
@@ -546,4 +942,12 @@ class Parser:
             elif self.hdr and self.lead:  # a header cut off at the reply's start: its text (SGLang finish / vLLM)
                 self._emit(ev, "content", self.c.decode(self.hdr, False))
             self.state, self.hdr = "head", []
+            if self.cut or self.broken:  # no calls (rule 2: the closed ones dropped too; rule 3)
+                if qlog and self.cut:
+                    qlog.warn("parse", "tool call " + ("cut by max_tokens" if final == "length" else
+                                                       "left open at its message's end") +
+                              ": every call of the reply dropped")
+                self.out = []
+            ev += self.out
+            self.out = []
         return ev

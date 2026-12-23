@@ -100,9 +100,8 @@ class Vision {
   void set_taps(bool on) { taps_on_ = on; }
   std::vector<std::pair<std::string, std::pair<const bf16*, std::vector<long>>>> taps() const;
   const std::vector<int>& window_order() const { return orig_h_; }
-  const std::vector<float>& rope_inv() const { return inv_h_; }  // the 24 inverse frequencies (host, fp32)
-  const bf16* rope_cos() const { return cos_; }                  // [kRopeRows][24] (device)
-  const bf16* rope_sin() const { return sin_; }
+  const float* rope_cos() const { return cos_; }  // [kRopeRows][24] fp32 (device)
+  const float* rope_sin() const { return sin_; }
   // tests: the GPU time of each stage of the encodes while on (a cudaEvent recorded on the stream between stages; the
   // work and its order unchanged), summed over those encodes — (stage, ms) in first-seen order; "host maps": the host's
   // row maps before the first upload (wall). set_prof(true) clears the sums.
@@ -126,8 +125,8 @@ class Vision {
   vis::VLin patch_, a1_, a2_, prj_;
   std::vector<Block> B_;
   const bf16 *pos_tab_ = nullptr, *pre_w_ = nullptr, *pre_b_ = nullptr, *post_w_ = nullptr, *post_b_ = nullptr;
-  bf16 *cos_ = nullptr, *sin_ = nullptr;
-  std::vector<float> inv_h_, norm_h_;
+  float *cos_ = nullptr, *sin_ = nullptr;
+  std::vector<float> norm_h_;
   float* norm_ = nullptr;
   GemmWs ws_att_, ws_fc2_;
   // the call's buffers (donors or own)

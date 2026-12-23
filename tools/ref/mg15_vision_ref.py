@@ -5,12 +5,12 @@ safetensors-free (mg15_quant.Ckpt reads the shards); no transformers, no torchvi
 
 Behaviour = SGLang PR #59492 @871b8b40 (SG = python/sglang/srt/), the serving code of record:
   · processor (SG/configs/muse_glimmer_processing.py, SG/multimodal/processors/muse_glimmer.py):
-      image: aspect-kept grid of 28-px units ≤ max_image_tokens (:38-73), resize BICUBIC antialias in place of LANCZOS
-        (:118-120) — torchvision's CPU kernel for a uint8 image is torch's native uint8 interpolate (torchvision
-        v2 _geometry.py _do_native_uint8_resize_on_cpu: BICUBIC → uint8 in, uint8 out), so F.interpolate on the uint8
-        tensor here; fused rescale + normalize (x − 127.5) / 127.5 in fp32 (transformers TorchvisionBackend
-        _fuse_mean_std_and_rescale_factor + tvF.normalize sub_/div_); the frame repeated to temporal 2; rows laid out
-        (temporal, channel, py, px) (:150-178); pixel_values fp32 (the tower casts to bf16, SG/models :781).
+      image: aspect-kept grid of 28-px units ≤ max_image_tokens (:38-73), resized by PIL's LANCZOS on the uint8 RGB
+        picture, uint8 out — Meta muse-inference's form (vision/preprocess.h:227-383 resize_rgb_lanczos, Pillow's
+        LANCZOS bit for bit; the processor's resample 1; boss 12-21 — SG's stand-in BICUBIC :118-120 not taken; the
+        engine's server/media.py _resize_lanczos); fused rescale + normalize (x − 127.5) / 127.5 in fp32
+        (transformers TorchvisionBackend _fuse_mean_std_and_rescale_factor + tvF.normalize sub_/div_); the frame
+        repeated to temporal 2; rows laid out (temporal, channel, py, px) (:150-178); pixel_values fp32 (the tower casts to bf16, SG/models :781).
         Prompt text = <|image_start|> + <|patch|> × n + <|image_end|> — the server's expansion (glim-s0
         server/media.py, as vLLM / transformers); SG puts the patches alone (MuseGlimmerProcessor.replace_image_token
         :485-490) — see IMAGE_START_END.
@@ -25,10 +25,11 @@ Behaviour = SGLang PR #59492 @871b8b40 (SG = python/sglang/srt/), the serving co
     (video: 2×2 mean in fp32 → bf16) → pixel shuffle 2×2 (channel-major: c·4 + j) → adapter gelu(gelu(x W1) W2) →
     vision_projection → weightless RMSNorm (1e-5).
     Block: LN (fp32 inside, bf16 out) → q/k/v MXFP8 W8A8 (one activation quant of the LN output; bf16 GEMM out, then
-    + bias in bf16: SG fp8_utils.py flashinfer_mxfp8_blockscaled_linear `output += bias`) → 2D RoPE (cos/sin fp32 →
-    bf16 (SG :779-784), cat(cos, cos) to 96, NeoX rotate_half in fp32, one bf16 rounding: SG attention/vision.py
-    _rotate_in_float) → softmax(q kᵀ / √96) v per segment in fp32 → bf16 → proj MXFP8 (+ bias) → residual bf16 →
-    LN → fc1 W4A16 NVFP4 (Marlin: bf16(Σ) · bf16(weight_scale_2) rounded to bf16, then + bias in bf16; see lin_w4a16)
+    + bias in bf16: SG fp8_utils.py flashinfer_mxfp8_blockscaled_linear `output += bias`) → 2D RoPE (cos/sin fp32 as
+    Meta muse-inference builds them — vision/preprocess.h make_2d_rope: double angles, rounded to fp32 once (12-21; SG
+    casts them to bf16, :779-784), cat(cos, cos) to 96, NeoX rotate_half in fp32, one bf16 rounding: SG
+    attention/vision.py _rotate_in_float) → softmax(q kᵀ / √96) v per segment in fp32 → bf16 → proj MXFP8 (+ bias) →
+    residual bf16 → LN → fc1 W4A16 NVFP4 (Marlin: bf16(Σ) · bf16(weight_scale_2) rounded to bf16, then + bias in bf16; see lin_w4a16)
     → GELU erf (bf16 in/out) → fc2 MXFP8 (+ bias) → residual.
   · MXFP8 activation (mx8): SG on Blackwell runs FlashInfer's mxfp8_quantize (SG fp8_utils.py:1069-1072 backend
     choice, :2601-2665 flashinfer_mxfp8_blockscaled_linear); its rule as Mistral 5 Nano's verified m5n_ref.py mx8:
@@ -260,8 +261,8 @@ class VisionRef:
                 proj=lin(p + "attn.proj"), fc1=lin(p + "mlp.fc1"), fc2=lin(p + "mlp.fc2")))
         self.a1, self.a2 = g(VA + "fc1.weight"), g(VA + "fc2.weight")
         self.vp = g(VPROJ)
-        inv = 1.0 / (self.theta ** (torch.arange(0, self.hd // 2, 2, dtype=torch.float) / (self.hd // 2)))
-        self.inv_freq = inv.to(dev)
+        # double (Meta muse-inference make_2d_rope: inverse frequencies, angles, cos / sin in double → fp32)
+        self.inv_freq = 1.0 / (self.theta ** (torch.arange(0, self.hd // 2, 2, dtype=torch.float64) / (self.hd // 2)))
         log(f"[vision] {L} blocks, hidden {self.H}, heads {self.nh}×{self.hd}, ij {self.ij}, vcr {self.vcr}; "
             f"{ck.bytes / 2**20:.0f} MiB read in {time.time() - t0:.1f}s")
 
@@ -275,9 +276,9 @@ class VisionRef:
         maxt = self.ipc.get("max_image_tokens", 4096)
         H, W = img.shape[:2]
         rh, rw = aspect_size(H, W, ps * ms, maxt)
-        x = torch.from_numpy(np.ascontiguousarray(img)).permute(2, 0, 1).contiguous().unsqueeze(0)  # uint8 [1,3,H,W]
-        if (rh, rw) != (H, W):   # torchvision resize: BICUBIC (SG's stand-in for LANCZOS), antialias, native uint8
-            x = F.interpolate(x, size=[rh, rw], mode="bicubic", align_corners=False, antialias=True)
+        if (rh, rw) != (H, W):   # PIL LANCZOS, uint8 → uint8 (muse-inference resize_rgb_lanczos; media.py's)
+            img = np.array(Image.fromarray(img).resize((rw, rh), Image.Resampling.LANCZOS))
+        x = torch.from_numpy(np.ascontiguousarray(img)).permute(2, 0, 1).contiguous().unsqueeze(0)  # uint8 [1,3,h,w]
         mean = torch.tensor(self.ipc.get("image_mean", [0.5] * 3)) * (1.0 / self.ipc.get("rescale_factor", 1 / 255))
         std = torch.tensor(self.ipc.get("image_std", [0.5] * 3)) * (1.0 / self.ipc.get("rescale_factor", 1 / 255))
         x = x.to(F32).sub_(mean.view(-1, 1, 1)).div_(std.view(-1, 1, 1))          # [1, 3, rh, rw] fp32
@@ -421,9 +422,9 @@ class VisionRef:
         T("cu_seqlens" + sfx, cu_full)
         T("cu_win" + sfx, cu_win)
         pid = position_ids(grids)[widx].to(self.dev)
-        fr = pid.float()[:, :, None] * self.inv_freq[None, None, :]
+        fr = pid.cpu().double()[:, :, None] * self.inv_freq[None, None, :]
         fr = torch.cat([fr[:, 0], fr[:, 1]], -1)                  # (w + 1) ‖ (h + 1) frequencies, [P, hd/2]
-        cos, sin = bf(fr.cos()).float(), bf(fr.sin()).float()       # SG: cos/sin → bf16
+        cos, sin = fr.cos().float().to(self.dev), fr.sin().float().to(self.dev)  # MI: fp32 tables (SG: bf16)
         cos, sin = torch.cat([cos, cos], -1), torch.cat([sin, sin], -1)
         widx_d = widx.to(self.dev)
         h = h[widx_d]

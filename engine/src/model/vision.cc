@@ -237,17 +237,6 @@ Vision::Vision(const Init& in) : s_(in.s), stage_rows_(in.stage_rows) {
   tiles_win_ = static_cast<int*>(own(size_t(kTileCap) * 16));
   out_ = static_cast<bf16*>(own(size_t(kMaxOut) * kOut * 2));
   stage_ = static_cast<bf16*>(own(size_t(stage_rows_) * kOut * 2));
-  {  // 1 / theta^(arange(0, 48, 2) / 48), fp32 — MuseGlimmerVisionRotaryEmbedding's buffer as torch computes it on the
-     // cpu (aarch64, torch 2.15: its pow differs from libm's powf in 1 of the 24 values, j = 10 — so the values, not
-     // the formula; engine/tests/test_vision.py checks them against the module's)
-    static const uint32_t kInv[kRopeSlots] = {
-        0x3f800000u, 0x3f2e6928u, 0x3eeda63cu, 0x3ea1e89bu, 0x3e5c9d35u, 0x3e164d7au,
-        0x3dcccccdu, 0x3d8b8754u, 0x3d3e1e95u, 0x3d0186e3u, 0x3cb07dc7u, 0x3c707bf6u,
-        0x3c23d70au, 0x3bdf3ee9u, 0x3b98187au, 0x3b4f3e38u, 0x3b0d3169u, 0x3ac0632eu,
-        0x3a83126fu, 0x3a3298bau, 0x39f35a5cu, 0x39a5cb60u, 0x3961e8a7u, 0x3919e8f2u};
-    inv_h_.resize(kRopeSlots);
-    std::memcpy(inv_h_.data(), kInv, sizeof(kInv));
-  }
   norm_ = static_cast<float*>(own(3 * 256 * 4));
   {
     std::vector<float> t(3 * 256);
@@ -255,11 +244,10 @@ Vision::Vision(const Init& in) : s_(in.s), stage_rows_(in.stage_rows) {
       for (int v = 0; v < 256; v++) t[c * 256 + v] = (float(v) - 127.5f) / 127.5f;
     set_norm(t.data());
   }
-  float* inv_d = static_cast<float*>(own(kRopeSlots * 4));
-  CUDA_CHECK(cudaMemcpy(inv_d, inv_h_.data(), kRopeSlots * 4, cudaMemcpyHostToDevice));
-  cos_ = static_cast<bf16*>(own(size_t(kRopeRows) * kRopeSlots * 2));
-  sin_ = static_cast<bf16*>(own(size_t(kRopeRows) * kRopeSlots * 2));
-  rope_table(inv_d, cos_, sin_, s_);
+  // the rope tables fp32 (Meta muse-inference's host tables: double angles, cos / sin rounded to fp32 once)
+  cos_ = static_cast<float*>(own(size_t(kRopeRows) * kRopeSlots * 4));
+  sin_ = static_cast<float*>(own(size_t(kRopeRows) * kRopeSlots * 4));
+  rope_table(cos_, sin_, s_);
   CUDA_CHECK(cudaStreamSynchronize(s_));
   const double G = 1073741824.0;
   qlog::ok("vision", "perception tower %d layers + adapter + projection · weights %.3f GiB · own buffers %.3f GiB (out, "

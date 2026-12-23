@@ -1,14 +1,15 @@
 // glue.cu — kernels/glue/glue.h (math and rounding points there). The row kernels are Ergo's boundary form (glue.cu:
 // one CTA a row, a fixed per-thread column set, the warp sums in warp order) at H 6656 = 416 threads × 16 columns; the
-// NVFP4 row gather is Qwen's PLE lookup arithmetic (hc.cu k_ple_lookup: (fp32(scale) · global) · e2m1, one rounding)
-// on SGLang's embedding layout; the soft cap is Inkling's (glue.cu k_softcap) with the logit scale before it.
+// NVFP4 row gather is Qwen's PLE lookup (hc.cu k_ple_lookup: one rounding of e2m1 times the block factor) with
+// muse-inference's factor e4m3 / gs on the checkpoint's embedding layout; the soft cap is Inkling's (glue.cu k_softcap)
+// on muse's bf16 head value.
 #include "kernels/glue/glue.h"
 
 #include <algorithm>
 #include <cmath>
 
 #include "core/log.h"
-#include "kernels/expert/fmt_nvfp4_a4.cuh"  // block_scale / e2m1x2: gemm_act_quant_nv4's (P4733)
+#include "kernels/expert/fmt_nvfp4_a4.cuh"  // block_scale(_div) / e2m1x2: gemm_act_quant_nv4's (P4733)
 #include "kernels/gemm/gemm_prim.cuh"
 #include "kernels/misc/p380_pdl.cuh"
 
@@ -126,11 +127,13 @@ __global__ void __launch_bounds__(NT) bnd_k(const bf16* a, long lda, const float
 // P4733: bnd_k's arithmetic, then x (as stored: bf16) to NVFP4 — thread t's 8 columns of half p (c = 3328·p + 8·t + j)
 // are k 0…7 (t even) or 8…15 (t odd) of the 16-column block 208·p + t/2: the pair's amax by one shuffle (fmaxf: exact,
 // any order), each thread its 4 code bytes (gemm_nv4.cuh q16's q0 / q1), the even one the scale byte. AB: bnd_k's ablit
-// edit first (ab_edit, the same function)
+// edit first (ab_edit, the same function). div: the weight's GemmLin::os_div (q16's: block_scale_div, +0 codes where
+// the scale is 0)
 template <bool PDL, bool AB>
 __global__ void __launch_bounds__(NT) bndq_k(const bf16* a, long lda, const float* w_post, bf16* h, long ldh,
-                                             const float* w_next, bf16* x, long ldx, float gs, float rgs, uint8_t* q,
-                                             long ldq, uint8_t* qs, long ldqs, const float* ab_v, float ab_s) {
+                                             const float* w_next, bf16* x, long ldx, float gs, float rgs, int div,
+                                             uint8_t* q, long ldq, uint8_t* qs, long ldqs, const float* ab_v,
+                                             float ab_s) {
   namespace F4 = expert::nvfp4a4;
   if constexpr (PDL) p380::enter();
   __shared__ float red[NWARP];
@@ -160,10 +163,11 @@ __global__ void __launch_bounds__(NT) bndq_k(const bf16* a, long lda, const floa
     for (int j = 0; j < 8; ++j) am = fmaxf(am, fabsf(y[8 * p + j]));
     am = fmaxf(am, __shfl_xor_sync(~0u, am, 1));
     float os;
-    const uint32_t sb = F4::block_scale(am, gs, rgs, os);
+    const uint32_t sb = div ? F4::block_scale_div(am, gs, os) : F4::block_scale(am, gs, rgs, os);
     uint32_t c = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) c |= F4::e2m1x2(y[8 * p + 2 * j], y[8 * p + 2 * j + 1], os) << (8 * j);
+    if (div && sb == 0) c = 0;
     const int blk = (HALF / 16) * p + (t >> 1);
     *reinterpret_cast<uint32_t*>(q + m * ldq + 8 * blk + 4 * (t & 1)) = c;
     if (!(t & 1)) qs[m * ldqs + blk] = uint8_t(sb);
@@ -210,7 +214,7 @@ __global__ void __launch_bounds__(NT) gather_k(const int* tok, EmbW w, bf16* e, 
   uint4 o0 = make_uint4(0u, 0u, 0u, 0u), o1 = o0;
   if (rr >= 0 && rr < w.nv) {
     const uint2 c = *reinterpret_cast<const uint2*>(w.codes + (long)rr * (H / 2) + 8 * t);
-    const float sc = __fmul_rn(e4m3_to_float(w.scales[(long)rr * (H / 16) + t]), *w.g);  // fl(fp32(scale) · g)
+    const float sc = __fdiv_rn(e4m3_to_float(w.scales[(long)rr * (H / 16) + t]), *w.g);  // c = fl(e4m3 / gs)
     const uint32_t cw[2] = {c.x, c.y};
     const float mag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};  // e2m1 magnitudes (code bits 0–2; bit 3 the sign)
     float f[16];
@@ -237,8 +241,9 @@ __global__ void normw_k(const bf16* w, int n, float add, float* out) {
 __global__ void softcap_k(float* z, long long total, int n, int col0, int vreal) {
   for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < total; i += (long long)gridDim.x * blockDim.x) {
     const int j = int(i % n);
-    z[i] = col0 + j >= vreal ? -INFINITY
-                             : __fmul_rn(kGlueLogitCap, tanhf(__fdiv_rn(__fmul_rn(z[i], kGlueLogitMult), kGlueLogitCap)));
+    z[i] = col0 + j >= vreal
+               ? -INFINITY
+               : __fmul_rn(tanhf(__fdiv_rn(__fmul_rn(gk::bf16r(z[i]), kGlueLogitMult), kGlueLogitCap)), kGlueLogitCap);
   }
 }
 
@@ -282,16 +287,16 @@ void post_add_norm(const bf16* a, long lda, const float* w_post, bf16* h, long l
 }
 
 void post_add_norm_q(const bf16* a, long lda, const float* w_post, bf16* h, long ldh, const float* w_next, bf16* x,
-                     long ldx, float gs, float rgs, uint8_t* q, long ldq, uint8_t* qs, long ldqs, int M, bool dec,
-                     cudaStream_t s, const float* ab_v, float ab_s) {
+                     long ldx, float gs, float rgs, int div, uint8_t* q, long ldq, uint8_t* qs, long ldqs, int M,
+                     bool dec, cudaStream_t s, const float* ab_v, float ab_s) {
   if (M <= 0) return;
   if (ldq % 4 || ldq < H / 2 || ldqs < H / 16) qlog::fail("glue", "post_add_norm_q: ldq %ld, ldqs %ld", ldq, ldqs);
   if (ab_v)
-    row_launch(bndq_k<true, true>, bndq_k<false, true>, M, dec, s, a, lda, w_post, h, ldh, w_next, x, ldx, gs, rgs, q,
-               ldq, qs, ldqs, ab_v, ab_s);
+    row_launch(bndq_k<true, true>, bndq_k<false, true>, M, dec, s, a, lda, w_post, h, ldh, w_next, x, ldx, gs, rgs, div,
+               q, ldq, qs, ldqs, ab_v, ab_s);
   else
-    row_launch(bndq_k<true, false>, bndq_k<false, false>, M, dec, s, a, lda, w_post, h, ldh, w_next, x, ldx, gs, rgs, q,
-               ldq, qs, ldqs, ab_v, ab_s);
+    row_launch(bndq_k<true, false>, bndq_k<false, false>, M, dec, s, a, lda, w_post, h, ldh, w_next, x, ldx, gs, rgs,
+               div, q, ldq, qs, ldqs, ab_v, ab_s);
 }
 
 void rms_norm(const bf16* h, long ldh, const float* w, bf16* x, long ldx, int M, bool dec, cudaStream_t s) {

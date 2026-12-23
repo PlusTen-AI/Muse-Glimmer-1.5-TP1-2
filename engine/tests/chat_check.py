@@ -6,13 +6,14 @@
      chat.normalize_tools, Chat.template_kwargs / render / encode_chat) against the checkpoint's chat_template.jinja run
      by transformers' apply_chat_template (its own environment, the tokenizer's special tokens) and encoded by
      tokenizer.json with its added tokens — the same ids (thinking off: + " to=user<|message|>", the server's form;
-     with tools offered the generation prompt alone, Rendered.no_think);
+     with tools offered the official low form: low's prompt, the bare generation prompt — boss 12-23);
      the same ids with server.plain_specials false; the effort lines; the marker / media token ids; a next turn that
      sends the reply back holds the first prompt + the reply token for token (REUSE_SHORT 0).
   B. parser: replies (reasoning + answer, calls, parallel calls, a header inside an unclosed body, commentary, unframed
-     text, cut-off calls, echoed markup, several reasoning messages, the off form) fed whole and in random pieces:
-     the same events every way, and the same reasoning / content / calls as vLLM's Glimmer profile (its pure
-     functions, ported below as the oracle) on the decoded text.
+     text, cut-off calls, echoed markup, several reasoning messages, the off form, arguments typed by their schema)
+     fed whole and in random pieces: the same events every way, and the same reasoning / content / calls as the oracle
+     on the decoded text — vLLM's Glimmer profile's message split (its pure functions, ported below) with
+     muse-inference's visible rule (commentary shown, visible messages joined by "\n\n") and its schema typing.
   C. tool_choice forcing (FORCE_TOOL_CHOICE) and the scheduler's header mode: each forced opening once, as a token
      prefix, in the template's rendering of that call; required's openings (one a tool), the switch off → nothing;
      then the server's path without a GPU — server/app.py (fastapi stand-ins), the common scheduler with this Chat's
@@ -20,7 +21,9 @@
      server forces, this Parser: thinking budgets 0 / 1 / 64, named and required with thinking on and off (the
      model's own pick; an answer → the first tool), parallel_tool_calls false (one call, the reply ended at its
      <|eom|>), auto with thinking off (the call's header kept, a later reasoning header → the answer's), streamed, the
-     switch off.
+     switch off; tool_choice none (the tools not rendered, the reply parsed without them).
+  D. the system prompt's date by the node's local time (serve.model.toml server.host_tz, control.posix_tz) and the
+     picture resize (PIL LANCZOS, uint8).
 Runs from the tree or an export (proto/ of both server dirs; C: the common tools/ and engine/tests/ too)."""
 import argparse
 import json
@@ -54,6 +57,15 @@ STRICT = {"type": "function", "function": {"name": "lookup", "description": "Loo
                                            "parameters": {"type": "object", "properties": {"key": {"type": "string"}},
                                                           "additionalProperties": False}}}
 TOOLS = [WEATHER, SHELL, STRICT]
+TYPED = {"type": "function", "function": {"name": "typed", "parameters": {
+    "type": "object", "$defs": {"S": {"type": "string"}},
+    "properties": {"s": {"type": "string"}, "q": {"type": "string"}, "n": {"type": "integer"},
+                   "bad": {"type": "integer"}, "b": {"type": "boolean"}, "f": {"type": "number"},
+                   "e": {"enum": ["1", "2"]},
+                   "u": {"anyOf": [{"type": "integer"}, {"type": "string", "enum": ["auto"]}]},
+                   "u2": {"anyOf": [{"type": "integer"}, {"type": "string", "enum": ["auto"]}]},
+                   "z": {"type": ["string", "null"]}, "zn": {"type": ["integer", "null"]}, "o": {"type": "object"},
+                   "r": {"$ref": "#/$defs/S"}, "m": {"type": "string", "maxLength": 2}, "nan": {"type": "number"}}}}}
 CALL = {"id": "call_1", "type": "function", "function": {"name": "get_weather",
                                                           "arguments": json.dumps({"city": "Paris", "days": 3})}}
 KW = {"chat_template_kwargs": {"current_date": DATE}}
@@ -126,9 +138,10 @@ def server_render(c, body, plain=None):
 def hf_ids(tk, msgs, tl, thinking, level, kw):
     """transformers' render of the same normalized conversation (+ the off header) → ids of the full tokenizer"""
     extra = {k: v for k, v in kw.items() if k in M.KWARGS}
+    eff = level if thinking else M.OFF_TOOLS_LEVEL if tl else M.EFFORT_DEFAULT  # (off with tools: muse's low)
     text = tk.apply_chat_template(json.loads(json.dumps(list(msgs))), tools=tl, add_generation_prompt=True,
-                                  tokenize=False, reasoning_effort=level if thinking else M.EFFORT_DEFAULT, **extra)
-    if not thinking and not tl:  # (with tools: the generation prompt alone — Rendered.no_think)
+                                  tokenize=False, reasoning_effort=eff, **extra)
+    if not thinking and not tl:  # (with tools: low's form, nothing appended)
         text += M.OFF_HEADER
     return tk(text, add_special_tokens=False)["input_ids"], text
 
@@ -159,8 +172,8 @@ def part_a(c, tk):
     rt = server_render(c, CHATS["off tools"])[0]
     say(rd.text.endswith("<|start|>assistant to=user<|message|>") and not rd.reasoning and not rd.no_think and
         ids[-3:] == c.encode_text(" to=user") + [c.message] and ids[-5:-3] == [c.start, c.think_open[1]] and
-        rt.text.endswith("<|start|>assistant") and rt.reasoning and rt.no_think and
-        not server_render(c, CHATS["tools"])[0].no_think, "off form",
+        rt.text.endswith("<|start|>assistant") and rt.reasoning and not rt.no_think and
+        "Reasoning strength: 8." in rt.text and not server_render(c, CHATS["tools"])[0].no_think, "off form",
         f"{rd.text[-40:]!r} · with tools {rt.text[-20:]!r} (no_think {rt.no_think})")
     # ids the server relies on
     a = c.seg.added
@@ -213,15 +226,11 @@ def part_reuse(c):
 
 # ---- B. parser ---------------------------------------------------------------------------------------------------
 # vLLM PR #75696 @ 9a768a06 vllm/tool_parsers/muse_tool_parser.py (the Glimmer profile of muse_glimmer_tool_parser.py:
-# reasoning recipients ("self",), content (None, "user"), non-tool ("self", "user"), no schema typing) — its pure
-# functions on the decoded text, the oracle; reasoning messages joined by "\n" as its reasoning parser's
-# non-streaming extract_reasoning
+# reasoning recipients ("self",), content (None, "user")) — its message split on the decoded text, the oracle;
+# reasoning messages joined by "\n" as its reasoning parser's non-streaming extract_reasoning; each tool message's
+# calls by muse-inference's atem parser (the official one, 12-23)
 _MSG_HEADER_RE = re.compile(r"(?:<\|start\|>\s*assistant)?[^\S\n]*(?:to=(?P<rcpt>[A-Za-z0-9_.\-]+))?<\|message\|>")
 _MSG_END_RE = re.compile(r"<\|eom\|>|<\|eot\|>")
-_INVOKE_RE = re.compile(r"(<atem:invoke\b.*?</atem:invoke>)", re.DOTALL)
-_NAME_RE = re.compile(r'<atem:invoke\b[^<>]*?\bname="([^"]+)"')
-_PARAM_RE = re.compile(r'<atem:parameter\b[^<>]*?\bname="(?P<key>[^"]+)"[^<>]*?>(?P<value>.*?)</atem:parameter>',
-                       re.DOTALL)
 
 
 def _iter_messages(text):
@@ -247,14 +256,7 @@ def _iter_messages(text):
         pos = next_pos
 
 
-def _dv(raw):
-    try:
-        return json.loads(raw)
-    except (json.JSONDecodeError, ValueError):
-        return raw
-
-
-def oracle(text, names, tools=True):
+def oracle(text, names, tools=True, schemas=None):
     for eos in ("<|eot|>", "<|end_of_text|>"):  # (vLLM's output text stops before the end token)
         if text.endswith(eos):
             text = text[:-len(eos)]
@@ -263,19 +265,17 @@ def oracle(text, names, tools=True):
     for rc, body, _ in msgs:
         if rc == "self":
             reasoning.append(body)
-        elif rc in (None, "user"):
+        elif rc in (None, "user", "commentary"):  # (muse-inference: commentary shown)
             content.append(body)
     if not msgs and text:
         content.append(text)
-    if tools:
-        bodies = [b for rc, b, _ in msgs if rc is not None and rc not in ("self", "user")]
-        for inv in _INVOKE_RE.findall("\n".join(bodies)):
-            m = _NAME_RE.search(inv)
-            if m:
-                calls.append((M.normalize_name(m.group(1), names),
-                              json.dumps({p.group("key"): _dv(p.group("value")) for p in _PARAM_RE.finditer(inv)},
-                                         ensure_ascii=False)))
-    return "\n".join(reasoning), "".join(content), calls
+    if tools:  # each tool message's body by muse-inference's atem parser (chat_model.parse_tool_body, its port)
+        for rc, body, _ in msgs:
+            if rc is not None and rc not in ("self", "user", "commentary"):
+                st, cs, _ = M.parse_tool_body(body, names, schemas)
+                calls += [(n, json.dumps(a, ensure_ascii=False)) for n, _, a in cs if st == "ok" and n is not None]
+    # muse-inference: the visible messages joined by "\n\n", a blank one skipped (each body as written here)
+    return "\n".join(reasoning), "\n\n".join(b for b in content if b.strip()), calls
 
 
 def run_parser(c, ids, thinking, tools, pieces=None, **kw):
@@ -317,7 +317,18 @@ REPLIES = [  # (name, reply text, thinking, tools, expected (reasoning, content,
     ("commentary", " to=self<|message|>Plan.<|eom|><|start|>assistant to=commentary<|message|>Looking it up.<|eom|>"
      "<|start|>assistant to=lookup<|message|><atem:function_calls>\n<atem:invoke name=\"lookup\">\n"
      "<atem:parameter name=\"key\">a b</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>", True, TOOLS,
-     ("Plan.", "", [("lookup", '{"key": "a b"}')])),
+     ("Plan.", "Looking it up.", [("lookup", '{"key": "a b"}')])),  # (12-21: shown, muse-inference; was dropped)
+    ("commentary + answer", " to=self<|message|>P<|eom|><|start|>assistant to=commentary<|message|>One.<|eom|>"
+     "<|start|>assistant to=commentary<|message|> \n<|eom|><|start|>assistant to=user<|message|>Two.<|eot|>", True,
+     TOOLS, ("P", "One.\n\nTwo.", [])),
+    ("typed", " to=typed<|message|><atem:function_calls>\n<atem:invoke name=\"typed\">\n"
+     + "".join(f'<atem:parameter name="{k}">{v}</atem:parameter>\n' for k, v in (
+         ("s", "42"), ("q", '"x"'), ("n", "42"), ("bad", "abc"), ("b", " True "), ("f", "1.50"), ("e", "1"),
+         ("u", "42"), ("u2", "auto"), ("z", "null"), ("zn", "null"), ("o", '{"a": 1}'), ("r", "true"), ("m", "123"),
+         ("nan", "NaN"), ("x", "7"))) + "</atem:invoke>\n</atem:function_calls><|eot|>", True, TOOLS + [TYPED],
+     ("", "", [("typed", json.dumps({"s": "42", "q": '"x"', "n": 42, "bad": "abc", "b": True, "f": 1.5, "e": "1",
+                                     "u": 42, "u2": "auto", "z": None, "zn": None, "o": {"a": 1}, "r": "true",
+                                     "m": 123, "nan": "NaN", "x": 7}))])),
     ("values", " to=run_shell<|message|><atem:function_calls>\n<atem:invoke name=\"run_shell\">\n"
      "<atem:parameter name=\"cmd\">ls -la</atem:parameter>\n<atem:parameter name=\"all\">true</atem:parameter>\n"
      "<atem:parameter name=\"o\">{\"a\": [1, 2]}</atem:parameter>\n<atem:parameter name=\"n\">null</atem:parameter>\n"
@@ -343,17 +354,18 @@ REPLIES = [  # (name, reply text, thinking, tools, expected (reasoning, content,
 
 def part_b(c):
     print("B. parser")
-    names = {t["function"]["name"] for t in TOOLS}
     rng = random.Random(7)
     for name, text, thinking, tools, exp in REPLIES:
+        names = {t["function"]["name"] for t in tools or ()}
+        schemas = {t["function"]["name"]: M.ToolArgs(t["function"].get("parameters") or {}) for t in tools or ()}
         ids = reply_ids(c, text)
         whole = run_parser(c, ids, thinking, tools)
         same = all(run_parser(c, ids, thinking, tools, random.Random(rng.random()))[:3] == whole[:3] for _ in range(20))
-        o = oracle(text if not thinking else text, names, tools is not None)
+        o = oracle(text if not thinking else text, names, tools is not None, schemas)
         if not thinking:  # the off form: the prompt's answer header precedes the reply
-            o = oracle(M.OFF_HEADER + text, names, tools is not None)
+            o = oracle(M.OFF_HEADER + text, names, tools is not None, schemas)
         leak = any(s in v for k, v in whole[4] if k in ("reasoning", "content")
-                   for s in ("<|", "to=user", "to=self", "to=get", "to=run", "to=look", "to=comm"))
+                   for s in ("<|", "to=user", "to=self", "to=get", "to=run", "to=look", "to=comm", "to=typ"))
         if name in ("answer", "cut reasoning"):  # (the reasoning itself says "to=")
             leak = any("<|" in v for k, v in whole[4] if k in ("reasoning", "content"))
         ok = whole[:3] == o and (exp is None or whole[:3] == exp) and same and not leak
@@ -576,18 +588,32 @@ def part_c(c):
          {"calls": [call("run_shell")], "finish": "tool_calls"}),
         ("auto", "two", {"tools": TOOLS}, False,
          {"calls": [call("run_shell"), call("lookup")], "finish": "tool_calls"}),
-        # (thinking off with tools: the call's header is the model's; its later reasoning header → the answer's)
-        ("auto, thinking off (a call, then a reasoning header → the answer's)", "callthink", dict(off, tools=TOOLS),
-         False, {"reasoning": None, "content": ANSWER_TEXT, "calls": [call("lookup")], "finish": "tool_calls"}),
-        ("auto, thinking off (a reasoning header → the answer's)", "think", dict(off, tools=TOOLS), False,
-         {"reasoning": None, "content": ANSWER_TEXT, "calls": [], "finish": "stop"}),
+        # (thinking off with tools: the official low form, boss 12-23 — the reply's reasoning stays as at low)
+        ("auto, thinking off (low form: a call, then reasoning)", "callthink", dict(off, tools=TOOLS),
+         False, {"reasoning": REASONING, "content": ANSWER_TEXT, "calls": [call("lookup")], "finish": "tool_calls"}),
+        ("auto, thinking off (low form: reasoning kept)", "think", dict(off, tools=TOOLS), False,
+         {"reasoning": REASONING, "content": ANSWER_TEXT, "calls": [], "finish": "stop"}),
         ("named, thinking on, streamed", "think", {"tools": TOOLS, "tool_choice": named("get_weather")}, True,
          {"reasoning": REASONING, "calls": [call("get_weather")], "finish": "stop"}),
         ("required, thinking off, streamed", "answer", dict(off, tools=TOOLS, tool_choice="required"), True,
          {"reasoning": None, "content": "", "calls": [call("get_weather")], "finish": "tool_calls"}),
+        # tool_choice none (Chat.none_drops_tools, muse-inference): no tools offered — a tool body the reply writes is
+        # text; thinking off: the tool-less off form (the reply starts in the answer's body)
+        ("none, thinking on (a tool body is text)", "lookup", {"tools": TOOLS, "tool_choice": "none"}, False,
+         {"reasoning": REASONING, "content": atem("lookup", ARGS["lookup"]), "calls": [], "finish": "stop"}),
+        ("none, thinking off", "answer", dict(off, tools=TOOLS, tool_choice="none"), False,
+         {"reasoning": None, "content": ANSWER_TEXT, "calls": [], "finish": "stop"}),
     ]
 
+    async def tokenize(**kw):
+        return (await app.routes["/tokenize"](Req(dict(KW, messages=[{"role": "user", "content": "Go."}], **kw))))[
+            "tokens"]
+
     async def main():
+        tk.update({k: await tokenize(**kw) for k, kw in (
+            ("plain", {}), ("none", {"tools": TOOLS, "tool_choice": "none"}), ("auto", {"tools": TOOLS}),
+            ("off plain", off), ("off none", dict(off, tools=TOOLS, tool_choice="none")),
+            ("off auto", dict(off, tools=TOOLS)))})
         out = [await ask(plan, stream, **kw) for _, plan, kw, stream, _ in cases]
         M.FORCE_TOOL_CHOICE = False  # the switch off: required decoded natively (the model's own answer)
         try:
@@ -595,6 +621,7 @@ def part_c(c):
         finally:
             M.FORCE_TOOL_CHOICE = True
         return out
+    tk = {}
     try:
         res = asyncio.run(main())
     finally:
@@ -607,10 +634,54 @@ def part_c(c):
         say(not bad and not eng.contract, f"http {name}",
             " · ".join(f"{k} {str(v)[:48]!r}" for k, v in got.items() if k != "reasoning") +
             ("" if not bad else f" · want {want}"))
+    ou = c.encode_text(" to=user") + [c.message]
+    say(tk["none"] == tk["plain"] != tk["auto"] and tk["off none"] == tk["off plain"] != tk["off auto"] and
+        tk["off none"][-3:] == ou and tk["off auto"][-3:] != ou, "tool_choice none renders no tools",
+        f"/tokenize: none {len(tk['none'])} ids = no tools {len(tk['plain'])} (auto {len(tk['auto'])}); thinking off: "
+        f"the tool-less off form ({len(tk['off none'])} ids, ends with ' to=user<|message|>')")
     one, aut = res[9], res[10]
     say(one["out"] < aut["out"], "one call stops", f"required + parallel false ended at the call's <|eom|>: "
                                                    f"{one['out']} tokens · auto + parallel false (the parser's one "
                                                    f"call): {aut['out']}")
+
+
+# ---- D. the date's time zone, the picture resize -----------------------------------------------------------------
+def part_d(c):
+    print("D. date by the node's local time · picture resize")
+    import time
+    import tomllib
+    from datetime import datetime, timedelta, timezone
+    with open(os.path.join(ROOT, "serve.model.toml"), "rb") as f:
+        on = tomllib.load(f).get("server", {}).get("host_tz")
+    base = os.path.join(os.path.dirname(os.path.dirname(ROOT)), "common", "serve.toml")  # (tree layout)
+    if os.path.exists(base):
+        with open(base, "rb") as f:
+            on = on is True and tomllib.load(f)["server"]["host_tz"] is False
+    import settings
+    pz = {z: settings.posix_tz(z) for z in ("KST+0900", "UTC+0000", "EST-0500", "+0530+0530")}
+    old = os.environ.get("TZ")
+    os.environ["TZ"] = pz["KST+0900"]
+    time.tzset()
+    try:  # the template's strftime_now under the container's TZ (as control.py sets it): the KST date
+        rd = c.render(chat.normalize_messages([{"role": "user", "content": "Hi"}]), None, True, M.EFFORT_DEFAULT, {})
+        want = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
+    finally:
+        if old is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old
+        time.tzset()
+    say(on and pz == {"KST+0900": "KST-9", "UTC+0000": "UTC0", "EST-0500": "EST5", "+0530+0530": "<+0530>-5:30"} and
+        f"Current date: {want}." in rd.text, "host time zone",
+        f"server.host_tz on (common default off) · {pz} · TZ KST-9 → 'Current date: {want}.'")
+    import numpy as np
+    from PIL import Image
+    img = np.random.default_rng(3).integers(0, 256, (333, 517, 3), dtype=np.uint8)
+    got, grid = media.image_patches(img)
+    h, w = media.image_size(333, 517)
+    ref = np.asarray(Image.fromarray(img, "RGB").resize((w, h), Image.Resampling.LANCZOS))
+    say(np.array_equal(got, media.patchify(np.repeat(ref[None], 2, 0))), "picture resize LANCZOS",
+        f"333×517 → {h}×{w}, uint8 PIL LANCZOS (muse-inference / processor resample 1), grid {grid}")
 
 
 def main():
@@ -624,6 +695,7 @@ def main():
     part_reuse(c)
     part_b(c)
     part_c(c)
+    part_d(c)
     n = len(checks)
     print(f"{sum(checks)}/{n} passed")
     return 0 if all(checks) else 1

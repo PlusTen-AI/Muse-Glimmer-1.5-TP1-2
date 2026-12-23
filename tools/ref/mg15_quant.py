@@ -1,21 +1,29 @@
-"""mg15_quant.py — checkpoint access and the official quantized arithmetic shared by the Muse Glimmer 1.5 references
+"""mg15_quant.py — checkpoint access and the quantized arithmetic shared by the Muse Glimmer 1.5 references
 (tools/ref/mg15_ref.py: the text model and the DFlash-2 drafter; tools/ref/mg15_vision_ref.py: the vision tower). Torch
 only (the image has no transformers). docs/model.md "Precision" is the table these follow.
 
-Forms (each the official serving package's arithmetic — modelopt MIXED_PRECISION as SGLang PR #59492 @871b8b40 loads it,
-SG = python/sglang/srt/; the verified Python forms of GLM-5.3-Flash's tools/ref/glm53f_load.py, which the common
-library's NVFP4 W4A4 quantizer matches, kernels/expert/fmt_nvfp4_a4.cuh):
-  · NVFP4 weights: codes U8 [N, K/2] (element 2j the low nibble of byte j; e2m1 = sign bit 3, magnitude 0 … 7 of
-    {0, .5, 1, 1.5, 2, 3, 4, 6}), e4m3 block scales [N, K/16], F32 global weight_scale_2 g: w = e2m1 · e4m3 · g.
-    nvfp4_w() returns e2m1 · e4m3 exactly in bf16 (≤ 5 significant bits); g goes into the linear's epilogue.
-  · W4A16 (label W4A16_NVFP4: attention q/k/v/gate/o, lm_head, the drafter, vision fc1): y = bf16(g · Σ x·(e2m1·e4m3)),
-    bf16 activations, fp32 sums of exact products (lin_a16)
-  · W4A4 (label NVFP4: the FFN gate/up/down, static input_scale): x → NVFP4 with G = fp32(1 / input_scale) (SG
-    modelopt_quant.py:2147-2152: input_scale_inv; gate‖up share max(input_scale) and max(weight_scale_2)),
-    per row and 16-k block s = e4m3_rn(min(G · (amax · fp32(1/6)), 448)), os = s ≠ 0 ? 1 / (s · (1 / G)) : 0,
-    q = e2m1_rn(clamp(x · os, ±6)) (nvfp4_act); y = bf16(α · Σ (q·s)·(e2m1·e4m3)), α = input_scale · weight_scale_2
-    (SG :2147-2149 alpha; lin_a4)
-  · NVFP4 embedding (W4A16_NVFP4 gather, SG modelopt_quant.py:831-855): row = bf16(e2m1 · fp32(e4m3 · g))
+The text model's forms are Meta muse-inference's SM120 NVFP4 path (boss 12-21 night; muse-inference @57869f06 — MU = its
+ExecuTorch example examples/models/muse-glimmer @3c0b0e2a, CB = executorch backends/cuda @3c0b0e2a), written from its
+kernels and torch references (CB nvfp4_tensor.py, triton/kernels/nvfp4_quantized_gemm.py, nvfp4_gated_gemm.py,
+nvfp4_mxfp8.py, nvfp4_kv.py):
+  · global scales (muse_scale; MU loaders/convert_hf_checkpoint.py:433-485): a group = the linears sharing one
+    weight_scale_2 ws2; amax = bf16(fl(ws2 · 2688)) (ws2 within 8 fp32 ulps of fl(amax / 2688), else an error), gs =
+    fl(fl(1 / amax) · 2688), pts = fl(amax / 2688). The DFlash-2 drafter keeps pts = ws2 and no gs.
+  · W4A16 16-bit decode (nvfp4_w16; CB nvfp4_quantized_gemm.py:334-385, CudaNVFP4Tensor.dequantize): c = fl(e4m3 / gs)
+    (the target) | fl(e4m3 · ws2) (the drafter), w = bf16(fl(e2m1 · c)); bf16 activations, fp32 sums, NOT scaled after
+  · MXFP8 (mx8_act / mx8_w; CB triton/kernels/nvfp4_mxfp8.py, nvfp4_tensor.py:181-224): activations per row and 32-k
+    group e = ceil_log2(fl(amax / 448)) in [−126, 127] (0 / subnormal → −126), q = e4m3_rn(fl(fl(x · 2^(1−e)) · 0.5));
+    weights per 32-k group (two 16-blocks) c_b = fl(e4m3_b / gs), e = ceil_log2(fl(fl(max|c| · 6) / 448)), v =
+    bf16(fl(e2m1 · c_b)), w8 = e4m3_rn(fl(fl(v · 2^(1−e)) · 0.5)); y = bf16(Σ q·2^e_x · w8·2^e_w) (fp32), no scaling
+  · W4A4 activation (nvfp4_act; CB nvfp4_quantized_gemm.py:197-232, 411-466): gs_a = fl(1 / input_scale); per 16-block
+    bs = e4m3_rn(min(fl(fl(amax · fp32(1/6)) · gs_a), 448)), os = bs ≠ 0 ? fl(gs_a / bs) : 0, code = e2m1_rn(fl(x · os))
+    (+0 where bs = 0); the GEMM out = fl(Σ (code·bs)·(e2m1·e4m3) · α), α = fl(fl(1 / gs_a) · pts) (:765-777)
+  · NVFP4 KV (nvfp4_kv; CB triton/kernels/nvfp4_kv.py:1-60, 320-345): per head row and 16-block s = e4m3_rn(min(max(
+    fl(bmax · fp32(1/6)), 0), 448)) (unit global scale), r = s > 0 ? fl(1 / s) : 0, code = e2m1_rn(fl(x · r)) (+0 where
+    s = 0); read back e2m1 · s exactly in bf16
+  · NVFP4 embedding (nvfp4_embed_rows; CB nvfp4_quantized_gemm.py:1509-1538 with DIV_PTS): bf16(fl(e2m1 · fl(e4m3 / gs)))
+The vision tower keeps the checkpoint's forms (an exception: muse's CUDA build reads its own mmproj GGUF there):
+  · NVFP4 weights for vision fc1: nvfp4_w() returns e2m1 · e4m3 exactly in bf16 (≤ 5 significant bits); g in the epilogue
   · MXFP8 weights (vision): e4m3 [N, K] · 2^(e8m0 − 127) per 32 along K (exact in bf16); activations: mxfp8_act
 Ckpt reads with pread into fresh memory and drops the file pages after (Mistral 5 Nano's m5n_ref.py form: on GB10 the
 GPU takes system memory and cached shard pages starve it). MG15_REF_DEV=cpu runs everything on the CPU (Mac smoke)."""
@@ -119,20 +127,23 @@ def e2m1_codes(q):
     return (m[:, 0::2] | (m[:, 1::2] << 4)).contiguous()
 
 
-def nvfp4_act(x, G):
-    """NVFP4 activation with global scale G (fp32 0-d tensor or float, = fp32(1 / input_scale)):
-    s = e4m3_rn(min(G · (amax · fp32(1/6)), 448)), os = s ≠ 0 ? 1 / (s · (1 / G)) : 0, q = e2m1_rn(clamp(x · os, ±6)).
-    → (v [T, K] fp32 = q · s (exact; the true value is q · s / G — 1/G goes into α), codes u8 [T, K/2], scale bytes u8
-    [T, K/16] (e4m3 bit patterns))"""
+def nvfp4_act(x, isc):
+    """muse's NVFP4 activation with the static input_scale isc (CB nvfp4_quantized_gemm.py:438-441 gs = div_rn(1, isc),
+    :222-232 _block_scale_values, nvfp4_tensor.py:153-178 the torch twin): per row and 16-k block
+    bs = e4m3_rn(min(fl(fl(amax · fp32(1/6)) · gs), 448)), os = bs ≠ 0 ? fl(gs / bs) : 0, code = e2m1_rn(fl(x · os)),
+    +0 codes where bs = 0. → (v [T, K] fp32 = code · bs (exact; the true value is v / gs — 1 / gs goes into α), codes u8
+    [T, K/2], scale bytes u8 [T, K/16] (e4m3 bit patterns), gs (0-d fp32))"""
     t, k = x.shape
-    G = torch.as_tensor(G, dtype=F32, device=x.device)
+    gs = torch.ones((), dtype=F32, device=x.device) / torch.as_tensor(isc, dtype=F32, device=x.device)
     xb = x.float().view(t, k // 16, 16)
-    amax = xb.abs().amax(-1, keepdim=True)
-    s8 = (G * (amax * INV6)).clamp(max=448.0).to(torch.float8_e4m3fn)
+    amax = torch.where(xb.isnan(), 0.0, xb).abs().amax(-1, keepdim=True)
+    s8 = ((amax * INV6) * gs).clamp(0.0, 448.0).to(torch.float8_e4m3fn)
     s = s8.float()
-    os_ = torch.where(s != 0, 1.0 / (s * (1.0 / G)), torch.zeros_like(s))
+    nz = s != 0
+    os_ = torch.where(nz, gs / torch.where(nz, s, torch.ones_like(s)), torch.zeros_like(s))
     q = e2m1_rn((xb * os_).clamp(-6.0, 6.0))
-    return (q * s).view(t, k), e2m1_codes(q.view(t, k)), s8.view(torch.uint8).view(t, k // 16)
+    q = torch.where(nz, q, torch.zeros_like(q))       # (+0, not −0: the kernels' masked zero)
+    return (q * s).view(t, k), e2m1_codes(q.view(t, k)), s8.view(torch.uint8).view(t, k // 16), gs
 
 
 def fp4_values(codes, n, k):
@@ -151,32 +162,114 @@ def nvfp4_w(codes, scales):
     return out
 
 
-def nvfp4_embed_rows(codes_rows, scale_rows, g):
-    """the official NVFP4 embedding gather (SG modelopt_quant.py:831-855) of the given rows: bf16(e2m1 · fp32(e4m3 · g))"""
+def nvfp4_embed_rows(codes_rows, scale_rows, gs):
+    """muse's NVFP4 embedding gather (CB nvfp4_quantized_gemm.py:1509-1538 _embedding with DIV_PTS) of the given rows:
+    bf16(fl(e2m1 · fl(e4m3 / gs))) — gs the embedding's global scale (muse_scale)"""
     n, k2 = codes_rows.shape
     k = 2 * k2
     s = (scale_rows.view(torch.float8_e4m3fn) if scale_rows.dtype == torch.uint8 else scale_rows).float()
-    eff = s * torch.tensor(g, dtype=F32, device=s.device)
-    return (fp4_values(codes_rows, n, k).view(n, k // 16, 16) * eff.unsqueeze(-1)).view(n, k).to(BF)
+    c = s / torch.tensor(gs, dtype=F32, device=s.device)
+    return (fp4_values(codes_rows, n, k).view(n, k // 16, 16) * c.unsqueeze(-1)).view(n, k).to(BF)
 
 
-CHUNK = 8192  # output rows a matmul at a time (fp32 copies of the weights stay ≤ 8192 × K × 4 B)
+NUM = 2688.0  # NVFP4_GLOBAL_SCALE_NUMERATOR (6 · 448)
 
 
-def lin_a16(x, wcs, g, out=BF):
-    """W4A16 NVFP4 (and plain bf16 with g = 1): y = g · Σ x·w in fp32 (exact products), rounded once to `out`"""
-    xf = x.float()
-    g = torch.tensor(g, dtype=F32, device=x.device)
-    ys = [(xf @ wcs[i:i + CHUNK].float().t()) * g for i in range(0, wcs.shape[0], CHUNK)]
-    y = torch.cat(ys, -1) if len(ys) > 1 else ys[0]
-    return y if out == F32 else y.to(out)
+def muse_scale(ws2):
+    """muse's global scales of an NVFP4 group from its weight_scale_2 (MU loaders/convert_hf_checkpoint.py:433-452
+    _nvfp4_amax, :323-327 nvfp4_global_scale, :474-483 — the same torch ops on the CPU) → (gs, pts, ulps): gs / pts as
+    Python floats (exact fp32 values), ulps = fl(amax / 2688) − ws2 in fp32 ulps (|ulps| > 8: ValueError)"""
+    w = torch.tensor(ws2, dtype=F32)
+    amax = (w.reshape(()) * NUM).bfloat16()
+    if amax.float() < 1e-12:
+        raise ValueError(f"weight_scale_2 {ws2!r} is below 1e-12 / 2688")
+    restored = amax.float() / NUM
+    ulps = int(restored.view(torch.int32).long() - w.reshape(()).view(torch.int32).long())
+    if abs(ulps) > 8:
+        raise ValueError(f"weight_scale_2 {ws2!r} is not a BF16 amax / 2688 ({ulps} ulps)")
+    gs = torch.reciprocal(amax.float().clamp(min=1e-12)) * NUM
+    pts = amax.float() / NUM
+    return float(gs.item()), float(pts.item()), ulps
 
 
-def lin_a4(v, wcs, alpha):
-    """W4A4 NVFP4: v = nvfp4_act(x, G)[0] (q · s), wcs = nvfp4_w(...); y = bf16(α · Σ v·w), fp32 sums"""
-    al = torch.tensor(alpha, dtype=F32, device=v.device)
-    ys = [(v @ wcs[i:i + CHUNK].float().t()) * al for i in range(0, wcs.shape[0], CHUNK)]
-    return (torch.cat(ys, -1) if len(ys) > 1 else ys[0]).to(BF)
+def nvfp4_w16(codes, scales, scale, div):
+    """muse's 16-bit NVFP4 weight decode (CB nvfp4_quantized_gemm.py:334-385 _block_factor / _decode_pair,
+    nvfp4_tensor.py:431-445 dequantize): c = fl(e4m3 / scale) (div: the target's global scale gs) or fl(e4m3 · scale)
+    (the drafter's weight_scale_2), w = bf16(fl(e2m1 · c)) → bf16 [N, K]"""
+    n, k2 = codes.shape
+    k = 2 * k2
+    s = (scales.view(torch.float8_e4m3fn) if scales.dtype == torch.uint8 else scales).float()
+    sc = torch.tensor(scale, dtype=F32, device=s.device)
+    c = s / sc if div else s * sc
+    return (fp4_values(codes, n, k).view(n, k // 16, 16) * c.view(n, k // 16, 1)).view(n, k).to(BF)
+
+
+def ceil_log2(r):
+    """CB nvfp4_mxfp8.py:79-87 _ceil_log2: ceil(log2(r)) of fp32 r ≥ 0 from its bits, clamped to [−126, 127] (r zero or
+    subnormal → −126) → int32"""
+    b = r.contiguous().view(torch.int32)
+    ex = (b >> 23) & 255
+    e = ex - 127 + ((b & 0x7FFFFF) != 0).to(torch.int32)
+    e = torch.where(ex == 0, torch.full_like(e, -126), e)
+    return e.clamp(-126, 127)
+
+
+def pow2(e):
+    """2^e for int32 e in [−126, 127], exact fp32 (CB nvfp4_mxfp8.py:90-95 _pow2)"""
+    return ((e.clamp(-126, 127) + 127) << 23).to(torch.int32).view(F32)
+
+
+def e4m3_rn(v):
+    """RNE onto the e4m3 grid, satfinite (±448), as fp32 (CB nvfp4_mxfp8.py:98-106 _e4m3_round)"""
+    return v.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+
+
+def mx8_act(x):
+    """muse's MXFP8 activation quantize-dequantize (CB nvfp4_mxfp8.py:109-116 _mxfp8_quantize): x [T, K] (K % 32 == 0)
+    → fp32 [T, K] = e4m3_rn(fl(fl(x · 2^(1−e)) · 0.5)) · 2^e per 32-k group, e = ceil_log2(fl(amax / 448)) (NaN counts 0)"""
+    t, k = x.shape
+    xb = x.float().reshape(t, k // 32, 32)
+    amax = torch.where(xb.isnan(), 0.0, xb.abs()).amax(-1)
+    e = ceil_log2(amax / torch.full_like(amax, 448.0))
+    q = e4m3_rn(xb * pow2(1 - e)[..., None] * 0.5)
+    return (q * pow2(e)[..., None]).reshape(t, k)
+
+
+def mx8_w(codes, scales, gs):
+    """muse's NVFP4 → MXFP8 weight conversion (CB nvfp4_mxfp8.py:17-30, nvfp4_tensor.py:195-224 with global_scale):
+    per 32-k group c_b = fl(e4m3_b / gs), e = ceil_log2(fl(fl(max|c| · 6) / 448)), v = bf16(fl(e2m1 · c_b)), w8 =
+    e4m3_rn(fl(fl(v · 2^(1−e)) · 0.5)) → fp32 [N, K] = w8 · 2^e"""
+    n, k2 = codes.shape
+    k = 2 * k2
+    s = (scales.view(torch.float8_e4m3fn) if scales.dtype == torch.uint8 else scales).float()
+    c = s / torch.tensor(gs, dtype=F32, device=s.device)                       # [n, k/16]
+    cmax = c.abs().reshape(n, k // 32, 2).amax(-1)
+    e = ceil_log2((cmax * 6.0) / torch.full_like(cmax, 448.0))
+    v = (fp4_values(codes, n, k).view(n, k // 16, 16) * c.view(n, k // 16, 1)).to(BF).float().reshape(n, k // 32, 32)
+    w8 = e4m3_rn(v * pow2(1 - e)[..., None] * 0.5)
+    return (w8 * pow2(e)[..., None]).reshape(n, k)
+
+
+def nvfp4_kv(x):
+    """muse's NVFP4 KV row (CB triton/kernels/nvfp4_kv.py:15-31, 320-345 _quantize_row_store, gs = 1): x bf16 [..., D]
+    (D % 16 == 0), per 16-block s = e4m3_rn(min(max(fl(bmax · fp32(1/6)), 0), 448)), r = s > 0 ? fl(1 / s) : 0, code =
+    e2m1_rn(fl(x · r)) (+0 where s = 0) → (the read-back values bf16 [..., D] = code · s (exact), codes u8 [..., D/2]
+    (element 2m in the low nibble of byte m), scale bytes u8 [..., D/16])"""
+    sh = x.shape
+    d = sh[-1]
+    xb = x.float().reshape(-1, d // 16, 16)
+    bmax = xb.abs().amax(-1, keepdim=True)
+    s8 = (bmax * INV6).clamp(0.0, 448.0).to(torch.float8_e4m3fn)
+    s = s8.float()
+    nz = s > 0
+    r = torch.where(nz, torch.ones_like(s) / torch.where(nz, s, torch.ones_like(s)), torch.zeros_like(s))
+    q = e2m1_rn((xb * r).clamp(-6.0, 6.0))
+    q = torch.where(nz, q, torch.zeros_like(q))
+    vals = (q * s).to(BF)
+    assert torch.equal(vals.float(), q * s), "NVFP4 KV value not exact in bf16"
+    m = xb.shape[0]
+    return (vals.reshape(sh), e2m1_codes(q.reshape(m, d)).reshape(*sh[:-1], d // 2),
+            s8.view(torch.uint8).reshape(*sh[:-1], d // 16))
 
 
 # ---------------------------------------------------------------------------------------------------------- MXFP8

@@ -8,17 +8,22 @@ model_executor/models/qwen3_dflash2.py — DFlashGroupedConv (prepare / finish, 
 [side][tap][H]), DFlash2Qwen3DecoderLayer.forward, CandidateSelector + _score_edges_reference, compute_candidates (the
 target head's top 16, no output_multiplier / softcap in this config); v1/worker/gpu/spec_decode/dflash2/speculator.py
 (the anchor + 15 mask rows, drafts from the mask rows); SGLang PR #59492 @871b8b40 models/dflash.py sample_path (the
-walk). Rounding points: the common dsk kernels' (z-lab's bf16 forward: GLM's reference) — Meta's CUDA kernels round the
-conv once and keep S fp32 (placement only, CLAUDE.md §1).
+walk). Meta muse-inference's forms (ET examples/models/muse-glimmer @3c0b0e2a — the engine's Config::muse_round, the
+default here: muse=True): the conv and the selector's last sum at model/dflash2.py's rounding points
+(DFlashGroupedConv._convolve, CandidateSelector.forward), the NVFP4 weights in its 16-bit decode (load(muse=True):
+loaders/dflash_loader.py:476-535 per_tensor_scale = weight_scale_2, no global_scale; ET backends/cuda
+nvfp4_small_m_gemm.py:20-45), the candidates the top 16 of the bf16 head values (model/dflash_model.py:553-568), the
+cache bf16 (export/export_dflash.py:399, 1525); muse=False: z-lab's bf16 points and the exact weights (GLM's reference,
+the dsk kernels' default); the rest at the common dsk kernels' (z-lab's bf16 forward).
 
-  weights  as stored: NVFP4 W4A16 (q / k / v / o, gate / up / down, fc) dequantized exactly, w = e2m1 · e4m3 · g (common
-           tools/nvfp4_ref.py dequant); BF16 as stored (the convs' kernel_projection, hidden_projection, the codebooks,
-           norms, base kernels)
+  weights  as stored: NVFP4 W4A16 (q / k / v / o, gate / up / down, fc) — muse: w = bf16(fl(e2m1 · fl(e4m3 · g))) (g the
+           stored _scale_2; dequant_muse), else exactly w = e2m1 · e4m3 · g (common tools/nvfp4_ref.py dequant); BF16 as
+           stored (the convs' kernel_projection, hidden_projection, the codebooks, norms, base kernels)
   context  per committed target row r at position p_r: f = bf16(taps(r) @ fcᵀ) (taps: the target's residual after
            layers 1, 13, 25, 37, 49, bf16 [5 · 6656]), n = rms_{hidden_norm}(f); per layer l: k = rope(rms_{k_norm_l}(
-           bf16(n @ k_projᵀ)), p_r), v = bf16(n @ v_projᵀ) → layer l's K / V at p_r (e4m3 unit scale, satfinite RNE —
-           the boss's FP8 KV, SGLang fp8_e4m3 draft KV with scale 1.0; or bf16 with k_fp8 / v_fp8 off) — no input norm,
-           no conv
+           bf16(n @ k_projᵀ)), p_r), v = bf16(n @ v_projᵀ) → layer l's K / V at p_r (bf16 — muse-inference's draft
+           cache, the engine's; k_fp8 / v_fp8: e4m3 unit scale, satfinite RNE, the engine before 12-21) — no input
+           norm, no conv
   block    anchor P (the position of `last`), rows j = 0 … 15 at P + j: x_0 = embed[last], x_j = embed[201818] (the
            target's raw NVFP4 embedding rows, bf16); 5 layers: h = rms_{input_layernorm}(res); c = bf16(h @
            attention_conv.kernel_projectionᵀ) ([side 2][tap 2][416]); x' = conv(h; c side 0, base_kernel[0]); q, k, v =
@@ -27,12 +32,13 @@ conv once and keep S fp32 (placement only, CLAUDE.md §1).
            2048), scale 128^-0.5, GQA 32 / 8, o bf16; a = conv(bf16(o @ o_projᵀ); c side 1, base_kernel[1]), res =
            bf16(res + a); h = rms_{post_attention_layernorm}(res); the same around the MLP with mlp_conv: m = bf16(bf16(
            silu(g) · u) @ downᵀ) (g ‖ u = bf16(x'' @ [gate; up]ᵀ)), res = bf16(res + conv(m; side 1)); H = rms_{norm}(res)
-  conv     group 16 (d = c[side][tap][channel // 16], b = base_kernel[side][tap][channel]): o = bf16(b0·x_t); o = bf16(o +
-           d0·x_t); block rows t ≥ 1: o = bf16(o + bf16(b1·x_{t−1})); o = bf16(o + d1·x_{t−1}) (row 0: no previous row)
+  conv     group 16 (d = c[side][tap][channel // 16], b = base_kernel[side][tap][channel]), x_{−1} = 0 (F.pad): muse —
+           fp32 c0 = b0 + d0, c1 = b1 + d1, o = c0·x_t, o = o + c1·x_{t−1} (separate fp32 ops), bf16(o) once; z-lab —
+           o = bf16(b0·x_t); o = bf16(o + d0·x_t); o = bf16(o + bf16(b1·x_{t−1})); o = bf16(o + d1·x_{t−1})
   selector draft t = block row t + 1: u = bf16(H_t @ headᵀ) (fp32 sums: the target's NVFP4 head, raw logits);
-           candidates = the 16 largest u (ties: the lower id); hp_t = bf16(H_t @ hidden_projectionᵀ); A / B = the bf16
-           predecessor / successor codebook rows; S[t][p][c] = bf16(u_c + bf16(Σ_r bf16(A[prev_p][r] · hp_t[r]) ·
-           B[c][r])), prev = last at t = 0 (every p), cand[t − 1][p] after; walk: p_0 = 0, greedy = the largest S[t][p_t]
+           candidates = the 16 largest u — the bf16 values (ties: the lower id); hp_t = bf16(H_t @ hidden_projectionᵀ); A / B = the bf16
+           predecessor / successor codebook rows; S[t][p][c] = u_c + bf16(Σ_r bf16(A[prev_p][r] · hp_t[r]) · B[c][r])
+           in fp32 (muse; z-lab: bf16 of that), prev = last at t = 0 (every p), cand[t − 1][p] after; walk: p_0 = 0, greedy = the largest S[t][p_t]
            (ties: the lower token id), p_{t+1} = its index — or, teacher-forced, the index of teacher[t]
 rms_w(x) = bf16(bf16(x · rsqrt(mean x² + eps)) · w), eps 1e-5. GEMMs: fp32 sums of the bf16 values and the weights' fp32
 values (TF32 off), one bf16 rounding. RoPE fp32 (inverse frequencies from fp64). Attention: pv_bf16 — P = exp(s − max)
@@ -102,9 +108,25 @@ def cfg_check(path, d=D):
     return out
 
 
-def load(file, device="cuda"):
-    """the drafter's tensors {name: fp32} as stored: NVFP4 (U8 codes + _scale + _scale_2) dequantized, BF16 as is.
-    Also returns {name: 'nvfp4' | 'bf16'} (the stored format)"""
+E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def dequant_muse(codes, scales, g):
+    """(codes u8 [n, k/2] — element 2j the low nibble —, scales e4m3 [n, k/16], g fp32 scalar) → fp32 [n, k] holding
+    bf16 values: muse-inference's 16-bit decode of a ModelOpt W4A16 weight (per_tensor_scale = g = weight_scale_2, no
+    global_scale): c = fl(e4m3 · g) a 16-block, w = bf16(fl(e2m1 · c)), sign from bit 3 (code 8: −0)"""
+    n = codes.shape[0]
+    c = torch.stack([(codes & 15).long(), (codes >> 4).long()], -1).view(n, -1)
+    e = torch.tensor(E2M1, dtype=torch.float32, device=codes.device)[c & 7]
+    e = torch.where(c >= 8, -e, e)
+    cs = scales.float() * g.float()                                      # fl(e4m3 · g), fp32
+    return rbf(e.view(n, -1, 16) * cs.unsqueeze(-1)).view(n, -1)       # bf16(fl(e2m1 · c))
+
+
+def load(file, device="cuda", muse=True):
+    """the drafter's tensors {name: fp32} as stored: NVFP4 (U8 codes + _scale + _scale_2) decoded — muse: muse-inference's
+    16-bit decode (dequant_muse), else exact (nvfp4_ref.dequant) —, BF16 as is. Also returns {name: 'nvfp4' | 'bf16'}
+    (the stored format)"""
     from safetensors import safe_open
     W, fmt = {}, {}
     with safe_open(file, "pt", device=device) as f:
@@ -115,7 +137,7 @@ def load(file, device="cuda"):
             t = f.get_tensor(k)
             if t.dtype == torch.uint8:
                 g = f.get_tensor(k + "_scale_2").float().reshape(())
-                W[k], fmt[k] = dequant(t, f.get_tensor(k + "_scale"), g), "nvfp4"
+                W[k], fmt[k] = (dequant_muse if muse else dequant)(t, f.get_tensor(k + "_scale"), g), "nvfp4"
             else:
                 W[k], fmt[k] = t.float(), str(t.dtype).replace("torch.", "")
     return W, fmt
@@ -144,13 +166,18 @@ def rope(x, pos, theta):
     return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], -1)
 
 
-def conv(x, c, side, base, d=D):
+def conv(x, c, side, base, d=D, muse=True):
     """one block's rows x [block, H] (bf16 values), c [block, 4 · G] the kernel projection's bf16 rows ([side][tap]
-    [group]), base base_kernel [side 2][tap 2][H] → [block, H] (z-lab's bf16 rounding points; the dsk conv2's)"""
+    [group]), base base_kernel [side 2][tap 2][H] → [block, H]. muse: Meta muse-inference's _convolve (coefficients =
+    base.float() + delta.float(); output = c0 · x; output = output + c1 · shifted; .to(bf16) once — torch eager, one op
+    at a time: no FMA); else z-lab's bf16 rounding points (the dsk conv2's default)"""
     dd = c.view(x.shape[0], 2, 2, d.G)[:, side].repeat_interleave(d.GROUP, -1)  # [block][tap][H]
     b = base.view(2, 2, d.H)[side]                                              # [tap][H]
     xp = torch.zeros_like(x)
-    xp[1:] = x[:-1]  # the previous block row (row 0: none — zero terms add nothing)
+    xp[1:] = x[:-1]  # the previous block row (row 0: zeros — F.pad)
+    if muse:
+        c0, c1 = b[0][None] + dd[:, 0], b[1][None] + dd[:, 1]
+        return rbf(c0 * x + c1 * xp)  # (each a separate fp32 op: product, product, sum)
     o = rbf(b[0][None] * x)
     o = rbf(o + dd[:, 0] * x)  # (addcmul: one rounding — fp32 product, fp32 sum)
     o = rbf(o + rbf(b[1][None] * xp))
@@ -169,13 +196,15 @@ def pick(row, ids):
     return int(hit[torch.argmin(ids[hit])])
 
 
-def scores(A, B, ids, u, hp, last):
-    """S [N][16 p][16 c] = bf16(u_c + bf16(Σ_r bf16(A[prev_p][r] · hp_t[r]) · B[ids_c][r])) (fp32 sums); ids [N, 16]
-    long, u [N, 16] (bf16 values), hp [N, rank]; prev = last at t = 0, ids[t − 1] after"""
+def scores(A, B, ids, u, hp, last, muse=True):
+    """S [N][16 p][16 c] = u_c + bf16(Σ_r bf16(A[prev_p][r] · hp_t[r]) · B[ids_c][r]) (fp32 sums; muse: kept fp32 —
+    unary.float() + pair.float(); else bf16 of it); ids [N, 16] long, u [N, 16] (bf16 values), hp [N, rank]; prev =
+    last at t = 0, ids[t − 1] after"""
     k = ids.shape[1]
     prev = torch.cat([torch.full((1, k), int(last), dtype=torch.long, device=ids.device), ids[:-1]])
     w = rbf(A[prev] * hp[:, None, :])
-    return rbf(u[:, None, :] + rbf(torch.einsum("tpr,tcr->tpc", w, B[ids])))
+    S = u[:, None, :] + rbf(torch.einsum("tpr,tcr->tpc", w, B[ids]))
+    return S if muse else rbf(S)
 
 
 class Weights:
@@ -205,11 +234,14 @@ class Weights:
 
 
 class Draft:
-    def __init__(self, Wt, embed, head, pv_bf16=True, head_chunk=32768, k_fp8=True, v_fp8=True):
-        """Wt: Weights; embed: bf16 [V, H] (the target's raw input embedding rows); head: fp32 [V, H] (its head's
-        weights) or a callable h [n, H] fp32 → logits [n, V] fp32 (fp32 sums)"""
+    def __init__(self, Wt, embed, head, pv_bf16=True, head_chunk=32768, k_fp8=False, v_fp8=False, muse=True):
+        """Wt: Weights (load(muse=…) as this muse); embed: bf16 [V, H] (the target's raw input embedding rows); head:
+        fp32 [V, H] (its head's weights) or a callable h [n, H] fp32 → logits [n, V] fp32 (fp32 sums; the candidates
+        rank their bf16 values); muse: the conv and S at Meta muse-inference's rounding points (False: z-lab's);
+        k_fp8 / v_fp8: an e4m3 cache (the engine before 12-21; default bf16, muse-inference's)"""
         torch.backends.cuda.matmul.allow_tf32 = False
         self.W, self.d, self.embed, self.pv16, self.kf8, self.vf8 = Wt, Wt.d, embed, pv_bf16, k_fp8, v_fp8
+        self.muse = muse
         self.head = head if callable(head) else (lambda h: torch.cat(
             [h @ head[i:i + head_chunk].T for i in range(0, head.shape[0], head_chunk)], 1))
         self.dev = embed.device
@@ -271,21 +303,21 @@ class Draft:
             L = self.W.L[l]
             h = rms(res, L["in_ln"], d.EPS)
             c = rbf(h @ L["ac"].T)
-            x = conv(h, c, 0, L["ab"], d)
+            x = conv(h, c, 0, L["ab"], d, self.muse)
             q = rbf(rope(rms(rbf(x @ L["q"].T).view(d.BLOCK, d.NQ, d.HD), L["qn"], d.EPS), pos, d.THETA))
             k = rope(rms(rbf(x @ L["k"].T).view(d.BLOCK, d.NKV, d.HD), L["kn"], d.EPS), pos, d.THETA)
             v = rbf(x @ L["v"].T).view(d.BLOCK, d.NKV, d.HD)
             self._max("block", k, v)
             self._put(slot, l, P, k, v)
             o = self._attn(slot, l, q, pos, P)
-            res = rbf(res + conv(rbf(o @ L["o"].T), c, 1, L["ab"], d))
+            res = rbf(res + conv(rbf(o @ L["o"].T), c, 1, L["ab"], d, self.muse))
             h = rms(res, L["post_ln"], d.EPS)
             c = rbf(h @ L["mc"].T)
-            x = conv(h, c, 0, L["mb"], d)
+            x = conv(h, c, 0, L["mb"], d, self.muse)
             gu = rbf(x @ L["gu"].T)
             g, u = gu[:, :d.INTER], gu[:, d.INTER:]
             m = rbf(rbf(g / (1 + torch.exp(-g)) * u) @ L["down"].T)
-            res = rbf(res + conv(m, c, 1, L["mb"], d))
+            res = rbf(res + conv(m, c, 1, L["mb"], d, self.muse))
         return rms(res, self.W.norm, d.EPS)
 
     @torch.no_grad()
@@ -303,7 +335,7 @@ class Draft:
             ids = ids.long()
             u = uall.gather(1, ids)
         hp = rbf(Ht @ self.W.hp.T)
-        S = scores(self.W.A, self.W.B, ids, u, hp, last)
+        S = scores(self.W.A, self.W.B, ids, u, hp, last, self.muse)
         p, drafts, picks = 0, [], []
         for t in range(d.ND):
             c = pick(S[t, p], ids[t])
