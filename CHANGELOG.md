@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.3 — 2026-12-25
+- common: 12-25: the latent W4A8 expert library's per-neuron w2 path (P2728, used by Mistral 5 Nano; other engines' kernels unchanged, SASS identical)
+- image `mg15-plus:a7eb1ec0` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.2 — 2026-12-25
 - common: 12-25 prefill work: fp32 reduce-scatter, the mHC library's fp32 input, the EXL3 prefill rule at more shapes, grouped prompt calls — all off by default, outputs unchanged; with common 1.6.31–1.6.32 (FITQ library, vision split, ablit hooks — unused unless the engine names them)
 - image `mg15-plus:a7eb1ec0` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
