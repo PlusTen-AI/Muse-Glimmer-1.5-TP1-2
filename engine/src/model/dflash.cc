@@ -24,7 +24,7 @@ dsk::Config Dflash2::config() {
   c.mrank = 256, c.sel_topk = 16, c.conv_group = 16;
   c.confidence = false, c.draw_trunc = false;  // draws at the temperature only (the maker's selector walk)
   c.eps = 1e-5f, c.theta = 5e5f;
-  // Meta muse-inference's forms (the official reference, boss 12-21): the conv and the selector at its rounding points
+  // Meta muse-inference's forms (the official reference): the conv and the selector at its rounding points
   // (model/dflash2.py: the conv's fp32 coefficients and taps rounded once, S = unary.float() + pair.float() kept fp32)
   // and its 16-bit decode of the NVFP4 W4A16 linears — dflash_loader.py:476-535 per_tensor_scale = weight_scale_2, no
   // global_scale; nvfp4_small_m_gemm.py:20-45: w = bf16(fl(e2m1 · fl(e4m3 · weight_scale_2))), the sums not scaled

@@ -1,6 +1,6 @@
 // gemm.cu — Muse Glimmer 1.5's build of the format GEMM library (common kernels/gemm, contract gemm.h): NVFP4 W4A4
 // (kGemmNv4A4, PLUS_GEMM_NV4: the dense FFN's gate‖up and down — the checkpoint's `NVFP4` label with a static
-// input_scale, boss decision D2) and MXFP8 W8A8 for the vision tower's attention projections and mlp.fc2 (the
+// input_scale) and MXFP8 W8A8 for the vision tower's attention projections and mlp.fc2 (the
 // checkpoint's MXFP8 [1, 32] layers) with the activation rule SGLang uses there (FlashInfer mxfp8_quantize: the
 // bit-ceil UE8M0 scale — the library's ActMxBc, PLUS_GEMM_MXBC; glim-s1's reference mx8, Mistral 5 Nano's verified
 // rule, glim-s2e's tower test), fp8b built with it (PLUS_GEMM_FB, unused). No SwiGLU clamp (config.json has none, the

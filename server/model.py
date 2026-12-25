@@ -10,7 +10,7 @@ NAME = "meta-models/Muse-Glimmer-1.5"
 # the model's positions (config.json text max_position_embeddings 1,048,576; the card: "Context length 1M+")
 MAX_CONTEXT = 1048576
 
-# ranks (cluster.world) the engine builds for (boss 12-19: one engine, TP1 and TP2 from the start; world 1 needs the
+# ranks (cluster.world) the engine builds for (one engine, TP1 and TP2 from the start; world 1 needs the
 # common world-1 path, branch tp1)
 WORLDS = (1, 2)
 
@@ -136,7 +136,7 @@ KV_DTYPES = ("nvfp4", "bf16")
 
 def kv_dtype(S):
     """[model] kv_dtype (the 13 global layers' K / V cache; the window layers' rings and the drafter's are bf16 either
-    way): "nvfp4" (default, boss 12-21: muse-inference's SM120 export, --kv-cache-dtype nvfp4 — e2m1 codes, an e4m3
+    way): "nvfp4" (default: muse-inference's SM120 export, --kv-cache-dtype nvfp4 — e2m1 codes, an e4m3
     scale a block of 16, unit global scale) or "bf16" (the global layers in bf16 too)"""
     kd = str(S.get("model", {}).get("kv_dtype", "nvfp4"))
     if kd not in KV_DTYPES:

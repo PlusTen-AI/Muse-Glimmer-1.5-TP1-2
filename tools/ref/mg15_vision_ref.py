@@ -7,7 +7,7 @@ Behaviour = SGLang PR #59492 @871b8b40 (SG = python/sglang/srt/), the serving co
   · processor (SG/configs/muse_glimmer_processing.py, SG/multimodal/processors/muse_glimmer.py):
       image: aspect-kept grid of 28-px units ≤ max_image_tokens (:38-73), resized by PIL's LANCZOS on the uint8 RGB
         picture, uint8 out — Meta muse-inference's form (vision/preprocess.h:227-383 resize_rgb_lanczos, Pillow's
-        LANCZOS bit for bit; the processor's resample 1; boss 12-21 — SG's stand-in BICUBIC :118-120 not taken; the
+        LANCZOS bit for bit; the processor's resample 1; SG's stand-in BICUBIC :118-120 not taken; the
         engine's server/media.py _resize_lanczos); fused rescale + normalize (x − 127.5) / 127.5 in fp32
         (transformers TorchvisionBackend _fuse_mean_std_and_rescale_factor + tvF.normalize sub_/div_); the frame
         repeated to temporal 2; rows laid out (temporal, channel, py, px) (:150-178); pixel_values fp32 (the tower casts to bf16, SG/models :781).

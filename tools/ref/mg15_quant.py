@@ -2,7 +2,7 @@
 (tools/ref/mg15_ref.py: the text model and the DFlash-2 drafter; tools/ref/mg15_vision_ref.py: the vision tower). Torch
 only (the image has no transformers). docs/model.md "Precision" is the table these follow.
 
-The text model's forms are Meta muse-inference's SM120 NVFP4 path (boss 12-21 night; muse-inference @57869f06 — MU = its
+The text model's forms are Meta muse-inference's SM120 NVFP4 path (muse-inference @57869f06 — MU = its
 ExecuTorch example examples/models/muse-glimmer @3c0b0e2a, CB = executorch backends/cuda @3c0b0e2a), written from its
 kernels and torch references (CB nvfp4_tensor.py, triton/kernels/nvfp4_quantized_gemm.py, nvfp4_gated_gemm.py,
 nvfp4_mxfp8.py, nvfp4_kv.py):

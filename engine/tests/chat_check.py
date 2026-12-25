@@ -6,7 +6,7 @@
      chat.normalize_tools, Chat.template_kwargs / render / encode_chat) against the checkpoint's chat_template.jinja run
      by transformers' apply_chat_template (its own environment, the tokenizer's special tokens) and encoded by
      tokenizer.json with its added tokens — the same ids (thinking off: + " to=user<|message|>", the server's form;
-     with tools offered the official low form: low's prompt, the bare generation prompt — boss 12-23);
+     with tools offered the official low form: low's prompt, the bare generation prompt);
      the same ids with server.plain_specials false; the effort lines; the marker / media token ids; a next turn that
      sends the reply back holds the first prompt + the reply token for token (REUSE_SHORT 0).
   B. parser: replies (reasoning + answer, calls, parallel calls, a header inside an unclosed body, commentary, unframed
@@ -588,7 +588,7 @@ def part_c(c):
          {"calls": [call("run_shell")], "finish": "tool_calls"}),
         ("auto", "two", {"tools": TOOLS}, False,
          {"calls": [call("run_shell"), call("lookup")], "finish": "tool_calls"}),
-        # (thinking off with tools: the official low form, boss 12-23 — the reply's reasoning stays as at low)
+        # (thinking off with tools: the official low form — the reply's reasoning stays as at low)
         ("auto, thinking off (low form: a call, then reasoning)", "callthink", dict(off, tools=TOOLS),
          False, {"reasoning": REASONING, "content": ANSWER_TEXT, "calls": [call("lookup")], "finish": "tool_calls"}),
         ("auto, thinking off (low form: reasoning kept)", "think", dict(off, tools=TOOLS), False,

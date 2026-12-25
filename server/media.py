@@ -13,7 +13,7 @@ num_frames 600, max_video_frame_tokens 256, video_compression_ratio 4).
   over white as its convert_to_rgb), resized to the patch grid nearest its aspect ratio under max_image_tokens 28-px
   cells (smart_resize / get_aspect_ratio_preserving_size, the same in all three) by PIL's LANCZOS on the uint8 RGB
   picture, uint8 out (the processor's resample 1; muse-inference vision/preprocess.h resize_rgb_lanczos reproduces
-  Pillow's LANCZOS bit for bit on its uint8 RGB, then normalises — boss 12-21; SGLang's stand-in BICUBIC not taken),
+  Pillow's LANCZOS bit for bit on its uint8 RGB, then normalises; SGLang's stand-in BICUBIC not taken),
   the frame repeated over the temporal patch. Grid (1, h, w) in 14-px patches; tokens h·w / 4.
 - video: decoded by OpenCV (vLLM's default loader; the frame count from the container, corrected by an end seek), frames
   at linspace(0, n − 1, k) with k = int(n · 2 / source fps) clamped to [2, min(600, n)] and cut to an even count (vLLM

@@ -17,7 +17,7 @@ re-based on 2026-12-21 on Meta's own engine (below). Sources, each pinned (code 
 | other | exllamav3 v1.7.1 `architecture/muse_glimmer*.py`, `dflash2.py` (cross-check only) | v1.7.1 |
 
 Paths: `SG/` = `python/sglang/srt/`, `VL/` = `vllm/`, `TF/` = `src/transformers/models/muse_glimmer/`. The numerics
-are `MI`'s CUDA NVFP4 build for SM120 (RTX PRO 6000 / 5090 — GB10's tensor-core family; boss 12-21 night), exported with
+are `MI`'s CUDA NVFP4 build for SM120 (RTX PRO 6000 / 5090 — GB10's tensor-core family), exported with
 `--target-torchao --draft-modelopt NVFP4-assistant --kv-cache-dtype nvfp4 --nvfp4-attn-act mxfp8_prefill`, off-graph
 KV; AOTI compiles it with `emulate_precision_casts` (`CB/cuda_backend.py:2072`), so every bf16 rounding of `G`'s model
 code is a real rounding. Where a result differs the engine rounds where `MI` rounds, also where one rounding fewer

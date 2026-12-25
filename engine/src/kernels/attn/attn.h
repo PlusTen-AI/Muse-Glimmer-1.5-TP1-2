@@ -4,7 +4,7 @@
 // Math and rounding points: Meta muse-inference's SM120 NVFP4 path (@57869f06; its ExecuTorch example MU =
 // examples/models/muse-glimmer @3c0b0e2a — model/model.py:338-560, source_transformations/cuda.py:787-829
 // _offgraph_attention_forward; the export compiles with emulate_precision_casts, so every eager bf16 rounding of the
-// model code is a real one; boss 12-21 night: muse's rounding wherever a result differs). vLLM PR #75696 /
+// model code is a real one; muse's rounding wherever a result differs). vLLM PR #75696 /
 // transformers @6829bfa6 for the formulas. Not here: the projections (q ‖ k ‖ v ‖ gate and o: kernels/linear), the
 // norms around the block (kernels/glue).
 //
@@ -33,7 +33,7 @@
 //   RoPE     S layers, pairs (i, i + 64), i < 64 (NEOX: the HF export permuted q / k rows, VL:1486-1488; muse's
 //            re-interleaved rows, convert_hf_checkpoint.py:296-298, are the same pairs) of the bf16 x (q1 or n):
 //            a = x_i, b = x_{i+64}: y_i = bf16( fl(a·c) − fl(b·s) ), y_{i+64} = bf16( fl(b·c) + fl(a·s) ) (G layers: x)
-//   KV row   K = the rounded bf16 k above, V = the projection's bf16 v; by layer kind and [model] kv_dtype (boss 12-21:
+//   KV row   K = the rounded bf16 k above, V = the projection's bf16 v; by layer kind and [model] kv_dtype:
 //            muse-inference's SM120 export, --kv-cache-dtype nvfp4 — source_transformations/cuda.py:848-851
 //            nvfp4_kv_layer_dtypes; the DFlash-2 drafter's KV bf16, model/dflash.h):
 //            S layers  bf16 (both settings): k and v as they are

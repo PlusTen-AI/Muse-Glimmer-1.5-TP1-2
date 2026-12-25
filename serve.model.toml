@@ -33,22 +33,22 @@ weights_repo = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
 weights_revision = "10be8b0abc62ea899ac715f7d9ad29517b203604"
 
 [server]
-# boss 12-19 D5 (as Mistral 5 Nano): 16 requests at once at world 2, 8 at world 1 ([world.N.server] below) and a KV pool
+# As Mistral 5 Nano: 16 requests at once at world 2, 8 at world 1 ([world.N.server] below) and a KV pool
 # that leaves ~20 GiB on each node after start (Nano: 20.4 GiB at ready): memory_free_gib 20 with no pool cap, the same
 # rule at world 1 and 2 (estimate: world 2 ~77 GiB ≈ 12.4M tokens a node, world 1 ~69 GiB ≈ 5.6M) — the first load
 # confirms the value
 slots = 16
 memory_free_gib = 20
 # the system prompt's "Current date" (the template's strftime_now) by the node's local time, as Meta's muse-inference
-# server renders it (the server's local time zone) — not the image's UTC (serve.toml server.host_tz; boss 12-21: KST)
+# server renders it (the server's local time zone) — not the image's UTC (serve.toml server.host_tz: KST)
 host_tz = true
 kv_pool_gib = 0.0
-# the memory floors (boss 12-18, every new engine: admission 3, hard 2): below memory_floor_gib new requests wait (then
+# the memory floors (every new engine: admission 3, hard 2): below memory_floor_gib new requests wait (then
 # 503); below memory_hard_floor_gib 503 at once and no new step graphs; the start's post-load check reserves what the
 # rank still takes after start (the step graphs up to model.graph_cap, rank 0's HTTP process)
 memory_floor_gib = 3
 memory_hard_floor_gib = 2.0
-# an idle server is back at its memory after start (boss 12-18): after a minute with nothing running the engine lets go
+# an idle server is back at its memory after start: after a minute with nothing running the engine lets go
 # of what serving took beyond its warm-up
 memory_idle_reclaim_s = 60
 # prompts read together share prefill calls (serve.toml server.prefill_pack): a prompt row has the same bits whatever
@@ -65,7 +65,7 @@ prefill_gather_idle_ms = 40
 # a step ending at len − 1 and a step of the last row alone — the weights read once less a prompt. Same first token
 # (the last row's bits whatever its piece: §1.3) and the same checkpoint for every later step (restore / share)
 checkpoint_last = true
-# concurrency (the boss's 12-14 bundle of the served engines, GLM-5.3-Flash's form): long prompts arriving together are
+# concurrency (the 12-14 bundle of the served engines, GLM-5.3-Flash's form): long prompts arriving together are
 # read fewest-rows-left first, one that waited 4 chunks of others' rows first (32,768 rows, as Ergo's 8 × 4,096;
 # serve.toml server.prefill_shortest); while other requests decode, a prompt is read in pieces of 4,096 rows with one
 # decode round after each (decode_chunk / decode_rounds: a running reply waits one piece, not a whole 8,192-row chunk);
@@ -89,8 +89,8 @@ pool_full = "preempt"
 copy_rows = 64
 # OpenAI predicted outputs (common decode.prediction, default off): a request's `prediction` text is a second copy
 # source beside the slot's history for P168's copy rounds — the target verifies, so the reply's tokens are the same
-# with or without the field; not part of the cache key. On, as DeepSeek-V4.1 and Mistral 5 Nano (the boss's 12-17
-# decision for the P168 engines)
+# with or without the field; not part of the cache key. On, as in DeepSeek-V4.1 and Mistral 5 Nano (the setting
+# for the P168 engines)
 prediction = true
 
 [model]
@@ -100,7 +100,7 @@ prediction = true
 graph_cap = 128
 # kv_dtype: the 13 global layers' K / V cache (MG15_MODEL_KV_DTYPE); the 39 window layers' rings and the DFlash-2
 # drafter's rings are bf16 either way (muse-inference's SM120 export: nvfp4_kv_layer_dtypes, export_dflash bf16 KV).
-#   "nvfp4" (default, boss 12-21: the numerics of Meta's muse-inference SM120 NVFP4 path, --kv-cache-dtype nvfp4): its
+#   "nvfp4" (default: the numerics of Meta's muse-inference SM120 NVFP4 path, --kv-cache-dtype nvfp4): its
 #     NVFP4 KV — e2m1 codes with an e4m3 scale a block of 16, unit global scale, read back exactly (attn.h "KV row");
 #     3,744 B a token world 1 / 1,872 B a rank world 2.
 #   "bf16" (the bf16 cache of the reference stacks): the global layers in bf16 as well, 13,312 / 6,656 B a token.
@@ -120,7 +120,7 @@ ablit = ""
 # default xhigh) and how requests map onto them (server/chat_model.py EFFORT_LEVEL): minimal, low → low; medium; high;
 # xhigh, max → xhigh; none named → xhigh; none / no_think / enable_thinking false → off (the template has none: the
 # server's form, the default's prompt with the answer's header ` to=user<|message|>` after the generation prompt; with
-# tools offered the official lowest level instead — low's prompt, nothing forced, boss 12-23);
+# tools offered the official lowest level instead — low's prompt, nothing forced);
 # any other effort → 400. Thinking-token budget per level (0 = no budget): 0 at every level — served defaults are the
 # model maker's behaviour; a request's `thinking_budget` still sets one.
 budget_low = 0
@@ -129,7 +129,7 @@ budget_high = 0
 budget_xhigh = 0
 
 # the per-world serving defaults (server/settings.py [world.<N>.<section>]: over the tables above, under
-# serve.local.toml / the environment / --set) — boss 12-19 D5: 16 slots at world 2, 8 at world 1
+# serve.local.toml / the environment / --set) — 16 slots at world 2, 8 at world 1
 [world.2.server]
 slots = 16
 # the pool measured at world 2 (S3 srv2, A–B 12-19): memory_free_gib 20 gave 81.5 GiB a rank and MemAvailable A 19.1 /

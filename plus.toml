@@ -7,7 +7,7 @@
 short = "mg15"                      # lowercase letters / digits: C++ namespace, metric prefix <short>_, extension names
 env = "MG15"                        # upper case letters / digits: environment <env>_<SECTION>_<KEY>, <env>_PATCHES, …
 project = "muse-glimmer-1.5"        # docker label project=…, the nodes' work folder
-served = "meta-models/Muse-Glimmer-1.5"      # served in the API: the official name without -30B (boss 12-19)
+served = "meta-models/Muse-Glimmer-1.5"      # served in the API: the official name without -30B
 ckpt = "Muse-Glimmer-1.5-30B-NVFP4" # the checkpoint folder (/models/<ckpt> in the containers)
 image = "mg15-plus"                 # image name: <image>:dev (development), <image>:<Dockerfile sha256[:8]> (deployed)
 container = "mg15-tp2-plus"         # the server's container (the development server: <container>-dev)

@@ -3,7 +3,7 @@
 key of the correctness gate (engine/tests/gate.py) and of the kernel streams' op checks.
 
 Written from the model maker's code, not from this engine (docs/model.md has the math and the file:line refs): the
-numerics are Meta muse-inference's SM120 NVFP4 path, KV included (boss 12-21 night; muse-inference @57869f06, its
+numerics are Meta muse-inference's SM120 NVFP4 path, KV included (muse-inference @57869f06, its
 deployed export --target-torchao --kv-cache-dtype nvfp4 --nvfp4-attn-act mxfp8_prefill, off-graph KV; MU = its
 ExecuTorch example examples/models/muse-glimmer @3c0b0e2a, CB = executorch backends/cuda @3c0b0e2a — the export
 compiles with emulate_precision_casts, so every eager bf16 rounding of MU's model code is a real one); vLLM PR #75696

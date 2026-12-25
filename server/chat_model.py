@@ -29,11 +29,11 @@ answer, commentary = an update between calls, any other = a tool (its body one <
 Efforts (the template's reasoning_effort low / medium / high / xhigh → "Reasoning strength: 8 / 32 / 256 / 512" in the
 system message, default xhigh; the card: "low, medium, high, or xhigh. The default is xhigh"): the common mapping —
 minimal → low; low, medium, high, xhigh as named; max → xhigh (the top); none named → xhigh. The template has no off:
-none / no_think / enable_thinking false → the server's off (boss D3, Nano's precedent): the default effort's prompt
+none / no_think / enable_thinking false → the server's off (Nano's precedent): the default effort's prompt
 (xhigh's system message: off and on share the prompt up to its end) with the generation prompt followed by
 ` to=user<|message|>` — the form the template writes for an assistant turn without reasoning — so the reply starts in
 the answer's body. A next turn renders that reply the same way: nothing to give back (Rendered.tail 0). With tools
-offered (boss 12-23, D3 amended) off renders the official lowest level instead: low's prompt ("Reasoning strength:
+offered, off renders the official lowest level instead: low's prompt ("Reasoning strength:
 8.") ending at the bare generation prompt, nothing forced — muse rejects off (muse-inference _glimmer_chat.py:19-36,
 serving/serve.py:430-436) and its lowest is low; the model opens every reply with ` to=self` (glfix glnode.md: ` to=user`
 −10, a tool −15), so budget 0 there turned calls into words. Rendered.no_think stays for the hook (unused here).
@@ -47,7 +47,7 @@ message); once the server closed the thinking or the budget is spent (budget 0: 
 writes becomes the answer's (think_answer: "=self" → "=user", then <|message|> forced) — header positions only, so
 `to=self` in body text stays text.
 
-tool_choice required / named (FORCE_TOOL_CHOICE, boss 12-19: forced as the other engines force it; False = the
+tool_choice required / named (FORCE_TOOL_CHOICE: forced as the other engines force it; False = the
 official servers' native decode — vLLM supports_required_and_named False, SGLang parses_required_natively): the call's
 opening is a whole message as the template writes a call — `<|start|>assistant to=NAME<|message|><atem:function_calls>
 \\n<atem:invoke name="NAME` (the name's last piece left to the model when it would merge with `">`) — forced where the
@@ -109,7 +109,7 @@ OFF_HEADER = " to=user" + MESSAGE           # thinking off: after the generation
 COMMENTARY_CONTENT = True                   # to=commentary bodies: content (muse-inference, SGLang; False: dropped —
 #                                             vLLM's Glimmer profile, the checkpoint's response_template)
 CONTENT_SEP = "\n\n"                        # between a reply's visible messages (muse-inference: "\n\n".join)
-FORCE_TOOL_CHOICE = True                    # tool_choice required / named forced (boss 12-19); False: decoded natively
+FORCE_TOOL_CHOICE = True                    # tool_choice required / named forced; False: decoded natively
 
 # the common Jinja frame's names (proto/render.py reads them; chat.Chat is replaced by this file's Chat)
 THINK = THINK_END = CALLS = CALLS_END = CALL = CALL_END = ""
@@ -124,7 +124,7 @@ OFF_CLOSES_THINK = False
 # ---- efforts ----------------------------------------------------------------------------------------------------------
 EFFORT_LEVEL = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh"}
 EFFORT_DEFAULT = "xhigh"   # the template's default (reasoning_effort | default('xhigh'))
-OFF_TOOLS_LEVEL = "low"    # thinking off with tools offered: the official lowest level (boss 12-23)
+OFF_TOOLS_LEVEL = "low"    # thinking off with tools offered: the official lowest level
 TEMPLATE_EFFORTS = ("low", "medium", "high", "xhigh")
 
 
@@ -311,7 +311,7 @@ class Chat:
         """→ Rendered. thinking on: the prompt ends with the generation prompt `<|start|>assistant` (the reply writes
         its header); off: + ` to=user<|message|>` (template text: the answer's header, so the reply is the answer) —
         with tools offered the official low form (low's prompt, the bare generation prompt, the reply thinks as at
-        low — boss 12-23)."""
+        low)."""
         if not thinking and tools and add_generation_prompt:
             thinking, level = True, OFF_TOOLS_LEVEL  # (the official lowest level: the reply as at low)
         try:
@@ -603,7 +603,7 @@ class _Spent(Exception):
 
 class ToolArgs:
     """muse-inference's lossless ATEM scalar conversion (serving/tool_parsers/schema.py @ 3c0b0e2a ToolSchema.coerce,
-    _property, _declares; boss 12-21: the official side): a parameter's raw text typed by the tool's `parameters` JSON
+    _property, _declares; the official side): a parameter's raw text typed by the tool's `parameters` JSON
     Schema — the key's schema (properties, additionalProperties, $ref to a local fragment, anyOf / oneOf / allOf), then
     null when it says "null" and declares null; the raw text unchanged when it declares string and the text is a valid
     string for it; true / false (any case, stripped) when it declares boolean; else JSON (a JSON string, NaN or
