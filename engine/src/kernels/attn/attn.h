@@ -33,11 +33,15 @@
 //   RoPE     S layers, pairs (i, i + 64), i < 64 (NEOX: the HF export permuted q / k rows, VL:1486-1488; muse's
 //            re-interleaved rows, convert_hf_checkpoint.py:296-298, are the same pairs) of the bf16 x (q1 or n):
 //            a = x_i, b = x_{i+64}: y_i = bf16( fl(a·c) − fl(b·s) ), y_{i+64} = bf16( fl(b·c) + fl(a·s) ) (G layers: x)
-//   KV row   K = the rounded bf16 k above, V = the projection's bf16 v; by layer kind and [model] kv_dtype:
-//            muse-inference's SM120 export, --kv-cache-dtype nvfp4 — source_transformations/cuda.py:848-851
-//            nvfp4_kv_layer_dtypes; the DFlash-2 drafter's KV bf16, model/dflash.h):
-//            S layers  bf16 (both settings): k and v as they are
-//            G layers  "nvfp4" (the default): muse's NVFP4 KV (ExecuTorch backends/cuda/triton/kernels/nvfp4_kv.py
+//   KV row   K = the rounded bf16 k above, V = the projection's bf16 v; by layer kind and [model] kv_dtype (the
+//            layout of muse-inference's SM120 export, --kv-cache-dtype nvfp4 — source_transformations/cuda.py:848-851
+//            nvfp4_kv_layer_dtypes: S layers and the DFlash-2 drafter bf16, model/dflash.h; the G layers' form by
+//            kv_dtype):
+//            S layers  bf16 (every setting): k and v as they are
+//            G layers  "fp8" (the default, 12-26): e4m3_rn(x) of the bf16 k / v, unit scale, saturating at ±448 (the
+//                      library's kFmtFp8, dev.cuh fp8x4 — SGLang's --kv-cache-dtype fp8_e4m3 with no checkpoint
+//                      scales, the 1.0.x form); read back exactly (e4m3 is exact in bf16)
+//                      "nvfp4": muse's NVFP4 KV (ExecuTorch backends/cuda/triton/kernels/nvfp4_kv.py
 //                      @3c0b0e2a; the library's kFmtNvfp4, common kernels/gqa/dev.cuh nv4_pack / nv4_group): per head 8
 //                      blocks of 16, s = e4m3_rn(min(max(fl(amax · fp32(1/6)), 0), 448)) (unit global scale),
 //                      r = s > 0 ? fl(1 ⊘ s) : 0, code = e2m1_rn(fl(x · r)) (+0 codes where s = 0); K's blocks in muse's
@@ -46,7 +50,7 @@
 //                      read back exactly (e2m1 · e4m3 is exact in bf16)
 //                      "bf16": as the S layers
 //   scores   log2 domain: s = fl(q·k · fp32(128^-½ · log2 e)) (the library's kC1: SDPA's default scale on the scaled q),
-//            q·k a bf16 MMA chain over d = 0 … 127 (fp32) on the stored values (NVFP4 read back exactly in bf16), masked
+//            q·k a bf16 MMA chain over d = 0 … 127 (fp32) on the stored values (FP8 / NVFP4 read back exactly in bf16), masked
 //            −inf (S: keys t − 2047 … t; G: 0 … t)
 //   softmax  online over key tiles at absolute positions (ascending): m' = max(m, max s), α = ex2(m − m'),
 //            p = ex2(s − m') (ex2.approx.ftz), l = l·α + Σp (fixed order), o = o·α + bf16(p)·V (bf16 MMA, fp32)
@@ -63,8 +67,9 @@
 // and prefill-kind differ in the last bits (split vs one pass: the prefill rule).
 //
 // Caches (core/cache.h; one layer's view each call): S rows bf16 K[kvh][128] ‖ V[kvh][128], 512·kvh B (Ergo's sliding /
-// Inkling's bf16 form); G rows NVFP4 144·kvh B — K codes [kvh][64] ‖ V codes [kvh][64] ‖ the scales [kvh][K 8 ‖ V 8]
-// (the library's record, INT4's geometry) — or bf16 512·kvh B (kv_dtype "bf16"):
+// Inkling's bf16 form); G rows FP8 e4m3 K[kvh][128] ‖ V[kvh][128], 256·kvh B (kv_dtype "fp8", Ergo's global form), NVFP4
+// 144·kvh B — K codes [kvh][64] ‖ V codes [kvh][64] ‖ the scales [kvh][K 8 ‖ V 8] (the library's record, INT4's
+// geometry; "nvfp4") — or bf16 512·kvh B ("bf16"):
 //   G   paged positional rows (PageView, ratio 1, split 1)
 //   S   a ring a slot (Caches::ring_kind, kAttnRing rows a slot); position p → row p mod kAttnRing. kAttnRing = 2048 +
 //       kAttnSpecRows ≥ the window + the rows one decode-kind step adds, so a step's writes never land on a row a row of
@@ -74,7 +79,7 @@
 // The decode-kind chunk count kAttnMaxCh 24 (Inkling's; ≥ the S layers' 18): at long context a verify of 9–16 rows a
 // sequence is 2 row tiles of 8 warps × 24 chunks = 48 CTAs at kvh 1 (one an SM, 48 SMs) — both row tiles of a chunk run
 // in the same wave, so a chunk's KV rows come from DRAM once and from L2 for the other tile (a G layer's KV at 128K is
-// 18 MiB a rank in NVFP4, 64 MiB bf16; L2 24 MiB): TP2 bf16 1 × 16 at 1M 1.20× the bytes floor (12-19). At kvh 2 (TP1) the
+// 32 MiB a rank in FP8, 18 MiB NVFP4, 64 MiB bf16; L2 24 MiB): TP2 bf16 1 × 16 at 1M 1.20× the bytes floor (12-19). At kvh 2 (TP1) the
 // two KV heads make it 96 items: the second row tile runs a wave later and reads its chunk from DRAM again (1M bf16
 // 2.07×) — P2928 (below) is the library's decode item order with a chunk's row tiles adjacent (glim-u2).
 //
@@ -85,7 +90,7 @@
 //   P2910 attn_dec_tile  decode-kind core, G layers: the row tile from the step's rows a sequence (≤ 4: 4 warps, 5: 5,
 //                        more: 8 warps — 8 rows = 128 (token, head) rows, 1 CTA an SM)
 //   P2911 attn_pf_pvqk   prefill-kind core as the library's turns kernel (common kernels/gqa/pf_turns.cuh: bf16 rows read
-//                        in place, NVFP4 rows converted under the other group's turn)
+//                        in place, FP8 / NVFP4 rows converted under the other group's turn)
 //   P2912 attn_pf_lean   with P2911: O·α skipped when a warp's α are all 1 (exact), a tile of consecutive rows loaded from
 //                        one base pointer
 //   P2928 attn_dec_rowin decode-kind core, G layers: the library's decode item order (core.cuh pv 64) — a sequence's
@@ -94,11 +99,12 @@
 //   P2929 attn_dec_turns decode-kind core, G layers with 8-warp row tiles (P2910): the library's decode turns kernel
 //                        (common kernels/gqa/dec_turns.cuh, P2911's schedule on the decode items and 32-key tiles): two
 //                        groups of 4 warps, one turn a tile, each group's softmax under the other's turn
-//   P2930 attn_dec_pair  with P2929, NVFP4 rows: two 32-key tiles a turn (128 MMAs a warp, a 64-key block, 84 KiB) — the
-//                        compute-bound form (FP8 rows 12-19: measured; NVFP4: estimate, more so — its bytes floor is
-//                        0.47× the mma.sync floor at 16 rows a sequence); bf16 rows keep one tile a turn
-//   (P2928 / P2929 / P2930 on steps with attn_dec_long(rows.pmax, kvh, fmt): bf16 KV at kvh 1 from position 64K, NVFP4
-//   at every length — FP8's rule 12-19, NVFP4's not measured yet)
+//   P2930 attn_dec_pair  with P2929, FP8 / NVFP4 rows: two 32-key tiles a turn (128 MMAs a warp, a 64-key block, 96 / 84
+//                        KiB) — the compute-bound form (FP8 rows 12-19: 5–11 % at 128K / 1M, measured; NVFP4: estimate,
+//                        more so — its bytes floor is 0.47× the mma.sync floor at 16 rows a sequence); bf16 rows keep one
+//                        tile a turn
+//   (P2928 / P2929 / P2930 on steps with attn_dec_long(rows.pmax, kvh, fmt): bf16 KV at kvh 1 from position 64K, FP8 and
+//   NVFP4 at every length — FP8's rule 12-19, NVFP4's not measured yet)
 // Every decode-kind launch (M ≤ 64) is PDL when P380 dec_pdl is on. All launches are graph-capturable (no host sync,
 // rows from device arrays, workspaces from the caller).
 #pragma once
@@ -130,15 +136,19 @@ constexpr float kAttnEps = 1e-5f;        // rms_norm_eps (the weightless qk-norm
 constexpr float kAttnQScale = 3.87f;     // qk_scale_factor: muse's q_scale 43.7840518911 / √128 in fp32 (on q, prep)
 constexpr double kAttnTheta = 5e5;       // rope_theta (S layers)
 
-// a layer's cache row form (the GQA library's codes kFmtBf16 / kFmtNvfp4): S layers bf16; G layers [model] kv_dtype —
-// "nvfp4" (the default) | "bf16"
-enum AttnKvFmt : int { kAttnKvBf16 = 0, kAttnKvNvfp4 = 3 };
+// a layer's cache row form (the GQA library's codes kFmtBf16 / kFmtFp8 / kFmtNvfp4): S layers bf16; G layers [model]
+// kv_dtype — "fp8" (the default) | "nvfp4" | "bf16"
+enum AttnKvFmt : int { kAttnKvBf16 = 0, kAttnKvFp8 = 1, kAttnKvNvfp4 = 3 };
+inline const char* kv_name(int fmt) { return fmt == kAttnKvFp8 ? "fp8" : fmt == kAttnKvNvfp4 ? "nvfp4" : "bf16"; }
 
 // a rank's shape for kvh KV heads (1: TP2, 2: TP1)
 constexpr int attn_qheads(int kvh) { return kAttnGqa * kvh; }
 constexpr int attn_qcols(int kvh) { return kAttnGqa * kvh * kAttnHd; }  // q / gate / y columns (2048 · kvh)
-// a KV row: bf16 K[kvh][128] ‖ V[kvh][128] (512·kvh B) or the NVFP4 record (2·kvh · (64 codes + 8 scales) = 144·kvh B)
-constexpr int attn_row_bytes(int kvh, int fmt) { return fmt == kAttnKvBf16 ? 4 * kvh * kAttnHd : 144 * kvh; }
+// a KV row: bf16 K[kvh][128] ‖ V[kvh][128] (512·kvh B), e4m3 (256·kvh B) or the NVFP4 record (2·kvh · (64 codes + 8
+// scales) = 144·kvh B)
+constexpr int attn_row_bytes(int kvh, int fmt) {
+  return fmt == kAttnKvBf16 ? 4 * kvh * kAttnHd : fmt == kAttnKvFp8 ? 2 * kvh * kAttnHd : 144 * kvh;
+}
 
 // The step's rows (device arrays). Rows of sequence b are seq[b] … seq[b + 1] − 1, consecutive positions, one slot.
 // A sequence whose first position is < 0 is padding (no cache writes, outputs unspecified); a sequence of no rows
@@ -184,7 +194,7 @@ struct AttnW {
 
 // A layer's cache (above): G layers `pages` (rows of attn_row_bytes(kvh, fmt)), S layers `ring` (slot s at ring +
 // s·ring_stride bytes, kAttnRing rows of attn_row_bytes(kvh, kAttnKvBf16)); fmt = the layer's form: S kAttnKvBf16, G
-// [model] kv_dtype's (kAttnKvNvfp4 | kAttnKvBf16).
+// [model] kv_dtype's (kAttnKvFp8 | kAttnKvNvfp4 | kAttnKvBf16).
 struct AttnKv {
   PageView pages;
   uint8_t* ring = nullptr;

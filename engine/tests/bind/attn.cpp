@@ -1,8 +1,8 @@
 // Test binding for the attention family (engine/src/kernels/attn/attn.cu): every entry of attn.h on caller-owned
 // tensors (empty tensor = null pointer), both worlds (kvh 1 / 2) and a layer's row forms (fmt 0 bf16 — S layers, and G at
-// kv_dtype bf16 —, 3 nvfp4 — G layers). Caches: G = a page pool [pages, page_rows, row] + a page table [slots, np]
-// (int64 device addresses); S = a ring [slots, kAttnRing, row] (rows as uint8); row = attn_row_bytes(kvh, fmt): 512·kvh
-// (bf16) or 144·kvh (the NVFP4 record) bytes.
+// kv_dtype bf16 —, 1 fp8 and 3 nvfp4 — G layers). Caches: G = a page pool [pages, page_rows, row] + a page table
+// [slots, np] (int64 device addresses); S = a ring [slots, kAttnRing, row] (rows as uint8); row = attn_row_bytes(kvh,
+// fmt): 512·kvh (bf16), 256·kvh (e4m3) or 144·kvh (the NVFP4 record) bytes.
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
@@ -12,7 +12,7 @@
 namespace PLUS_NS {
 extern int g_attn_dec_nw;  // attn.cu: test override of P2910's warps (0: the rule)
 extern int g_attn_dec_cl;  // attn.cu: test override of P2931's cluster form (0: the rule, 1: always, −1: never)
-int attn_dec_cl_max();        // attn.cu: the cluster form's resident clusters (cudaOccupancyMaxActiveClusters)
+int attn_dec_cl_max(int fmt);  // attn.cu: the cluster form's resident clusters (cudaOccupancyMaxActiveClusters)
 }
 
 namespace {
@@ -101,7 +101,7 @@ void flush() {
 void patch(std::string name, bool on) { E::patch::set(name, on); }
 void dec_nw(int nw) { E::g_attn_dec_nw = nw; }
 void dec_cl(int cl) { E::g_attn_dec_cl = cl; }
-int cl_max() { return E::attn_dec_cl_max(); }
+int cl_max(int fmt) { return E::attn_dec_cl_max(fmt); }
 void pmax(int p) { g_pmax = p; }
 }  // namespace
 

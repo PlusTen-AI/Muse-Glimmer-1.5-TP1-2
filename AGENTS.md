@@ -36,7 +36,8 @@ and the API key if one was set.
    If not: a folder with ~20 GB free at the same path on both machines (on the head only with `weights_on = "head"`;
    the same path must be creatable on the worker), and whether to download now.
 3. Optional: a port other than 8888, an API key, fewer requests at once (16 on two machines, 8 on one), a smaller KV
-   pool, or the BF16 KV cache (`[model] kv_dtype = "bf16"`: every layer bf16, about half the tokens in the pool).
+   pool, or another KV cache form (`[model] kv_dtype`: `"nvfp4"` — Meta's engine's form, about 1.8× the tokens in the
+   pool — or `"bf16"`, every layer bf16, about half the tokens).
 
 ## 1. Prerequisites (on the head; with two machines the worker's are checked by step 4)
 
@@ -146,10 +147,10 @@ tail -f start.log
 
 It ends with `[start] ready · N s · http://<head>:8888/v1` (the first start includes the image build, with two
 machines its copy to the worker, and the engine's build; a later start about a minute). Two machines, before it:
-`[kv pool] rank0 · … · 80.0 GiB · ≈ 43.6M tokens …` and `[serve] … · 16 slots · KV pool 80.0 GiB · ≤ 1,048,576 tokens a
+`[kv pool] rank0 · … · 77–80 GiB · ≈ 24M tokens …` and `[serve] … · 16 slots · KV pool 77–80 GiB · ≤ 1,048,576 tokens a
 request · chunk 8192 · 15 drafts a round …` (as measured on two DGX Sparks; a pool well below that: report it). One machine:
 `[start] link · world 1: one node, no link`, `[comm] rank0 · TP1 · one GPU — no NCCL, no transport …`, then
-`[kv pool] rank0 · … · 70.3 GiB · ≈ 19.0M tokens · MemAvailable now …` and `[serve] … · 8 slots · KV pool 70.3 GiB · ≤
+`[kv pool] rank0 · … · 70.3 GiB · ≈ 10.7M tokens · MemAvailable now …` and `[serve] … · 8 slots · KV pool 70.3 GiB · ≤
 1,048,576 tokens a request …` (as measured on one DGX Spark; a pool well below that: report it). If a rank stops, the server goes down
 (two machines: both) and the line names the log folder (`.work/results/serve/`, one machine
 `.work/results/serve-tp1/`); read the last lines there and report them.
@@ -179,8 +180,9 @@ Tell the person:
   back as `reasoning_content`.
 - Tools (OpenAI `tools` / `tool_calls`; `tool_choice` `required` and a named function are forced), images
   (`image_url` parts) and video (`video_url` parts).
-- The weights run as Meta serves them. The KV cache is Meta's form by default (global layers NVFP4, window layers bf16);
-  `[model] kv_dtype = "bf16"` puts every layer in bf16 (about half the tokens in the pool). There is no other precision setting.
+- The weights run as Meta serves them. The KV cache is FP8 by default (global layers e4m3 with unit scale, window layers
+  bf16); `[model] kv_dtype = "nvfp4"` is Meta's engine's form (global layers NVFP4, about 1.8× the tokens in the pool),
+  `"bf16"` puts every layer in bf16 (about half the tokens). There is no other precision setting.
 - Up to 16 requests are served at once on two machines, 8 on one; more wait in line. One machine or two: the same
   precision; two are faster and hold a bigger KV pool.
 - `./start.sh status`, `./start.sh logs 100`, `./stop.sh`, `./start.sh restart` (one machine: `./start-tp1.sh status`,

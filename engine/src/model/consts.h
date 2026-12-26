@@ -6,8 +6,8 @@
 // o, lm_head W4A16 NVFP4 (bf16 activations, 16-bit weights bf16(e2m1 · fl(e4m3 / gs)), the sums not scaled; lm_head fp32
 // sums, the logit path rounds them to bf16 as muse's head; prompt rows' q‖k‖v‖gate / o on MXFP8); embedding NVFP4
 // gather bf16(e2m1 · fl(e4m3 / gs)); norms bf16 weights (the 4 a layer as fp32 of bf16(1 + w): muse's gain); vision q /
-// k / v / proj / fc2 MXFP8 W8A8, fc1 W4A16 NVFP4 (the checkpoint's); KV: S layers bf16, G layers [model] kv_dtype nvfp4
-// (muse's, unit global scale) | bf16.
+// k / v / proj / fc2 MXFP8 W8A8, fc1 W4A16 NVFP4 (the checkpoint's); KV: S layers bf16, G layers [model] kv_dtype fp8
+// (e4m3, unit scale; the default) | nvfp4 (muse's, unit global scale) | bf16.
 #pragma once
 
 constexpr int kHidden = 6656;                        // hidden_size

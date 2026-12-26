@@ -28,7 +28,9 @@ tools/ref/mg15_quant.py (muse_scale, nvfp4_w16, mx8_act / mx8_w, nvfp4_act, nvfp
     nvfp4_quantized_gemm.py:197-232, 411-466), gate = fl(acc_g · α), up = fl(acc_u · α), α = fl(fl(1 / gs_a) · pts) (:765-777),
     u = bf16(fl(fl(gate / fl(1 + exp(−gate))) · up)) (fp32 halves: nvfp4_gated_gemm.py:40-45, MU model.py:566-569
     swiglu_fp32); down W4A4 with its own input_scale; h = bf16(h1 + bf16(rms(z, 1e-8) · w'))
-    --kv nvfp4 (default: muse's deployed KV, MU cuda.py:848-851 nvfp4_kv_layer_dtypes): S layers bf16 (the rounded k,
+    --kv fp8 (default, 12-26): S layers bf16, G layers e4m3_rn(x) with unit scale, clamped to ±448 (SGLang
+    --kv-cache-dtype fp8_e4m3 with no checkpoint scales; the engine's kFmtFp8, saturating), read back exactly in bf16;
+    --kv nvfp4 (muse's deployed KV, MU cuda.py:848-851 nvfp4_kv_layer_dtypes): S layers bf16 (the rounded k,
     the projection's v), G layers NVFP4 per head row (16-blocks, unit global scale, CB nvfp4_kv.py — mg15_quant.nvfp4_kv)
     read back exactly in bf16; attention reads every key back from the cache (the pass's own rows too); --kv bf16:
     every layer bf16. The drafter's K / V stay bf16 (MU export/export_dflash.py:399, 1525).
@@ -57,7 +59,7 @@ accepted rows' cache and taps, rolls back the rest. Weights resident in the stor
 drafter + the vision tower), decoded per use.
 
   python3 tools/ref/mg15_ref.py --out <dir> [--model /models] [--draft /draft] [--names short,…] [--decode 16]
-        [--gen 48] [--tp 1|2] [--kv nvfp4|bf16] [--repeat short,image]
+        [--gen 48] [--tp 1|2] [--kv fp8|nvfp4|bf16] [--repeat short,image]
   python3 tools/ref/mg15_ref.py --compare <dirA> <dirB>      (every tensor's sha256 in the two runs)
 --repeat: after the dumps, those prompts once more in the same process into <out>/repeat, then the hash comparison of
 their files (the determinism check of the dump: same input → same bits).
@@ -69,7 +71,7 @@ Writes per prompt (P = sel_positions(T); Q = logit rows):
                             input, o_proj output (after the all-reduce), residual after attention, FFN input, down output,
                             layer output) · detail layers (0, 3, 48, 51): L{l}.q_lin [P,4096] · .k_lin [P,256] · .q
                             [P,32,128] (normed, × 3.87, roped: the engine's prep output) · .k / .v [T,2,128] (the cache
-                            rows as attention reads them: --kv nvfp4 G layers the NVFP4 values, exact in bf16) · G
+                            rows as attention reads them: --kv fp8 / nvfp4 G layers the e4m3 / NVFP4 values, exact in bf16) · G
                             layers with --kv nvfp4 also .kq / .vq [T,2,64] u8 (codes; K in muse's interleaved order) and .ks / .vs [T,2,8] u8 (e4m3
                             scale bytes) · .g [P,4096] (gate projection) · .o [P,4096] (attention output) · .og
                             [P,4096] (gated) · .gu [P,39936] (gate ‖ up: the fp32 halves fl(acc · α) rounded to bf16 for
@@ -452,6 +454,8 @@ class Target:
             v = v.view(M, c.NKV, c.HD)
             if S:
                 q, k = rope(q, pos, self.inv), rope(k, pos, self.inv)
+            if kvd == "fp8" and not S:         # G layers' e4m3 rows (every key read back from the cache, own rows too)
+                k, v = fp8_kv(k), fp8_kv(v)
             if kvd == "nvfp4" and not S:       # G layers' NVFP4 rows (every key read back from the cache, own rows too)
                 # K's 16-blocks in muse's row order: its converter interleaves every layer's k rows (G convert_hf_checkpoint.py
                 # :296-298 interleave_rotary_rows: native 2m = HF m, 2m + 1 = HF m + 64), so a block is HF dims 8b … 8b + 7 ‖
@@ -629,6 +633,13 @@ def save(path, d, hashes):
     d = {k: v.detach().contiguous().cpu() for k, v in d.items()}
     save_file(d, path)
     hashes[os.path.basename(path)] = {k: sha(v) for k, v in sorted(d.items())}
+
+
+def fp8_kv(x):
+    """a G layer's FP8 KV row (kv fp8): e4m3_rn(x) with unit scale — SGLang --kv-cache-dtype fp8_e4m3 with the
+    checkpoint's scales (none: k_scale = v_scale = 1.0) —, clamped to ±448 (the engine's satfinite store; k is qk-normed),
+    as the exact bf16 values attention reads"""
+    return x.float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn).to(BF)
 
 
 def new_kv(c, tmax, kvd):
@@ -813,9 +824,10 @@ def main():
     ap.add_argument("--decode", type=int, default=16)
     ap.add_argument("--gen", type=int, default=48, help="tokens the DFlash-2 greedy rounds produce")
     ap.add_argument("--tp", type=int, default=1, choices=(1, 2))
-    ap.add_argument("--kv", choices=("nvfp4", "bf16"), default="nvfp4",
-                    help="the target's KV cache rows: nvfp4 = muse-inference's deployed form (S layers bf16, G layers "
-                         "NVFP4 with a unit global scale), bf16 = every layer bf16")
+    ap.add_argument("--kv", choices=("fp8", "nvfp4", "bf16"), default="fp8",
+                    help="the target's KV cache rows: fp8 = the engine's default (S layers bf16, G layers e4m3 with "
+                         "unit scale), nvfp4 = muse-inference's deployed form (S layers bf16, G layers NVFP4 with a unit "
+                         "global scale), bf16 = every layer bf16")
     ap.add_argument("--repeat", default="", help="prompts run once more into <out>/repeat, then compared bitwise")
     ap.add_argument("--compare", nargs=2, default=None)
     a = ap.parse_args()

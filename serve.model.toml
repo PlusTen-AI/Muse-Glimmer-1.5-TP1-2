@@ -11,10 +11,10 @@
 #                   alone: its copy round ≤ decode.copy_rows 64). A slot's fixed
 #                   state (mapped from the KV pool at its first step): the 39 window layers' 2,112-row rings (bf16) +
 #                   the drafter's 5 window rings (2,176 rows, bf16) — 122.9 MiB world 1, 61.5 MiB a node world 2,
-#                   either kv_dtype (server/model.py SLOT_BYTES)
-#   server.context  1,048,576 (the model's positions); the 13 global layers' K / V a token: 3,744 B world 1 at kv_dtype
-#                   nvfp4, 1,872 B on each node world 2 (heads split); bf16 13,312 / 6,656 B (server/model.py
-#                   TOKEN_BYTES)
+#                   every kv_dtype (server/model.py SLOT_BYTES)
+#   server.context  1,048,576 (the model's positions); the 13 global layers' K / V a token: 6,656 B world 1 at kv_dtype
+#                   fp8, 3,328 B on each node world 2 (heads split); nvfp4 3,744 / 1,872 B; bf16 13,312 / 6,656 B
+#                   (server/model.py TOKEN_BYTES)
 #   server.checkpoints  each a copy of a slot's window rings at its position (the global layers' rows stay)
 #   decode.draft    DFlash-2 (the checkpoint's assistant, W4A16 NVFP4): a block of 15 drafts a round; how many a round
 #                   verifies: the drafter rule (12-13)
@@ -99,12 +99,13 @@ prediction = true
 # reserved by the post-load check — DeepSeek-V4.1's / Nano's cap
 graph_cap = 128
 # kv_dtype: the 13 global layers' K / V cache (MG15_MODEL_KV_DTYPE); the 39 window layers' rings and the DFlash-2
-# drafter's rings are bf16 either way (muse-inference's SM120 export: nvfp4_kv_layer_dtypes, export_dflash bf16 KV).
-#   "nvfp4" (default: the numerics of Meta's muse-inference SM120 NVFP4 path, --kv-cache-dtype nvfp4): its
-#     NVFP4 KV — e2m1 codes with an e4m3 scale a block of 16, unit global scale, read back exactly (attn.h "KV row");
-#     3,744 B a token world 1 / 1,872 B a rank world 2.
+# drafter's rings are bf16 every way (muse-inference's SM120 export: nvfp4_kv_layer_dtypes, export_dflash bf16 KV).
+#   "fp8" (default, 12-26): e4m3 with unit scale, saturating at ±448 (SGLang's --kv-cache-dtype fp8_e4m3 with no
+#     checkpoint scales), read back exactly; 6,656 B a token world 1 / 3,328 B a rank world 2.
+#   "nvfp4" (Meta's muse-inference SM120 NVFP4 path, --kv-cache-dtype nvfp4): its NVFP4 KV — e2m1 codes with an e4m3
+#     scale a block of 16, unit global scale, read back exactly (attn.h "KV row"); 3,744 / 1,872 B a token.
 #   "bf16" (the bf16 cache of the reference stacks): the global layers in bf16 as well, 13,312 / 6,656 B a token.
-kv_dtype = "nvfp4"
+kv_dtype = "fp8"
 # ablit (MG15_MODEL_ABLIT): "" = off (default: the forward as always). "on": OpenUncensored's refusal edit at run time —
 # their Muse-Glimmer-1.5-30B-Uncensored's abliteration_edit.safetensors (@ c3dfca9f, 6,983,184 B; published unchanged as
 # Plus-Ten/Muse-Glimmer-1.5-Uncensored-Edit — server/model.py ABLIT_RELEASE): per layer a unit v and a strength s for
@@ -135,14 +136,15 @@ slots = 16
 # the pool measured at world 2 (S3 srv2, A–B 12-19): memory_free_gib 20 gave 81.5 GiB a rank and MemAvailable A 19.1 /
 # B 22.3 GiB after ready (rank 0 holds the tower) — fixed here (memory_free_gib still applies). The pool is a size in
 # GiB: the KV forms change what it holds, not what it takes (the S / drafter rings come out of it too), so the value
-# stays with kv_dtype nvfp4 and its bf16 rings (glfix2 12-21; the S rows' prefill workspace +2 MiB) — estimate: 16 slots'
-# rings 0.96 GiB, the rest at 1,872 B: measured 12-23 ≈ 44.15M tokens a rank (fp8 12-19: ≈ 25.8M)
+# stays with kv_dtype fp8 and its bf16 rings (1.1.11, 12-26) — 16 slots' rings 0.96 GiB, the rest at 3,328 B a token:
+# measured 12-26 ≈ 24.15M tokens a rank (a pool of 77.1 GiB on a pair with 1.56 GiB less MemTotal a node; the full 80
+# GiB ≈ 24.5M, estimate); nvfp4 at 1,872 B: measured 12-23 ≈ 44.15M
 kv_pool_gib = 81.0
 
 [world.1.server]
 slots = 8
 # the pool measured at world 1 (S3 srv1, D alone 12-19): memory_free_gib 20 gave 72.8 GiB and MemAvailable 19.7 GiB
 # after ready — fixed here so every node gets the same pool (memory_free_gib still applies). The same value with
-# kv_dtype nvfp4 (as world 2; the prefill workspace +4 MiB) — estimate: 8 slots' rings 0.96 GiB, measured 12-23
-# ≈ 19.44M tokens at 3,744 B (fp8 12-19: ≈ 11.6M)
+# kv_dtype fp8 (as world 2) — 8 slots' rings 0.96 GiB, the rest at 6,656 B a token: ≈ 10.9M tokens (estimate from
+# nvfp4's measured 12-23 ≈ 19.44M at 3,744 B)
 kv_pool_gib = 72.0

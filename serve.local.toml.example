@@ -48,8 +48,8 @@ weights = "/data/models/Muse-Glimmer-1.5-30B-NVFP4"
 # memory_hard_floor_gib = 2.0       # below this 503 at once and no new step graphs; also the start check after the pool
 
 # [model]
-# kv_dtype = "nvfp4"                # the global layers' KV cache: "nvfp4" (muse-inference's NVFP4 KV) or "bf16" (3.6×
-#                                   # the bytes a token, ~0.28× the tokens in the pool); window layers and drafter bf16
+# kv_dtype = "fp8"                  # the global layers' KV cache: "fp8" (e4m3, unit scale), "nvfp4" (muse-inference's
+#                                   # NVFP4 KV, 0.56× the bytes a token) or "bf16" (2×); window layers and drafter bf16
 
 # [decode]
 # draft = true                      # speculative decoding with the DFlash-2 drafter (false = plain decoding, not loaded)

@@ -131,16 +131,17 @@ def verify_note(S):
     return "verify lengths by the round-cost table (drafter rule 12-13; measured 12-23, world %d)" % _world(S)
 
 
-KV_DTYPES = ("nvfp4", "bf16")
+KV_DTYPES = ("fp8", "nvfp4", "bf16")
 
 
 def kv_dtype(S):
     """[model] kv_dtype (the 13 global layers' K / V cache; the window layers' rings and the drafter's are bf16 either
-    way): "nvfp4" (default: muse-inference's SM120 export, --kv-cache-dtype nvfp4 — e2m1 codes, an e4m3
-    scale a block of 16, unit global scale) or "bf16" (the global layers in bf16 too)"""
-    kd = str(S.get("model", {}).get("kv_dtype", "nvfp4"))
+    way): "fp8" (default, 12-26: e4m3 with unit scale, saturating — SGLang's --kv-cache-dtype fp8_e4m3 with no
+    checkpoint scales), "nvfp4" (muse-inference's SM120 export, --kv-cache-dtype nvfp4 — e2m1 codes, an e4m3 scale a
+    block of 16, unit global scale) or "bf16" (the global layers in bf16 too)"""
+    kd = str(S.get("model", {}).get("kv_dtype", "fp8"))
     if kd not in KV_DTYPES:
-        raise ValueError(f"model.kv_dtype {kd!r}: nvfp4 or bf16")
+        raise ValueError(f"model.kv_dtype {kd!r}: fp8, nvfp4 or bf16")
     return kd
 
 
@@ -280,7 +281,7 @@ def init_extra(S):
     """init's cfg.extra: draft_dir — the DFlash-2 assistant's folder (empty: the folder of MG15_DFLASH2, the launcher's
     mount of EXTRA_FILES, else beside the checkpoint: ../Muse-Glimmer-1.5-30B-NVFP4-assistant); graph_cap — step graphs
     kept (serve.model.toml [model], the bound on graph memory after start); kv_dtype — the global layers' K / V cache
-    (nvfp4 | bf16);
+    (fp8 | nvfp4 | bf16);
     ablit — the edit file in the container ("" = off; ablit() above). S None (tests): the defaults < serve.local.toml <
     MG15_MODEL_KV_DTYPE, MG15_MODEL_ABLIT etc. Rank 0 of the server says the ablit line when it is on."""
     import sys
@@ -330,11 +331,11 @@ RANK1_LESS_GIB = 2.0     # world 2: rank 1 holds no tower (its weights 1.655 + o
 RANK0_GIB = 1.9
 CHUNK_GIB = 0.6          # per 4096 chunk rows above 4096: activations 6656 + FFN 19968 (TP2 half) wide (estimate)
 # growing caches a token on one rank: the 13 global layers' K + V, 2 heads (world 2 splits them: one a rank) — a
-# head's K or V 72 B at kv_dtype nvfp4 (default: 64 code bytes + 8 e4m3 scales, attn.h attn_row_bytes) → 3,744 B world
-# 1 / 1,872 B world 2; bf16 256 B → 13,312 / 6,656. The constants below follow [model] kv_dtype as the files /
+# head's K or V 128 B at kv_dtype fp8 (default: e4m3, attn.h attn_row_bytes) → 6,656 B world 1 / 3,328 B world 2;
+# nvfp4 72 B (64 code bytes + 8 e4m3 scales) → 3,744 / 1,872; bf16 256 B → 13,312 / 6,656. The constants below follow [model] kv_dtype as the files /
 # MG15_MODEL_KV_DTYPE set it at import; the server and the test tools read the hooks token_bytes(S) / slot_bytes(S)
 # (settings.model_bytes: --set too)
-HEAD_BYTES = {"nvfp4": 72, "bf16": 256}  # one head's K (or V) of one token in the global layers' rows
+HEAD_BYTES = {"fp8": 128, "nvfp4": 72, "bf16": 256}  # one head's K (or V) of one token in the global layers' rows
 
 
 def _files_kv_dtype():
@@ -342,7 +343,7 @@ def _files_kv_dtype():
         import settings  # (server/settings.py, stdlib only)
         return kv_dtype(settings.load())
     except Exception:  # (a tool without the settings files: the default)
-        return "nvfp4"
+        return "fp8"
 
 
 def _token_bytes(world, kd):

@@ -80,8 +80,8 @@ struct EngineCfg {
   int logit_rows = 64;    // rows a step may return logits for (decode / verify: slots × 16)
   bool draft = false;     // make the DFlash-2 drafter (init's cfg.draft and P3301 dflash2; its files readable)
   std::string draft_dir;  // its folder (cfg.extra draft_dir; empty: MG15_DFLASH2's folder, /draft, beside the checkpoint)
-  int kv_fmt = kAttnKvNvfp4;  // [model] kv_dtype: the G layers' KV, kAttnKvNvfp4 (default) | kAttnKvBf16 (the S
-                              // layers' and the drafter's: bf16 always)
+  int kv_fmt = kAttnKvFp8;  // [model] kv_dtype: the G layers' KV, kAttnKvFp8 (default, 12-26) | kAttnKvNvfp4 |
+                            // kAttnKvBf16 (the S layers' and the drafter's: bf16 always)
   // step graphs kept with P531 graph_cache (least recently used out; serve.model.toml [model] graph_cap)
   int graph_cap = 128;
   // [model] ablit (cfg.extra ablit): OpenUncensored's edit file as this rank sees it — empty: off (the forward as
@@ -205,7 +205,7 @@ class Engine {
  private:
   EngineCfg c_;
   int kvh_ = 1, qcols_ = 2048, qkvg_ = 4352, ffn_r_ = kFfn / 2, vocab_r_ = kVocab / 2;
-  int row_kv_ = 144, row_ring_ = 512;  // bytes of a G layer's KV row (kv_fmt), of an S layer's (bf16: ring, kvw)
+  int row_kv_ = 256, row_ring_ = 512;  // bytes of a G layer's KV row (kv_fmt), of an S layer's (bf16: ring, kvw)
   std::unique_ptr<Weights> w_;
   std::unique_ptr<Comm> comm_;
   std::unique_ptr<PComm> pc_;
