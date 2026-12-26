@@ -15,7 +15,9 @@ num_frames 600, max_video_frame_tokens 256, video_compression_ratio 4).
   picture, uint8 out (the processor's resample 1; muse-inference vision/preprocess.h resize_rgb_lanczos reproduces
   Pillow's LANCZOS bit for bit on its uint8 RGB, then normalises; SGLang's stand-in BICUBIC not taken),
   the frame repeated over the temporal patch. Grid (1, h, w) in 14-px patches; tokens h·w / 4.
-- video: decoded by OpenCV (vLLM's default loader; the frame count from the container, corrected by an end seek), frames
+- video: decoded by OpenCV (vLLM's default loader; the frame count from the container, corrected by an end seek) in a
+  child process (a native decoder crash is that clip's 400, not the server's end; uncompressed bottom-up 24-bit AVI, on
+  which OpenCV 5.0.0 dies, read top-down and turned over: the same pixels), frames
   at linspace(0, n − 1, k) with k = int(n · 2 / source fps) clamped to [2, min(600, n)] and cut to an even count (vLLM
   _sample_video_indices = SGLang sample_frame_indices; an unknown rate counts as 24, SGLang's), padded to an even
   count with the last, each resized by PIL's LANCZOS (both) to the grid nearest the aspect ratio under 256 cells of
@@ -209,12 +211,55 @@ def _cv2_stream_api(vr):
     return None
 
 
+def _avi_bottom_up_dib(data: bytes):
+    """the byte offset of biHeight when data is an AVI whose one video stream is uncompressed bottom-up 24-bit RGB
+    (BI_RGB, biHeight > 0); else None. OpenCV 5.0.0's FFmpeg path dies (SIGSEGV in retrieve) on those frames — BGR24 in,
+    BGR24 out, rows bottom-up (a negative row stride); 32-bit and top-down ones decode — so _Clip reads them as
+    top-down (biHeight negated, the same rows) and turns each frame back over: the same pixels."""
+    def chunks(lo, hi):
+        while lo + 8 <= hi:
+            cid, n = data[lo:lo + 4], struct.unpack_from("<I", data, lo + 4)[0]
+            if lo + 8 + n > hi:
+                return
+            yield cid, lo + 8, n
+            lo += 8 + n + (n & 1)
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"AVI ":
+        return None
+    hits, vids = [], 0
+    for cid, lo, n in chunks(12, len(data)):
+        if cid != b"LIST" or data[lo:lo + 4] != b"hdrl":
+            continue
+        for sid, slo, sn in chunks(lo + 4, lo + n):
+            if sid != b"LIST" or data[slo:slo + 4] != b"strl":
+                continue
+            kind = None
+            for k, klo, kn in chunks(slo + 4, slo + sn):
+                if k == b"strh" and kn >= 4:
+                    kind = data[klo:klo + 4]
+                elif k == b"strf" and kind == b"vids":
+                    vids += 1
+                    if kn >= 20:
+                        h, bits, comp = struct.unpack_from("<i", data, klo + 8)[0], \
+                            struct.unpack_from("<H", data, klo + 14)[0], struct.unpack_from("<I", data, klo + 16)[0]
+                        if comp == 0 and bits == 24 and h > 0:
+                            hits.append(klo + 8)
+        break
+    return hits[0] if vids == 1 and len(hits) == 1 else None
+
+
 class _Clip:
-    """an encoded clip opened by OpenCV: (w, h, frame count, source fps); read(picks) → the picked frames resized"""
+    """an encoded clip opened by OpenCV: (w, h, frame count, source fps); read(picks) → the picked frames resized.
+    In the server it runs in a child process (_ClipProc): a decoder that dies takes only that child with it."""
 
     def __init__(self, data: bytes):
         import cv2
         import cv2.videoio_registry as vr
+        at = _avi_bottom_up_dib(data)
+        self.flip = at is not None
+        if self.flip:
+            data = bytearray(data)
+            struct.pack_into("<i", data, at, -struct.unpack_from("<i", data, at)[0])
+            data = bytes(data)
         self.cv2, self.stream = cv2, io.BytesIO(data)  # (OpenCV reads the stream through the capture's lifetime)
         try:
             self.cap = cv2.VideoCapture(self.stream, _cv2_stream_api(vr), [])
@@ -228,7 +273,9 @@ class _Clip:
             raise MediaError(f"video frame {self.w}x{self.h} is over the limit of {MAX_INPUT_PIXELS} pixels")
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         fps = cap.get(cv2.CAP_PROP_FPS)
-        if total > 0 and cap.set(cv2.CAP_PROP_POS_AVI_RATIO, 1.0):  # edit lists: the presentable frame count
+        # edit lists: the presentable frame count. Only above 2 frames (below it cannot change the count, and on a
+        # 1-frame clip OpenCV's rewind to frame 0 leaves nothing to grab: every 1-frame clip was a 400)
+        if total > 2 and cap.set(cv2.CAP_PROP_POS_AVI_RATIO, 1.0):
             visible = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
             at_end = not cap.grab()
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
@@ -252,6 +299,8 @@ class _Clip:
                 if idx in want:
                     ok, fr = cap.retrieve()
                     if ok and fr is not None and fr.size > 0:
+                        if self.flip:
+                            fr = np.ascontiguousarray(fr[::-1])
                         last = _resize_lanczos(cv2.cvtColor(fr, cv2.COLOR_BGR2RGB), *size)
                         out += [(idx, last)] * want[idx]
         except cv2.error:
@@ -262,6 +311,133 @@ class _Clip:
 
     def close(self):
         self.cap.release()
+
+
+# a clip's decode in a child process (python media.py --clip-worker): OpenCV / FFmpeg are native code, and one crash on
+# a malformed or unusual clip would take the whole server down (rank 0's process). Messages both ways: 8-byte length +
+# bytes. Parent → clip bytes; child → {"w", "h", "total", "fps", "flip"} or {"error"}; parent → {"picks", "size"} (or
+# its pipe closed: metadata only); child → {"idx", "frame"} (the frame each pick uses) or {"error"}, then the distinct
+# frames, h·w·3 bytes each.
+DECODE_TIMEOUT = 300.0  # seconds a clip's decode at most; the child is killed past it
+_WORKER = None          # the child's command (None = this file --clip-worker; the selftest swaps in a crashing one)
+
+
+def _send(f, b: bytes):
+    f.write(struct.pack("<Q", len(b)) + b)
+    f.flush()
+
+
+def _recv(f):
+    """the next message, or None at the end of the pipe"""
+    head = f.read(8)
+    if len(head) < 8:
+        return None
+    n = struct.unpack("<Q", head)[0]
+    b = f.read(n)
+    return b if len(b) == n else None
+
+
+def _clip_worker():
+    import json
+    out = os.fdopen(os.dup(1), "wb")
+    os.dup2(2, 1)  # anything a library prints goes to stderr, never into the replies
+    inp = sys.stdin.buffer
+    data = _recv(inp)
+    if data is None:
+        return
+    try:
+        clip = _Clip(data)
+    except MediaError as e:
+        _send(out, json.dumps({"error": str(e)}).encode())
+        return
+    _send(out, json.dumps({"w": clip.w, "h": clip.h, "total": clip.total, "fps": clip.fps, "flip": clip.flip}).encode())
+    req = _recv(inp)
+    if req is None:
+        return
+    req = json.loads(req)
+    try:
+        got = clip.read(req["picks"], tuple(req["size"]))
+    except MediaError as e:
+        _send(out, json.dumps({"error": str(e)}).encode())
+        return
+    frames, which = [], []
+    for _, f in got:
+        if not frames or frames[-1] is not f:
+            frames.append(f)
+        which.append(len(frames) - 1)
+    _send(out, json.dumps({"idx": [i for i, _ in got], "frame": which}).encode())
+    for f in frames:
+        _send(out, np.ascontiguousarray(f).tobytes())
+    clip.close()
+
+
+class _ClipProc:
+    """_Clip's face (w, h, total, fps; read; close) over a child process"""
+
+    def __init__(self, data: bytes):
+        import json
+        import subprocess
+        self.json = json
+        self.p = subprocess.Popen(_WORKER or [sys.executable, os.path.abspath(__file__), "--clip-worker"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.late = False
+        self.timer = threading.Timer(DECODE_TIMEOUT, self._kill)
+        self.timer.daemon = True
+        self.timer.start()
+        try:
+            _send(self.p.stdin, data)
+        except OSError:
+            pass  # (the child is gone: _reply says how)
+        m = self._reply()
+        self.w, self.h, self.total, self.fps, self.flip = m["w"], m["h"], m["total"], m["fps"], m["flip"]
+
+    def _kill(self):
+        self.late = True
+        self.p.kill()
+
+    def _gone(self):
+        self.close()
+        rc = self.p.returncode
+        how = f"over {DECODE_TIMEOUT:.0f} s" if self.late else f"signal {-rc}" if rc is not None and rc < 0 else f"exit {rc}"
+        return MediaError(f"video decoding: the decoder stopped on this video ({how})")
+
+    def _reply(self):
+        b = _recv(self.p.stdout)
+        if b is None:
+            raise self._gone()
+        m = self.json.loads(b)
+        if "error" in m:
+            self.close()
+            raise MediaError(m["error"])
+        return m
+
+    def read(self, picks, size):
+        try:
+            _send(self.p.stdin, self.json.dumps({"picks": list(map(int, picks)), "size": list(size)}).encode())
+        except OSError:
+            pass
+        m = self._reply()
+        h, w = size
+        frames = []
+        for _ in range(max(m["frame"], default=-1) + 1):
+            b = _recv(self.p.stdout)
+            if b is None or len(b) != h * w * 3:
+                raise self._gone()
+            frames.append(np.frombuffer(b, np.uint8).reshape(h, w, 3))
+        return [(i, frames[k]) for i, k in zip(m["idx"], m["frame"])]
+
+    def close(self):
+        self.timer.cancel()
+        for f in (self.p.stdin, self.p.stdout):
+            try:
+                f.close()
+            except OSError:
+                pass
+        try:
+            self.p.wait(timeout=10)
+        except Exception:
+            self.p.kill()
+            self.p.wait()
 
 
 # --------------------------------------------------------------------------------------------------------- fetch
@@ -410,7 +586,7 @@ class Media:
     def _video_plan(data, clip=None):
         """(picks, (h, w), tokens) of a clip"""
         own = clip is None
-        clip = clip or _Clip(data)
+        clip = clip or _ClipProc(data)
         try:
             picks = sample_indices(clip.total, clip.fps)
             h, w = video_size(clip.h, clip.w)
@@ -425,7 +601,7 @@ class Media:
             patches, grid = image_patches(decode_image(data))
             return Item(kind, patches, grid, [], _digest(kind, grid, patches))
         with _VIDEO_SLOTS:  # the sampled frames are held resized (≤ 600 × 256 cells of 56 px)
-            clip = _Clip(data)
+            clip = _ClipProc(data)
             try:
                 picks, size, _ = self._video_plan(data, clip)
                 got = clip.read(picks, size)
@@ -597,6 +773,65 @@ def _selftest(model_dir: str, clips: list) -> bool:
         assert np.array_equal(got, np.asarray(Image.alpha_composite(bg, a).convert("RGB"))) and got.shape == (20, 30, 3)
         return "RGBA over white (transformers convert_to_rgb)"
 
+    def avi(frames, bits, top_down):
+        """uncompressed AVI (BI_RGB) of BGR frames, rows bottom-up unless top_down, 2 fps"""
+        n, H, W, _ = frames.shape
+        stride = (W * bits // 8 + 3) & ~3
+        def ck(cid, b):
+            return cid + struct.pack("<I", len(b)) + b + (b"\0" if len(b) & 1 else b"")
+        def lst(kind, b):
+            return ck(b"LIST", kind + b)
+        body = []
+        for f in frames:
+            px = f if bits == 24 else np.concatenate([f, np.zeros((H, W, 1), np.uint8)], 2)
+            rows = px.reshape(H, W * bits // 8)
+            rows = rows if top_down else rows[::-1]
+            body.append(np.pad(rows, ((0, 0), (0, stride - W * bits // 8))).tobytes())
+        avih = struct.pack("<10I4I", 500000, 0, 0, 0x10, n, 0, 1, stride * H, W, H, 0, 0, 0, 0)
+        strh = b"vids" + b"\0\0\0\0" + struct.pack("<IHHIIIIIIiI4h", 0, 0, 0, 0, 1, 2, 0, n, stride * H, -1, 0,
+                                                      0, 0, W, H)
+        strf = struct.pack("<IiiHHIIiiII", 40, W, -H if top_down else H, 1, bits, 0, stride * H, 0, 0, 0, 0)
+        hdrl = lst(b"hdrl", ck(b"avih", avih) + lst(b"strl", ck(b"strh", strh) + ck(b"strf", strf)))
+        movi, idx, off = b"", b"", 4
+        for b in body:
+            idx += b"00db" + struct.pack("<III", 0x10, off, len(b))
+            movi += ck(b"00db", b)
+            off += 8 + len(b)
+        riff = b"AVI " + hdrl + lst(b"movi", movi) + ck(b"idx1", idx)
+        return b"RIFF" + struct.pack("<I", len(riff)) + riff
+
+    def dib_clips():
+        # gray 64×64, a red square moving right: the bench's clip; read through the child process as the server does
+        fr = np.full((8, 64, 64, 3), 128, np.uint8)
+        for i in range(8):
+            fr[i, 8:24, 4 + 6 * i:20 + 6 * i] = (0, 0, 255)  # BGR red, near the top
+        want = fr[..., ::-1]  # 8 frames at 2 fps: all 8 picked (4 temporal groups), RGB
+        for bits in (24, 32):
+            for top in (False, True):
+                d = avi(fr, bits, top)
+                assert (_avi_bottom_up_dib(d) is None) == (top or bits != 24), (bits, top)
+                it = Media._item(Media.__new__(Media), "video", d)
+                assert it.grid[0] == 4 and it.seconds == [0.0, 1.0, 2.0, 3.0], (it.grid, it.seconds)
+                h, w = video_size(64, 64)
+                got = it.patches.reshape(4, h // PATCH, w // PATCH, TEMPORAL, 3, PATCH, PATCH) \
+                    .transpose(0, 3, 1, 5, 2, 6, 4).reshape(8, h, w, 3)
+                assert np.array_equal(np.stack([_resize_lanczos(f, h, w) for f in want]), got), (bits, top)
+        one = Media._item(Media.__new__(Media), "video", avi(fr[:1], 24, True))
+        assert one.grid[0] == 1 and one.seconds == [0.0], (one.grid, one.seconds)
+        return f"bottom-up (24 bits: read top-down, turned over) / top-down BI_RGB 24 / 32 bits: the square where " \
+            f"drawn (grid {it.grid}); 1 frame: grid {one.grid}"
+
+    def decoder_crash():
+        global _WORKER
+        _WORKER = [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGSEGV)"]
+        try:
+            Media._item(Media.__new__(Media), "video", b"x")
+        except MediaError as e:
+            return str(e)
+        finally:
+            _WORKER = None
+        raise AssertionError("no MediaError")
+
     print("media selftest (pure parts):")
     for n, f in (("geometry", geometry), ("sampling", sampling), ("layout", layout), ("normalize", normalize),
                  ("expansion", expansion), ("image resize", image_lanczos), ("video resize", video_frames_lanczos),
@@ -605,6 +840,8 @@ def _selftest(model_dir: str, clips: list) -> bool:
     if model_dir:
         check("processor_config", lambda: (Media(model_dir), "the checkpoint's numbers")[1])
     if importlib.util.find_spec("cv2"):
+        check("video decode (uncompressed AVI)", dib_clips)
+        check("video decoder crash → 400", decoder_crash)
         for c in clips:
             def one(c=c):
                 with open(c, "rb") as f:
@@ -624,7 +861,10 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--model", default="", help="the checkpoint folder (processor_config.json)")
-    ap.add_argument("--clip", action="append", default=[], help="an MP4 to decode (with OpenCV)")
+    ap.add_argument("--clip", action="append", default=[], help="a clip to decode (with OpenCV)")
+    ap.add_argument("--clip-worker", action="store_true", help="(the server's) decode one clip: stdin → stdout")
     a = ap.parse_args()
+    if a.clip_worker:
+        sys.exit(_clip_worker())
     if a.selftest:
         sys.exit(0 if _selftest(a.model, a.clip) else 1)
