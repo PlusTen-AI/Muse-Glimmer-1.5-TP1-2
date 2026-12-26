@@ -4,7 +4,7 @@
   <img src="https://img.shields.io/badge/model-Muse%20Glimmer%201.5%2030B-ffffff?style=flat-square&labelColor=000000">
   <img src="https://img.shields.io/badge/engine-lossless%20%C2%B7%20official%20serving-ffffff?style=flat-square&labelColor=000000">
   <img src="https://img.shields.io/badge/hardware-1x%20%7C%202x%20DGX%20Spark%20(GB10)-bbbbbb?style=flat-square&labelColor=000000">
-  <img src="https://img.shields.io/badge/weights-original%20%C2%B7%20NVFP4%20W4A4%20%7C%20W4A16%20%7C%20NVFP4%20KV-bbbbbb?style=flat-square&labelColor=000000">
+  <img src="https://img.shields.io/badge/weights-original%20%C2%B7%20NVFP4%20W4A4%20%7C%20W4A16%20%7C%20FP8%20KV-bbbbbb?style=flat-square&labelColor=000000">
   <img src="https://img.shields.io/badge/context-1M-bbbbbb?style=flat-square&labelColor=000000">
   <img src="https://img.shields.io/badge/license-Apache%202.0-bbbbbb?style=flat-square&labelColor=000000">
 </p>
@@ -38,8 +38,8 @@ cores as the checkpoint labels it (W4A4), not widened.
 | 64K | 4,812 | 4,619 | 13.5 s | 14.1 s | 3,010 | 2,683 | 21.6 s | 24.2 s |
 | 128K | 3,998 | 3,784 | 32.6 s | 34.5 s | 2,405 | 2,190 | 54.2 s | 59.6 s |
 
-**1M context per request · two Sparks: 16 requests at once, a shared KV pool of ≈ 43.6M tokens · one
-Spark: 8 at once, ≈ 19.0M tokens.**
+**1M context per request · two Sparks: 16 requests at once, a shared KV pool of ≈ 24M tokens · one
+Spark: 8 at once, ≈ 10.7M tokens.**
 
 ```sh
 git clone https://github.com/PlusTen-AI/Muse-Glimmer-1.5-TP1-2.git && cd Muse-Glimmer-1.5-TP1-2
@@ -50,14 +50,15 @@ cp serve.local.toml.example serve.local.toml   # the checkpoint's folder; two Sp
 ./stop.sh          # drains, stops the server running here (TP1 or TP2), reports that nothing is left behind
 ```
 
-**Engine: Plus 1.1.10** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.1.11** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
 - **Meta's own numerics.** The precision of Meta's own inference engine, muse-inference, on its NVFP4 path for the
   GPUs GB10 shares its tensor cores with (SM120: RTX PRO 6000, RTX 5090) — down to where it rounds (the table below):
   the FFN's NVFP4 weights on NVFP4 activations (W4A4), prompt rows' attention projections on MXFP8, generated rows'
-  on bf16 (W4A16), the global layers' KV cache in NVFP4 and the window layers' in bf16. Speculative decoding never
+  on bf16 (W4A16), the window layers' KV cache in bf16. The global layers' KV cache is FP8 by default (Meta's NVFP4
+  cache one setting away). Speculative decoding never
   changes the output: greedy requests get plain decoding's tokens, sampled ones the same distribution.
   Deterministic and batch-invariant: the same token gets the same bits, whatever else is running.
 - **Official serving, as is.** The checkpoint's own chat template token for token, the Muse reasoning and tool
@@ -71,8 +72,8 @@ cp serve.local.toml.example serve.local.toml   # the checkpoint's folder; two Sp
 - **One Spark or two.** One Spark runs the whole model with no cable and no collectives (`./start-tp1.sh`); two
   share each layer over their ConnectX-7 cable for more speed and room. The same build and the same rules: lossless
   on both.
-- **Room to spare.** 17.4 GB of weights leave a shared KV pool of about 43.6 million tokens on two Sparks — 16
-  agents at once — and about 19.0 million on one — 8 at once — each up to the full 1M context.
+- **Room to spare.** 17.4 GB of weights leave a shared KV pool of about 24 million tokens on two Sparks — 16
+  agents at once — and about 10.7 million on one — 8 at once — each up to the full 1M context.
 - **1M context, agent-ready.** Prefix reuse across turns (even when the client drops the last reasoning), tool calls
   and reasoning parsed on the stream, `tool_choice` required / named forced, reasoning efforts mapped onto the
   template's low / medium / high / xhigh, copy drafts of up to 64 tokens a round when a reply rewrites a file, OpenAI
@@ -85,8 +86,9 @@ cp serve.local.toml.example serve.local.toml   # the checkpoint's folder; two Sp
 
 Every layer and operation against Meta's own engine — muse-inference @ `57869f06` (its ExecuTorch CUDA export
 `examples/models/muse-glimmer` @ `3c0b0e2a`), the NVFP4 build for SM120 (`--kv-cache-dtype nvfp4 --nvfp4-attn-act
-mxfp8_prefill`): the same weights, activations, cache formats and rounding points. Two choices differ: the vision
-tower keeps the checkpoint's own weights, and a token's bits never depend on the batch.
+mxfp8_prefill`): the same weights, activations and rounding points. Three choices differ: the global layers' KV
+cache is FP8 by default, the vision tower keeps the checkpoint's own weights, and a token's bits never depend on the
+batch.
 
 | Layer · operation | Official (Meta muse-inference, SM120) | Ours |
 | :--- | :--- | :--- |
@@ -97,7 +99,7 @@ tower keeps the checkpoint's own weights, and a token's bits never depend on the
 | qk-norm, query scale | weightless RMSNorm → bf16; q × 3.87 → bf16 | same |
 | RoPE (window layers) | fp32 cos / sin of the fp32 angle, fp32 rotation → bf16 | same |
 | Attention | bf16 q · k at 1/√128, fp32 softmax, bf16 probabilities, output → bf16 | same |
-| KV cache | window layers bf16; global layers NVFP4 (e2m1, an e4m3 scale per 16, unit global scale) | same (`model.kv_dtype = "bf16"`: every layer bf16) |
+| Window layers' KV cache | bf16 | same |
 | Output gate | bf16 attention output × bf16 sigmoid(gate) → bf16 | same |
 | FFN gate‖up, down | NVFP4 W4A4: static input scales, FP4 MMA, fp32 accumulate × α | same |
 | SwiGLU | silu(gate) · up in fp32 from the fp32 projections → bf16 once | same |
@@ -105,6 +107,7 @@ tower keeps the checkpoint's own weights, and a token's bits never depend on the
 | lm_head and logits | NVFP4 W4A16 → bf16, then 20 · tanh(x · 0.196 / 20) in fp32 | same |
 | DFlash-2 drafter | weights decoded to bf16(e2m1 · e4m3 · scale₂); convolution and selector scores fp32; KV bf16 | same |
 | **Vision tower** | **a 4-bit / 8-bit GGUF re-quantization of the tower** (attention q · k · o and fc1 Q4_1, v and fc2 Q8_0) | **the checkpoint's own: q · k · v · proj · fc2 MXFP8 W8A8, fc1 NVFP4 W4A16** |
+| **Global layers' KV cache** | **NVFP4 (e2m1, an e4m3 scale per 16, unit global scale)** | **FP8 e4m3, unit scale (`model.kv_dtype = "nvfp4"`: Meta's NVFP4; `"bf16"`: every layer bf16)** |
 | **Batch** | **a step that mixes prompt and generated rows past 64 runs every row on MXFP8; kernels by batch size** | **prompt rows MXFP8, generated rows W4A16; one fixed order a row: a token's bits never depend on the batch** |
 
 ## Weights
@@ -112,7 +115,7 @@ tower keeps the checkpoint's own weights, and a token's bits never depend on the
 <!-- CKPT: serve.model.toml [paths] weights_repo / weights_revision and server/model.py EXTRA_FILES name the same files. -->
 | Weights (the original checkpoint · no conversion) | download | on | KV pool |
 | :--- | ---: | ---: | ---: |
-| [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) @ `10be8b0a` | **17.43 GB** | each node | TP2 **80.0 GiB a node ≈ 43.6M tokens** · TP1 **70.3 GiB ≈ 19.0M tokens** |
+| [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) @ `10be8b0a` | **17.43 GB** | each node | TP2 **≈ 24M tokens** (77.1 GiB a node ≈ 24.15M measured) · TP1 **≈ 10.7M tokens** |
 | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) @ `29586efd` (DFlash-2) | **1.87 GB** | each node | — |
 <!-- /CKPT -->
 
@@ -123,9 +126,10 @@ tower keeps the checkpoint's own weights, and a token's bits never depend on the
   the vision tower's attention and fc2 MXFP8 W8A8, its fc1 NVFP4 W4A16, the rest of it bf16 (the checkpoint's
   tower); norms bf16 with fp32 math; logits the head's bf16 output soft-capped in fp32. The DFlash-2 drafter's
   linears NVFP4 W4A16 as stored, its bf16 parts bf16.
-- The KV cache (`[model] kv_dtype`): `nvfp4` by default — Meta's engine's form for this checkpoint (the cache it
-  was trained for): the 13 global layers' rows NVFP4 (e2m1 codes and an e4m3 scale per 16, unit global scale), the 39
-  window layers' rings bf16 — or `bf16`, every layer bf16. The drafter's rings are bf16 either way.
+- The KV cache (`[model] kv_dtype`): `fp8` by default — the 13 global layers' rows e4m3 with unit scale, the 39
+  window layers' rings bf16; `nvfp4` — Meta's engine's form for this checkpoint: the global layers' rows NVFP4 (e2m1
+  codes and an e4m3 scale per 16, unit global scale), about 1.8× the tokens in the pool; or `bf16`, every layer bf16.
+  The drafter's rings are bf16 every way.
 - The quantization-aware NVFP4 checkpoint as Meta ships it: nothing converted, nothing re-rounded.
 - One Spark: the checkpoint and the drafter on it. Two: a copy on each node, at the same path (`cluster.weights_on =
   "both"`, the default); `./start.sh download` fetches both at their pinned commits onto each (one Spark:
@@ -182,8 +186,8 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port; with a key, `/v1/*` needs `Authorization: Bearer <key>` |
 | `server.slots` | `16` (TP1 `8`) | Requests served at the same time |
 | `server.context` | `1048576` | Tokens a request at most (the model's limit) |
-| `server.kv_pool_gib` | `81` (TP1 `72`) | The shared KV pool, GiB a node, at most — the start keeps ~20 GiB free, so it measured 80.0 GiB ≈ 43.6M tokens (TP1 70.3 GiB ≈ 19.0M); `0` = all the room |
-| `model.kv_dtype` | `nvfp4` | The KV cache: `nvfp4` (Meta's form: the global layers NVFP4, the window layers bf16) or `bf16` (every layer bf16: about twice the bytes a token, half the tokens in the pool) |
+| `server.kv_pool_gib` | `81` (TP1 `72`) | The shared KV pool, GiB a node, at most — the start keeps ~20 GiB free, so it measured 77.1–80.0 GiB ≈ 24M tokens (TP1 70.3 GiB ≈ 10.7M); `0` = all the room |
+| `model.kv_dtype` | `fp8` | The KV cache: `fp8` (the global layers e4m3, the window layers bf16), `nvfp4` (Meta's form: the global layers NVFP4 — about 1.8× the tokens in the pool) or `bf16` (every layer bf16: twice the bytes a token, half the tokens) |
 | `model.ablit` | `""` | `"on"`: OpenUncensored's refusal edit at run time (README "Weights") |
 | `decode.draft` | `true` | Speculative decoding with the DFlash-2 drafter (`false`: plain decoding, the drafter not loaded) |
 

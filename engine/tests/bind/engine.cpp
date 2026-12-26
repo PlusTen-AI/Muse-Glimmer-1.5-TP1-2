@@ -81,15 +81,16 @@ py::dict init(const py::dict& cfg) {
                k.get("prefill_8bit").c_str());
   if (!off_word(k.get("prefill_attn_fp8", "False")))
     qlog::fail("init", "prefill_attn_fp8: no FP8 prompt attention in this engine (server/model.py PREFILL_ATTN_FP8)");
-  const std::string kd = k.get("kv_dtype", "nvfp4");  // (the G layers' KV; the S layers' and the drafter's: bf16)
-  if (kd != "nvfp4" && kd != "bf16") qlog::fail("init", "cfg.extra kv_dtype \"%s\" (nvfp4 | bf16)", kd.c_str());
+  const std::string kd = k.get("kv_dtype", "fp8");  // (the G layers' KV; the S layers' and the drafter's: bf16)
+  if (kd != "fp8" && kd != "nvfp4" && kd != "bf16")
+    qlog::fail("init", "cfg.extra kv_dtype \"%s\" (fp8 | nvfp4 | bf16)", kd.c_str());
   EngineCfg c;
   c.model_dir = k.model, c.table = k.table, c.world = k.world, c.rank = k.rank, c.head_ip = k.head_ip, c.port = k.port;
   c.links = k.links;
   c.slots = k.slots, c.ctx = k.ctx, c.max_rows = k.max_rows, c.logit_rows = std::max(k.logit_rows, k.slots);
   c.draft = k.draft && patch::on(patch::dflash2);
   c.draft_dir = k.get("draft_dir", "");
-  c.kv_fmt = kd == "bf16" ? kAttnKvBf16 : kAttnKvNvfp4;
+  c.kv_fmt = kd == "bf16" ? kAttnKvBf16 : kd == "nvfp4" ? kAttnKvNvfp4 : kAttnKvFp8;
   c.graph_cap = std::max(32, num<int>(k, "graph_cap", 128, [](const std::string& v) { return std::stoi(v); }));
   {  // [model] ablit (server/model.py ablit(): the edit file in this container, checked there; off: "")
     const std::string ab = k.get("ablit", "");

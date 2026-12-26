@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.11 — 2026-12-26
+- KV cache `[model] kv_dtype` = `fp8` by default: the 13 global layers' rows e4m3 with unit scale (saturating, read back exactly — the 1.0.x form, the common gqa library's FP8 rows) at 3,328 B a token a node at TP2 / 6,656 B at TP1; the window layers' and the drafter's rings stay bf16; `nvfp4` (Meta's form, the 1.1.0–1.1.10 default) and `bf16` remain. FP8 rows take every attention speed path the NVFP4 rows take (P2911 / P2912 / P4738 prefill, P2928–P2930 decode, P2931 halves and its cluster form). Gate TP2 6/6 against the reference with the same KV; 8K verify steps (TP2, the same run, nvfp4 → fp8): 1 × 1 37.09 → 36.90 ms, 1 × 16 39.57 → 39.64, 4 × 16 51.66 → 51.84; rounds c1 prose 47.39 → 48.24 · code 45.92 → 46.44, c4 prose 56.94 → 56.24 · code 54.66 → 57.08 (rows a round differ between the runs); KV pool ≈ 24M tokens at TP2 (was ≈ 43.6M), ≈ 10.7M at TP1 (was ≈ 19.0M)
+
 ## 1.1.10 — 2026-12-26
 - media: video is decoded in a child process, so a decoder crash on one clip is that request's 400 and the server stays up; uncompressed bottom-up 24-bit AVI (which crashed OpenCV 5.0.0 and took rank 0 down) is read top-down and turned back over, giving the same pixels; a 1-frame clip is answered (it was a 400: the frame-count check's rewind left nothing to decode)
 

@@ -9,7 +9,8 @@
 //   · caches: G layers' KV rows by position (pos kind, split 1 — the heads are split, not the positions: each rank holds
 //     its KV heads of every position), one page a slot (PageView pages 1); S layers' rings of kAttnRing (2112) rows
 //     (ring kind); the drafter's 5 rings of ring_rows() (2176) rows (ring kind). Row bytes attn_row_bytes(kvh, fmt):
-//     G layers by [model] kv_dtype — nvfp4 (default) world 1 288 B, world 2 144 B (bf16 1,024 / 512) —, S layers bf16
+//     G layers by [model] kv_dtype — fp8 (default, 12-26) world 1 512 B, world 2 256 B (nvfp4 288 / 144, bf16 1,024 /
+//     512) —, S layers bf16
 //     (1,024 / 512 B; the drafter's rings bf16 too: model/dflash.h). Nothing rolls back: commit moves the history
 //     (Ergo's rule).
 //   · lm_head logits: W4A16 fp32 sums, then the official path on each rank's part (SGLang: the head's bf16 value, its
@@ -65,7 +66,8 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     qlog::fail("model", "config: %d slots, ctx %ld, %d rows (≤ %d), %d logit rows", c_.slots, c_.ctx, c_.max_rows,
                kMaxRows, c_.logit_rows);
   if (c_.world != 1 && c_.world != 2) qlog::fail("model", "world %d (2: the pair, 1: one GPU)", c_.world);
-  if (c_.kv_fmt != kAttnKvNvfp4 && c_.kv_fmt != kAttnKvBf16) qlog::fail("model", "kv format %d", c_.kv_fmt);
+  if (c_.kv_fmt != kAttnKvFp8 && c_.kv_fmt != kAttnKvNvfp4 && c_.kv_fmt != kAttnKvBf16)
+    qlog::fail("model", "kv format %d", c_.kv_fmt);
   const int W = c_.world;
   kvh_ = kKvHeads / W, qcols_ = attn_qcols(kvh_), qkvg_ = 2 * qcols_ + 2 * kAttnHd * kvh_;
   ffn_r_ = kFfn / W, vocab_r_ = kVocab / W, row_kv_ = attn_row_bytes(kvh_, c_.kv_fmt);
@@ -79,7 +81,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     CUDA_CHECK(cudaStreamCreateWithPriority(&s_, cudaStreamNonBlocking, hi < lo ? hi + 1 : lo));
   }
   qlog::info("model", "rank %d · world %d · KV G %s · S bf16 · patches: %s", c_.rank, W,
-             c_.kv_fmt == kAttnKvNvfp4 ? "nvfp4" : "bf16", patch::active().c_str());
+             kv_name(c_.kv_fmt), patch::active().c_str());
   w_ = std::make_unique<Weights>(c_.model_dir, c_.table, c_.rank, W);
   {  // (world 2: the pair's bootstrap and transport; world 1: no bootstrap, the collectives pass through)
     Topo t;
@@ -166,7 +168,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   qlog::ok("model", "rank %d ready · world %d · weights %.2f GiB · %d slots × %ld positions · %d rows a step · %d logit "
            "rows · %d decode-kind rows · KV G %s (%d B a row) · S bf16 (%d B) · KV pool %zu chunks · vision %s · "
            "DFlash-2 %s · MemAvailable %.2f → %.2f GiB", c_.rank, W, W_.bytes / double(1 << 30), c_.slots, c_.ctx, MR,
-           c_.logit_rows, dec_rows_, c_.kv_fmt == kAttnKvNvfp4 ? "nvfp4" : "bf16", row_kv_, row_ring_,
+           c_.logit_rows, dec_rows_, kv_name(c_.kv_fmt), row_kv_, row_ring_,
            cache_->total_chunks(),
            vis_ ? "here" : "rank 0", dfl_ ? "on" : "off", mem0, mem_available_gib(false));
 }

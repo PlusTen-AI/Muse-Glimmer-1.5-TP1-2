@@ -1,8 +1,8 @@
 // attn.cu — Muse Glimmer attention (attn.h): the step's rotary table, prep (weightless q / k norms, NEOX RoPE,
 // the KV write in the layer's form), core (decode-kind chunks + fold, prefill-kind one pass), prefill ring store.
 // Math and rounding points: attn.h. The core and the fold are the GQA block library's (common kernels/gqa/core.cuh,
-// shared with Ergo and Inkling) with Glimmer's policy (GlimGqa<kvh>: bf16 rows on S layers, NVFP4 or bf16 on G layers —
-// KF from the layer's form —, local from the call, the σ gate in the out step, no relative bias or sink); P2911 is the library's
+// shared with Ergo and Inkling) with Glimmer's policy (GlimGqa<kvh>: bf16 rows on S layers, FP8, NVFP4 or bf16 on G
+// layers — KF from the layer's form —, local from the call, the σ gate in the out step, no relative bias or sink); P2911 is the library's
 // turns kernel (kernels/gqa/pf_turns.cuh). Started from Ergo's attn.cu (rope / prep / both row writes / ring store /
 // launches, P2900 / P2902 / P2910) and Inkling's (kv_dtype as a run-time form, the gate in the policy's out step and
 // fold, the fold's PRE form). P2928 sets the library's decode item order (core.cuh pv 64), P2929 runs
@@ -36,6 +36,7 @@ namespace {
 
 using gk::bf16r;
 using gk::pack_bf16x2;
+using gqa::fp8x4;
 using gqa::ld4;
 using gqa::nv4_pack;
 using gqa::l2pf;
@@ -47,6 +48,7 @@ static_assert(kAttnTile == 64 && kAttnRing % 64 == 0 && kAttnWindow == 2048, "ti
 // 8b … 8b + 7 and 64 + 8b …) — prep's store and the library's read-back (GlimGqa::kNv4KHalves) take the same map
 constexpr bool kKHalves = true;
 static_assert(gqa::kI4Codes == 64 && attn_row_bytes(1, kAttnKvNvfp4) == 2 * 64 + 16, "the library's NVFP4 record");
+static_assert(attn_row_bytes(1, kAttnKvFp8) == 2 * kAttnHd, "the library's FP8 row: e4m3 K ‖ V");
 
 __device__ __forceinline__ uint8_t* kv_row(const AttnKv& kv, bool local, int slot, int pos, int rb) {  // rb: row bytes
   if (local) return kv.ring + slot * kv.ring_stride + (long long)(pos % kAttnRing) * rb;
@@ -111,7 +113,7 @@ __global__ void __launch_bounds__(256) prep_k(AttnRows R, AttnIn in, AttnKv kv, 
   const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int pos = R.pos[r];
   if (pos < 0) return;
-  const bool nv = kv.fmt == kAttnKvNvfp4;  // (G layers only: check_kv)
+  const bool nv = kv.fmt == kAttnKvNvfp4, f8 = kv.fmt == kAttnKvFp8;  // (G layers only: check_kv)
   const int RB = attn_row_bytes(KVH, kv.fmt);
   const float2* csr = full ? nullptr : cs + (long)r * kAttnFreqs;
   // dest: 0 = the cache (ring or pages), 1 = kvw (prefill-kind S)
@@ -119,11 +121,14 @@ __global__ void __launch_bounds__(256) prep_k(AttnRows R, AttnIn in, AttnKv kv, 
   // NVFP4 (the library's record): head h's codes at h·64 (K) / (KVH + h)·64 (V), this lane's 2 bytes at 2·lane; its
   // block scale bytes at 2·KVH·64 + 16·h (K 0 … 7 ‖ V 8 … 15), written by the block's first lane
   uint8_t* sc = row + 2 * KVH * 64;
-  if (warp < KVH) {  // k head `warp`: the rounded bf16 k (nvfp4: its NVFP4, muse's block order)
+  if (warp < KVH) {  // k head `warp`: the rounded bf16 k (fp8: its e4m3, unit scale, saturating; nvfp4: its NVFP4,
+                     // muse's block order)
     float x[4];
     ld4(in.k + r * in.ldk + warp * kHd + 4 * lane, x);
     norm_rope(x, csr, lane, false);
-    if (nv) {
+    if (f8) {
+      *reinterpret_cast<uint32_t*>(row + warp * kHd + 4 * lane) = fp8x4(x[0], x[1], x[2], x[3]);
+    } else if (nv) {
       uint32_t sb;
       const uint32_t c = nv4_pack<kKHalves>(x, lane, sb);
       *reinterpret_cast<uint16_t*>(row + warp * 64 + 2 * lane) = uint16_t(c);
@@ -132,10 +137,14 @@ __global__ void __launch_bounds__(256) prep_k(AttnRows R, AttnIn in, AttnKv kv, 
       *reinterpret_cast<uint2*>(row + (warp * kHd + 4 * lane) * 2) =
           make_uint2(pack_bf16x2(x[0], x[1]), pack_bf16x2(x[2], x[3]));
     }
-  } else if (warp < 2 * KVH) {  // v head `warp − KVH`: the projection's bf16 v (nvfp4: its NVFP4)
+  } else if (warp < 2 * KVH) {  // v head `warp − KVH`: the projection's bf16 v (fp8: its e4m3; nvfp4: its NVFP4)
     const int h = warp - KVH;
     const bf16* src = in.v + r * in.ldv + h * kHd + 4 * lane;
-    if (nv) {
+    if (f8) {
+      float x[4];
+      ld4(src, x);
+      *reinterpret_cast<uint32_t*>(row + KVC + h * kHd + 4 * lane) = fp8x4(x[0], x[1], x[2], x[3]);
+    } else if (nv) {
       float x[4];
       ld4(src, x);
       uint32_t sb;
@@ -188,12 +197,12 @@ struct CoreArgs {
           // 64 P2928 attn_dec_rowin (the decode item order)
 };
 
-// Glimmer's policy (KVH KV heads a rank): local layers from the call (S rows bf16, G rows NVFP4 or bf16), no
+// Glimmer's policy (KVH KV heads a rank): local layers from the call (S rows bf16, G rows FP8, NVFP4 or bf16), no
 // relative bias or sink; the library's score scale kC1 = fp32(128^-½ · log2 e) (SDPA's default: 3.87 is in q);
 // y = bf16(bf16(o ⊘ l) · bf16(σ(g))); TN keys a tile 64 prefill-kind (1 CTA an SM), 32 decode-kind (2 CTAs
 // an SM up to 5 warps, P2910's 8 warps 1); a stage holds the K [TN] ‖ V [TN] rows of the KV head — bf16 read in place
-// (Ergo's sliding layers), NVFP4 converted to bf16 rows after the tile's barrier (Inkling's INT4 record form, muse's
-// exact read-back: dev.cuh nv4_group); stages 2 prefill-kind, 3 decode-kind (Ergo's); no L2 prefetch ahead of the
+// (Ergo's sliding layers), e4m3 converted to bf16 rows after the tile's barrier (Ergo's global layers), NVFP4 likewise
+// (Inkling's INT4 record form, muse's exact read-back: dev.cuh nv4_group); stages 2 prefill-kind, 3 decode-kind (Ergo's); no L2 prefetch ahead of the
 // ring (Ergo's)
 // SPL (P2931, G layers at kvh 1): decode-kind chunks as the library's two halves (kDecSplit 2)
 template <int KVH, bool SPL = false>
@@ -209,7 +218,7 @@ struct GlimGqa {
   static constexpr int stages(int, bool PF) { return PF ? 2 : 3; }
   template <int KF>
   static __device__ __forceinline__ int row_bytes(const Args&) {
-    return attn_row_bytes(KVH, KF == gqa::kFmtBf16 ? kAttnKvBf16 : kAttnKvNvfp4);
+    return attn_row_bytes(KVH, KF);  // (AttnKvFmt = the library's row codes)
   }
   static __device__ __forceinline__ void pf_out(const Args& A, float O[16][4], float m, float l, int hr, int srow, int qh,
                                                 int t4) {
@@ -248,7 +257,8 @@ struct GlimGqa {
 };
 
 using gqa::num_sms;
-static_assert(int(kAttnKvBf16) == gqa::kFmtBf16 && int(kAttnKvNvfp4) == gqa::kFmtNvfp4, "AttnKvFmt = the library's row codes");
+static_assert(int(kAttnKvBf16) == gqa::kFmtBf16 && int(kAttnKvFp8) == gqa::kFmtFp8 && int(kAttnKvNvfp4) == gqa::kFmtNvfp4,
+              "AttnKvFmt = the library's row codes");
 
 template <class Pol, int KVH, int KF>
 void dec_kvh(const AttnRows& rows, CoreArgs& a, bool full, cudaStream_t s);
@@ -292,11 +302,11 @@ void dec_kvh(const AttnRows& rows, CoreArgs& a, bool full, cudaStream_t s) {
   // P2928 attn_dec_rowin (G layers): the library's decode item order row tile before chunk (pv 64) — a chunk's row
   // tiles on neighbouring CTAs, its rows read from DRAM once when the items exceed a wave (TP1's two KV heads)
   // (P2928 / P2929 / P2930: attn_dec_long — bf16 KV at kvh 1 from the step's largest position 64K, else every step)
-  const bool lng = full && attn_dec_long(rows.pmax, KVH, KF == gqa::kFmtNvfp4 ? kAttnKvNvfp4 : kAttnKvBf16);
+  const bool lng = full && attn_dec_long(rows.pmax, KVH, KF);
   if (lng && patch::on(patch::attn_dec_rowin)) a.pv |= 64;
   // P2931's cluster form (with P2929): a 1-sequence step of ≤ 8 rows (one 8-warp row tile: ≤ 24 chunks, 24 CTAs of
   // 48 SMs) — each chunk's halves on a cluster's two CTAs, whatever the context or P2910's warps (the same partials
-  // as every other form); NVFP4 rows two tiles a turn with P2930
+  // as every other form); FP8 / NVFP4 rows two tiles a turn with P2930
   bool cl = false;
   if constexpr (gqa::split_of<Pol>::v != 0) {
     cl = (g_attn_dec_cl ? g_attn_dec_cl > 0 : B == 1 && M <= 8) && patch::on(patch::attn_dec_turns);
@@ -315,13 +325,13 @@ void dec_kvh(const AttnRows& rows, CoreArgs& a, bool full, cudaStream_t s) {
       // clusters: as many as the step's jobs can use (≥ its jobs: every row tile × 24 chunks), one an SM pair at most
       const long jobs = long((kAttnGqa * M + 127) / 128 + B) * KVH * kAttnMaxCh;
       const int g2 = 2 * int(std::min<long>(jobs, num_sms() / 2));  // (≤ dec_x_bytes' clusters)
-      if (KF == gqa::kFmtNvfp4 && patch::on(patch::attn_dec_pair))
+      if (KF != gqa::kFmtBf16 && patch::on(patch::attn_dec_pair))
         pdl ? gqa::dtn::launch<Pol, KF, true, 2, 2>(a, g2, s) : gqa::dtn::launch<Pol, KF, false, 2, 2>(a, g2, s);
       else
         pdl ? gqa::dtn::launch<Pol, KF, true, 1, 2>(a, g2, s) : gqa::dtn::launch<Pol, KF, false, 1, 2>(a, g2, s);
     }
   } else if (lng && nw == 8 && patch::on(patch::attn_dec_turns)) {
-    if (KF == gqa::kFmtNvfp4 && patch::on(patch::attn_dec_pair))
+    if (KF != gqa::kFmtBf16 && patch::on(patch::attn_dec_pair))
       pdl ? gqa::dtn::launch<Pol, KF, true, 2>(a, grid, s) : gqa::dtn::launch<Pol, KF, false, 2>(a, grid, s);
     else
       pdl ? gqa::dtn::launch<Pol, KF, true, 1>(a, grid, s) : gqa::dtn::launch<Pol, KF, false, 1>(a, grid, s);
@@ -336,8 +346,8 @@ void dec_kvh(const AttnRows& rows, CoreArgs& a, bool full, cudaStream_t s) {
 
 void check_kv(int kvh, int fmt, bool full) {
   if (kvh != 1 && kvh != 2) qlog::fail("attn", "kvh %d (1: world 2, 2: world 1)", kvh);
-  if (fmt != kAttnKvBf16 && !(full && fmt == kAttnKvNvfp4))
-    qlog::fail("attn", "kv fmt %d on a%s layer (S: 0 bf16; G: 0 bf16, 3 nvfp4)", fmt, full ? " G" : "n S");
+  if (fmt != kAttnKvBf16 && !(full && (fmt == kAttnKvFp8 || fmt == kAttnKvNvfp4)))
+    qlog::fail("attn", "kv fmt %d on a%s layer (S: 0 bf16; G: 0 bf16, 1 fp8, 3 nvfp4)", fmt, full ? " G" : "n S");
 }
 
 }  // namespace
@@ -390,7 +400,10 @@ bool attn_dec_split(int pmax, int kvh) {
 // cluster form ≤ SMs / 2 clusters
 static size_t attn_x_bytes() { return gqa::dec_x_bytes(2 * num_sms() * 160, num_sms() / 2); }
 
-int attn_dec_cl_max() { return gqa::dtn::max_clusters<GlimGqa<1, true>, gqa::kFmtNvfp4, 2>(); }
+int attn_dec_cl_max(int fmt) {  // (tests: the cluster form's resident clusters, two tiles a turn)
+  return fmt == kAttnKvFp8 ? gqa::dtn::max_clusters<GlimGqa<1, true>, gqa::kFmtFp8, 2>()
+                           : gqa::dtn::max_clusters<GlimGqa<1, true>, gqa::kFmtNvfp4, 2>();
+}
 
 size_t attn_ws_bytes(int M, int kvh) {
   return size_t(kAttnMaxCh) * M * attn_qheads(kvh) * (kAttnHd + 2) * sizeof(float) + attn_x_bytes();
@@ -410,9 +423,15 @@ void attn_core(const AttnRows& rows, const bf16* q, long ldq, const bf16* g, lon
   a.pv = patch::on(patch::attn_kv_addr) ? 8 : 0;
   if (kind == kAttnPrefill && !w.full && !kvw) qlog::fail("attn", "prefill-kind S core needs kvw");
   if (kind == kAttnDec && !ws) qlog::fail("attn", "decode-kind core needs its workspace");
-  const bool nv = kv.fmt == kAttnKvNvfp4;  // (G layers only)
-  if (w.kvh == 1) nv ? core_kvh<1, gqa::kFmtNvfp4>(rows, a, w.full, kind, s) : core_kvh<1, gqa::kFmtBf16>(rows, a, w.full, kind, s);
-  else nv ? core_kvh<2, gqa::kFmtNvfp4>(rows, a, w.full, kind, s) : core_kvh<2, gqa::kFmtBf16>(rows, a, w.full, kind, s);
+  auto go = [&](auto kc) {  // (FP8 / NVFP4: G layers only)
+    constexpr int K = decltype(kc)::value;
+    switch (kv.fmt) {
+      case kAttnKvFp8: return core_kvh<K, gqa::kFmtFp8>(rows, a, w.full, kind, s);
+      case kAttnKvNvfp4: return core_kvh<K, gqa::kFmtNvfp4>(rows, a, w.full, kind, s);
+      default: return core_kvh<K, gqa::kFmtBf16>(rows, a, w.full, kind, s);
+    }
+  };
+  w.kvh == 1 ? go(std::integral_constant<int, 1>{}) : go(std::integral_constant<int, 2>{});
 }
 
 void attn_ring_store(const AttnRows& rows, const AttnW& w, const AttnKv& kv, const uint8_t* kvw, cudaStream_t s) {

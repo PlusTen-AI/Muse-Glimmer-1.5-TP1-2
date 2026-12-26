@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """test_attn.py — the attention family (engine/src/kernels/attn on the library kernels/gqa), one GPU run, both worlds
-(kvh 1 = TP2's rank: 16 q / 1 KV head; kvh 2 = TP1: 32 / 2) and both [model] kv_dtype forms of the G layers' rows (nvfp4
-— the default —, bf16; the S layers' rows bf16 in both: their checks run once, in the bf16 pass):
+(kvh 1 = TP2's rank: 16 q / 1 KV head; kvh 2 = TP1: 32 / 2) and the [model] kv_dtype forms of the G layers' rows (fp8
+— the default —, nvfp4, bf16; the S layers' rows bf16 in every pass: their checks run once, in the bf16 pass — or the
+first pass when --fmt names one form):
 1. rope table (inv_freq == muse-inference's, built by torch on this node's CPU as muse materializes it — ET
    examples/models/muse-glimmer model/model.py:438-446, 1151-1157; cos / sin vs torch's fp32 cos / sin of the fp32 angle
    pos · inv_freq — cuda.py:809-811) and prep (weightless q / k norms, × 3.87 on q, NEOX RoPE, the KV rows) vs muse's
    rounding points in torch (F.rms_norm → bf16; q: bf16(fl(· 3.87f)) — scale_query, model.py:342-345; RoPE in fp32 →
-   bf16; nvfp4: K, V = muse-inference's NVFP4 of the bf16 values — its _quantize_row_store in torch below, K in its
+   bf16; fp8: K, V = e4m3 of the bf16 values, unit scale, saturating — V's bytes exact (edge rows: ±448 saturation,
+   −0), K's within 1 % (the qk-norm's last bits); nvfp4: K, V = muse-inference's NVFP4 of the bf16 values — its _quantize_row_store in torch below, K in its
    interleaved block order — V's record bytes exact (edge rows: s = 0 blocks, saturation, −0), K's within 1 % (the
    qk-norm's last bits)), both layer kinds, decode- / prefill-kind, the prefill ring store
 2. core vs an fp64 reference (SDPA's scale 128^-½ — 3.87 is in q; y = bf16(bf16(o) · bf16(σ(g))) as the engine rounds —
@@ -20,7 +22,8 @@
    decode item order) and P2929 (the decode turns kernel) off == on at 4 × 16 and at 5 + 12 / 1 × 7 / a row tile with no
    key in the last chunk (2036 + 16) — glim-u2
 4. decode-kind 1 × 16 at 1M − 16 (G, both worlds and forms): 2 rows vs fp64, P2900 / P2902 / P2910 / P2928 / P2929 bits
-4b. --ref DIR (tools/ref/mg15_ref.py's dumps: <DIR>/<name>.safetensors with --kv nvfp4, <DIR>/kv-bf16/ with --kv bf16):
+4b. --ref DIR (tools/ref/mg15_ref.py's dumps: <DIR>/<name>.safetensors with --kv fp8, <DIR>/kv-nvfp4/ and <DIR>/kv-bf16/
+   with --kv nvfp4 / bf16):
    the detail layers 0 / 3 / 48 / 51 (S, G, S, G) of short and doc_long (4,975 tokens: past the window), each kept
    row its own sequence — our prep on the dump's q_lin / k_lin vs its q (both after the 3.87 scale) and its cache rows (K rel rms, V
    bitwise — NVFP4 G rows: the read-back values, V ≤ 0.1 % differing: the dump's V is already quantized), then our core
@@ -47,7 +50,7 @@
    (prep + core + fold graph, L2 flushed, the step's pmax given) off vs on at 32K / 64K / 128K — B 1 also the halves in
    turn, B > 1 also the cluster form forced — vs the bytes floor
   tools/agent.sh s2c --gpu python3 engine/tests/test_attn.py
-      (--build: compile only; --no-time; --kvh 1|2: one world; --fmt nvfp4|bf16: the G layers' form; --u2; --pf-g2;
+      (--build: compile only; --no-time; --kvh 1|2: one world; --fmt fp8|nvfp4|bf16: the G layers' form; --u2; --pf-g2;
       --split)"""
 import argparse
 import math
@@ -67,8 +70,9 @@ ap.add_argument("--log", default="/tmp/build-attn.log")
 ap.add_argument("--build", action="store_true", help="compile only")
 ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--kvh", type=int, default=0, help="one world only: 1 (TP2) or 2 (TP1); default both")
-ap.add_argument("--fmt", default="", choices=["", "nvfp4", "bf16"], help="one kv_dtype only; default both")
-ap.add_argument("--ref", default="", help="the reference dumps' folder (4b; nvfp4 KV there, bf16 KV in its kv-bf16/)")
+ap.add_argument("--fmt", default="", choices=["", "fp8", "nvfp4", "bf16"], help="one kv_dtype only; default all three")
+ap.add_argument("--ref", default="", help="the reference dumps' folder (4b; fp8 KV there, nvfp4 / bf16 KV in its "
+                "kv-nvfp4/ / kv-bf16/)")
 ap.add_argument("--u2", action="store_true", help="glim-u2: the decode-kind core checks and the P2928 / P2929 ms only")
 ap.add_argument("--u2-pair", action="store_true", help="with --u2: the ms arms P2928 + P2929 and + P2930 only")
 ap.add_argument("--pf-g2", action="store_true", help="glspeed3-pfa (P4738): only the G layers' prefill-kind core — "
@@ -93,9 +97,9 @@ PEAK = 101e12  # bf16 mma.sync m16n8k16, GB10 (Ergo test_attn --probe)
 SC = 1 / math.sqrt(128)  # the softmax scale (muse: SDPA's default 1 / √head_dim, model.py:409 — 3.87 is in q)
 QS = 43.7840518911 / math.sqrt(128)  # muse's q_scale (model.py:407): 3.87f in fp32
 KVHS = (a.kvh,) if a.kvh else (1, 2)
-NV4, BF16 = 3, 0  # a layer's row form (attn.h AttnKvFmt): the G layers' = kv_dtype; the S layers' bf16
-FMTS = {"nvfp4": (NV4,), "bf16": (BF16,)}.get(a.fmt, (NV4, BF16))
-FN = {NV4: "nvfp4", BF16: "bf16"}
+NV4, FP8, BF16 = 3, 1, 0  # a layer's row form (attn.h AttnKvFmt): the G layers' = kv_dtype; the S layers' bf16
+FMTS = {"fp8": (FP8,), "nvfp4": (NV4,), "bf16": (BF16,)}.get(a.fmt, (FP8, NV4, BF16))
+FN = {FP8: "fp8", NV4: "nvfp4", BF16: "bf16"}
 S_FMT = BF16 if BF16 in FMTS else FMTS[0]  # the pass that also checks the S layers (bf16 rows in every pass)
 fails = []
 
@@ -128,12 +132,16 @@ def rows_of(seqs):  # [(slot, p0, n)] → pos, slot, seq (int32 device)
     return t(pos), t(slot), t(seq)
 
 
-def rb(kvh, fmt):  # KV row bytes: bf16 K[kvh][128] ‖ V[kvh][128], or the NVFP4 record (2·kvh · (64 codes + 8 scales))
-    return 144 * kvh if fmt == NV4 else 512 * kvh
+def rb(kvh, fmt):  # KV row bytes: bf16 / e4m3 K[kvh][128] ‖ V[kvh][128], or the NVFP4 record (2·kvh · (64 codes + 8
+    return 144 * kvh if fmt == NV4 else 256 * kvh if fmt == FP8 else 512 * kvh  # scales))
 
 
 def store(x):  # float / bf16 values → bf16 rows, contiguous
     return x.to(BF).contiguous()
+
+
+def f8(x):  # bf16 / float values → e4m3 (RNE of the bf16 value, unit scale, saturating at ±448: the engine's fp8x4)
+    return x.to(BF).float().clamp(-448.0, 448.0).to(F8).contiguous()
 
 
 # ---- muse-inference's NVFP4 KV in torch (ExecuTorch backends/cuda/triton/kernels/nvfp4_kv.py @3c0b0e2a:
@@ -210,6 +218,10 @@ def gen_kv(slot, n, kvh, fmt):
         if fmt == NV4:
             rows, Kf, Vf = nv4_rows(K.to(BF), V.to(BF))
             _kv[key] = (Kf, Vf, rows)
+        elif fmt == FP8:
+            Kq, Vq = f8(K), f8(V)
+            rows = torch.cat([Kq.reshape(n, kvh * 128).view(U8), Vq.reshape(n, kvh * 128).view(U8)], 1)
+            _kv[key] = (Kq.float(), Vq.float(), rows)
         else:
             Kq, Vq = store(K), store(V)
             rows = torch.cat([Kq.reshape(n, kvh * 128).view(U8), Vq.reshape(n, kvh * 128).view(U8)], 1)
@@ -217,7 +229,10 @@ def gen_kv(slot, n, kvh, fmt):
     return _kv[key]
 
 
-def rand_rows(*shape, fmt):  # random finite rows as bytes: NVFP4 records (any codes, scales < 2) or bf16 N(0, 1)
+def rand_rows(*shape, fmt):  # random finite rows as bytes: NVFP4 records (any codes, scales < 2), e4m3 (|x| < 2) or bf16
+    if fmt == FP8:  # exponent field ≤ 7, either sign (no NaN)
+        b = torch.randint(0, 64, shape, dtype=U8, device=dev)
+        return b | (torch.randint(0, 2, shape, dtype=U8, device=dev) << 7)
     if fmt == NV4:
         kvh = shape[-1] // 144
         codes = torch.randint(0, 256, (*shape[:-1], 128 * kvh), dtype=U8, device=dev)
@@ -261,7 +276,7 @@ def kv_float(rows, kvh, fmt):  # rows [n, rb] → K, V float [n, kvh, 128]
     if fmt == NV4:
         return nv4_float(rows, kvh)
     n = rows.shape[0]
-    b = rows.contiguous().view(BF).float().view(n, 2, kvh, 128)
+    b = rows.contiguous().view(F8 if fmt == FP8 else BF).float().view(n, 2, kvh, 128)
     return b[:, 0], b[:, 1]
 
 
@@ -373,7 +388,15 @@ def test_prep(kvh, fmt):
                 got = kvw
                 check(tag + " ring", torch.equal(ring[slot.long(), pos.long() % RING], kvw),
                       "ring_store: ring rows == kvw rows (every row within its window)")
-            if lfm == NV4:  # muse's quantizer (torch, above) on the reference k / the bf16 v
+            if lfm == FP8:  # e4m3 of the reference k / the bf16 v (unit scale, saturating)
+                gk8, rk8 = got[:, :KC].contiguous(), f8(rk.reshape(M, KC)).view(U8)
+                nd = (gk8 != rk8).float().mean().item()
+                dk = (gk8.view(F8).float() - rk8.view(F8).float()).abs() / rk8.view(F8).float().abs().clamp(min=1e-2)
+                check(tag + " K", nd < 1e-2 and dk.max().item() <= 0.13, f"e4m3 K bytes vs e4m3 of the reference k: "
+                      f"{nd:.2e} differ, max rel {dk.max().item():.3f} (the qk-norm's last bits: one e4m3 step)")
+                check(tag + " V", torch.equal(got[:, KC:], f8(v0).view(U8)), "e4m3 V bytes == e4m3(bf16 v) (unit "
+                      "scale; edge blocks: ±448 saturation, −0, below the smallest subnormal)")
+            elif lfm == NV4:  # muse's quantizer (torch, above) on the reference k / the bf16 v
                 ref, _, _ = nv4_rows(rk.reshape(M, kvh, 128), v0.reshape(M, kvh, 128))
                 (gk_, gv_), (rk_, rv_) = nv4_parts(got, kvh), nv4_parts(ref, kvh)
                 nd = (gk_ != rk_).float().mean().item()
@@ -620,7 +643,7 @@ def relrms(x, r):
 
 def test_ref(fmt):
     from safetensors import safe_open
-    d = a.ref if fmt == NV4 else os.path.join(a.ref, "kv-bf16")
+    d = a.ref if fmt == FP8 else os.path.join(a.ref, "kv-" + FN[fmt])
     F = FN[fmt]
     for name in ("short", "doc_long"):
         path = os.path.join(d, name + ".safetensors")
@@ -656,7 +679,12 @@ def test_ref(fmt):
                        fc.table if full else E, PR, E if full else ring, E if full else cs, qo, E, 0)
                 got = fc.read(0, pos) if full else ring[torch.arange(P, device=dev), pos % RING]
                 e_q = relrms(qo, qr[:, 16 * kvh * r:16 * kvh * (r + 1)].reshape(P, QC).float())
-                if lfm == NV4:
+                if lfm == FP8:  # (the dump's rows: e4m3 values, their e4m3 themselves)
+                    kq = got[:, :KC].contiguous().view(F8).float()
+                    e_k = relrms(kq, K[pos][:, hs].reshape(P, KC))
+                    v_ok = torch.equal(got[:, KC:], f8(vin).view(U8))
+                    rows = torch.cat([f8(K[:, hs].reshape(T, KC)).view(U8), f8(V[:, hs].reshape(T, KC)).view(U8)], 1)
+                elif lfm == NV4:
                     kq, vq = nv4_float(got, kvh)
                     e_k = relrms(kq.reshape(P, KC), K[pos][:, hs].reshape(P, KC))
                     v_ok = (vq.reshape(P, KC) != vin.float()).float().mean().item() <= 1e-3
@@ -677,7 +705,7 @@ def test_ref(fmt):
                              table=fc.table if full else E, ring=E if full else ring)
                 e_y = relrms(y, og[:, qs])
                 mx = ((y.double() - og[:, qs].double()).abs().max() / og[:, qs].double().abs().max()).item()
-                kb = 3e-2 if lfm == NV4 else 1e-2
+                kb = 3e-2 if lfm != BF16 else 1e-2
                 ok = e_q < 1e-2 and e_k < kb and v_ok and e_y < 2e-2 and not torch.isnan(y.float()).any().item()
                 res.append((ok, f"kvh{kvh}{'' if kvh == 2 else f' r{r}'}: q {e_q:.1e} · K {e_k:.1e} · V "
                             f"{'==' if v_ok else '≠'} · y {e_y:.1e} (max {mx:.1e})"))
@@ -747,7 +775,7 @@ def test_time(kvh, fmt):
     fc = Full(nb, CTX, kvh, fmt)
     fc.fill_rand()
     ring = rand_rows(nb, RING, RS, fmt=BF16)
-    shapes = ((1, 1), (4, 1), (1, 16), (4, 16), (nb, 16)) if fmt == NV4 else ((1, 16), (4, 16), (nb, 16))
+    shapes = ((1, 1), (4, 1), (1, 16), (4, 16), (nb, 16)) if fmt != BF16 else ((1, 16), (4, 16), (nb, 16))
     for ctx in (8192, 131072):
         for B, n in shapes:
             vars_ = [("base", False), ("P2910", True)] if n >= 5 else [("rule", True)]
@@ -963,7 +991,7 @@ def test_pf_g2(kvh, fmt):
 def time_pf_g2(kvh, fmt):
     F = FN[fmt]
     n = 8192
-    ctxs = (65536, 131072) if fmt == NV4 else (131072,)
+    ctxs = (65536, 131072) if fmt != BF16 else (131072,)
     for p0 in ctxs:
         fc = Full(1, p0 + n + 64, kvh, fmt)
         fc.fill_rand()
@@ -1105,15 +1133,15 @@ def time_split(kvh, fmt):
     if kvh != 1:
         return
     F, RBy = FN[fmt], rb(kvh, fmt)
-    if fmt == NV4:
-        say("ms", f"split: the cluster form's resident clusters of 2 (NVFP4, two tiles a turn): {m.cl_max()} · SMs "
+    if fmt != BF16:
+        say("ms", f"split: the cluster form's resident clusters of 2 ({F}, two tiles a turn): {m.cl_max(fmt)} · SMs "
             f"{torch.cuda.get_device_properties(0).multi_processor_count}")
     ring = rand_rows(1, RING, rb(kvh, BF16), fmt=BF16)  # (G layers only)
     fc = Full(16, 131072 + 64, kvh, fmt)
     fc.fill_rand()
-    shapes = ((1, 1), (1, 4), (1, 8), (1, 16), (4, 6), (4, 16), (16, 6), (16, 16)) if fmt == NV4 else \
+    shapes = ((1, 1), (1, 4), (1, 8), (1, 16), (4, 6), (4, 16), (16, 6), (16, 16)) if fmt != BF16 else \
         ((1, 1), (1, 8), (4, 6), (16, 6))
-    for ctx in ((32768, 65536, 131072) if fmt == NV4 else (131072,)):
+    for ctx in ((32768, 65536, 131072) if fmt != BF16 else (131072,)):
         m.pmax(ctx - 1)  # (the engine gives the step's largest position)
         for B, n in shapes:
             fg = B * ctx * RBy / BW * 1e3
