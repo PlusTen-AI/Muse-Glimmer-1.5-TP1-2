@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.10 — 2026-12-26
+- media: video is decoded in a child process, so a decoder crash on one clip is that request's 400 and the server stays up; uncompressed bottom-up 24-bit AVI (which crashed OpenCV 5.0.0 and took rank 0 down) is read top-down and turned back over, giving the same pixels; a 1-frame clip is answered (it was a 400: the frame-count check's rewind left nothing to decode)
+
 ## 1.1.9 — 2026-12-26
 - common: scheduler: an engine's last_ckpt reads the last prompt piece and its planned checkpoint as one step (DeepSeek-V4.1 only; other engines unchanged)
 - image `mg15-plus:a7eb1ec0` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
