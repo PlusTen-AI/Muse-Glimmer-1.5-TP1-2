@@ -3,7 +3,17 @@
 // B fragments are loaded PD steps before their MMAs, across the P·V → QK boundary (in pf_turns.cuh the halves are two
 // loops: ptxas fills each loop's ldmatrix queue, but the QK loop starts on a drained queue and the turn's end waits on
 // the softmax's first multiplies). Everything else is pf_turns.cuh's: items, rows, loads, conversion, softmax, out step.
-// Glimmer's G layers take it (attn.cu: PD 3 at kvh 1, 1 at kvh 2).
+// Glimmer's G layers take it (attn.cu: PD 3 at kvh 1, 1 at kvh 2), its S layers with P4790 (PD 1).
+//
+// X (attn.cu, from the patches; 0 = P4738's kernel as it was): bit 1 P4791 attn_pf_gate — the CTA's gate rows into L2
+// three turns before the loop ends (prefetch.global.L2, a 128-B line a thread) and the out step's 32 gate words a thread
+// loaded before its arithmetic (Pol::pf_out2; Pol::pf_out loads one word an element after the previous element's store:
+// y may alias g for the compiler, so its 32 DRAM reads ran one after another — 17 µs of a CTA's out step at 8192 rows
+// @0, B 12-28 probe); bit 2 P4792 attn_pf_qn — the q rows' prep arithmetic here (Pol::q_norm16: muse's weightless
+// qk-norm, × 3.87, RoPE on local layers — attn.cu prep_k's norm_rope on the same lanes) on the projection's raw q,
+// staged as bf16 rows in a buffer the prologue does not use yet (bf16 rows: stage 2, FP8 / NVFP4: converted buffer 1)
+// and read as the A fragments by ldmatrix — prep then writes no q (no q row written and read again a layer).
+// Both are the same bits: the same out arithmetic on the same words; q's bf16 values from the same function.
 //
 // Bitwise contract: pf_turns.cuh's (P2912 on) — every accumulator sees the same MMAs with the same operands in the same
 // order (a fragment loaded earlier holds the same bytes: the tiles it reads are written before the turn's barrier and
@@ -31,10 +41,11 @@ using pft::RT;
 using pft::TN;
 using pft::kTileB;
 
-template <class Pol, int KF, int PD>
+template <class Pol, int KF, int PD, int X>
 __global__ void __launch_bounds__(NW * 32, 1) g2_k(typename Pol::Args A) {
   static_assert(!Pol::kRel, "the turns kernel has no relative bias");
   static_assert(PD >= 1 && PD <= 3, "fragments 1 … 3 steps ahead");
+  constexpr bool XG = X & 1, XQ = X & 2;  // P4791 the gate rows / out step, P4792 q's prep here
   using SM = pft::Smem<KF>;
   constexpr bool SL = SM::SL, NV = SM::NV;
   constexpr int kG = Pol::kG, kKvH = Pol::kKvH, kHd = 128, HB = SL ? 256 : NV ? 64 : 128, PPH = HB / 16;
@@ -180,13 +191,49 @@ __global__ void __launch_bounds__(NW * 32, 1) g2_k(typename Pol::Args A) {
     return wact && j0 <= twl && (!local || j0 + TN - 1 >= twf - (Pol::kWindow - 1));
   };
 
+  // P4792: this warp's raw q rows (and on local layers its token's (cos, sin)) requested before the tiles' copies
+  float xq[16][4], qc[4] = {}, qsn[4] = {};
+  const int qsrow = r0 + wr0 / kG;
+  if constexpr (XQ) {
+    if (wact) {
+      const bf16* qp = A.q + (long)qsrow * A.ldq + (g * kG) * kHd + 4 * lane;
+#pragma unroll
+      for (int hh = 0; hh < 16; ++hh) {
+        const uint2 u = *reinterpret_cast<const uint2*>(qp + hh * kHd);
+        xq[hh][0] = gk::bf16_lo(u.x), xq[hh][1] = gk::bf16_hi(u.x), xq[hh][2] = gk::bf16_lo(u.y), xq[hh][3] = gk::bf16_hi(u.y);
+      }
+      Pol::q_cs(A, qsrow, lane, qc, qsn);
+    }
+  }
   load(grp, 0);
   gk::cp_commit();
   load(grp, 1);
   gk::cp_commit();
   if (grp == 1) bar_arrive(1, 256);
   uint32_t qa[8][4];
-  {
+  if constexpr (XQ) {
+    // P4792: this warp's 16 rows are KV head g's 16 q heads of one token (RT0 and wr0 are multiples of kG = 16): each
+    // head's 128 values as prep_k reads them (a lane 4 values, 8 B; loaded above) → Pol::q_norm16 → bf16 rows in this
+    // group's free buffer (the warp's 4 KB, 16-B pieces swizzled by row as the K tiles), then the A fragments by
+    // ldmatrix (matrix i: rows 8·(i & 1) …, k piece 2·ks + (i >> 1) — qa[ks][i] of the global loads below)
+    static_assert(kG == 16, "a warp's 16 rows = one token's 16 q heads");
+    uint8_t* qs = (SL ? raw(grp, 2) : conv(grp, 1)) + (warp & 3) * 4096;
+    if (wact) {
+      Pol::q_norm16(A, xq, qc, qsn, lane);
+#pragma unroll
+      for (int hh = 0; hh < 16; ++hh)
+        *reinterpret_cast<uint2*>(qs + hh * 256 + (((lane >> 1) ^ (hh & 7)) << 4) + (lane & 1) * 8) =
+            make_uint2(gk::pack_bf16x2(xq[hh][0], xq[hh][1]), gk::pack_bf16x2(xq[hh][2], xq[hh][3]));
+    }
+    __syncwarp();
+    const int qrow = (lane & 7) + 8 * ((lane >> 3) & 1);
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+      if (wact) gk::ldsm_x4(qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3],
+                            qs + qrow * 256 + (((2 * ks + (lane >> 4)) ^ (qrow & 7)) << 4));
+      else qa[ks][0] = qa[ks][1] = qa[ks][2] = qa[ks][3] = 0u;
+    }
+  } else {
     const bf16* qA = A.q + (long)(r0 + rowA / kG) * A.ldq + (g * kG + rowA % kG) * kHd;
     const bf16* qB = A.q + (long)(r0 + rowB / kG) * A.ldq + (g * kG + rowB % kG) * kHd;
 #pragma unroll
@@ -279,6 +326,12 @@ __global__ void __launch_bounds__(NW * 32, 1) g2_k(typename Pol::Args A) {
     }
     if (grp == 0 || u < ntl) bar_arrive(other, 256);
     if (u == ntl) break;
+    if constexpr (XG) {  // P4791: the CTA's gate rows (8 tokens × KV head g's 16 heads: 4 KB a token) into L2
+      if (u == max(ntl - 3, 0)) {
+        const int w = tid >> 5;
+        if (RT0 + kG * w < RTe) l2pf(A.g + (long)(r0 + RT0 / kG + w) * A.ldg + g * kG * kHd + lane * 64);
+      }
+    }
 
     // ---- softmax of tile u (pf_turns.cuh's) ----
     if (act) {
@@ -361,25 +414,29 @@ __global__ void __launch_bounds__(NW * 32, 1) g2_k(typename Pol::Args A) {
   }
   gk::cp_wait<0>();
 
+  if constexpr (XG) {
+    Pol::pf_out2(A, O, l, vA, vB, r0 + rowA / kG, r0 + rowB / kG, g * kG + rowA % kG, g * kG + rowB % kG, t4);
+  } else {
 #pragma unroll
-  for (int hr = 0; hr < 2; ++hr) {
-    const bool v = hr ? vB : vA;
-    if (!v) continue;
-    const int row = hr ? rowB : rowA, srow = r0 + row / kG, qh = g * kG + row % kG;
-    Pol::pf_out(A, O, m[hr], l[hr], hr, srow, qh, t4);
+    for (int hr = 0; hr < 2; ++hr) {
+      const bool v = hr ? vB : vA;
+      if (!v) continue;
+      const int row = hr ? rowB : rowA, srow = r0 + row / kG, qh = g * kG + row % kG;
+      Pol::pf_out(A, O, m[hr], l[hr], hr, srow, qh, t4);
+    }
   }
 }
 
-template <class Pol, int KF, int PD>
+template <class Pol, int KF, int PD, int X = 0>
 void launch(const typename Pol::Args& a, int grid, cudaStream_t s) {
   constexpr int smem = pft::Smem<KF>::bytes;
   static_assert(smem <= kSmemBlock, "96 KiB a CTA (NVFP4 84 KiB)");
   static bool set = false;
   if (!set) {
-    CUDA_CHECK(cudaFuncSetAttribute(g2_k<Pol, KF, PD>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CUDA_CHECK(cudaFuncSetAttribute(g2_k<Pol, KF, PD, X>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     set = true;
   }
-  g2_k<Pol, KF, PD><<<grid, NW * 32, smem, s>>>(a);
+  g2_k<Pol, KF, PD, X><<<grid, NW * 32, smem, s>>>(a);
   CUDA_CHECK(cudaGetLastError());
 }
 

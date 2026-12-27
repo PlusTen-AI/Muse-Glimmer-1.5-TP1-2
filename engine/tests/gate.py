@@ -101,6 +101,15 @@ def say(*x):
 for n in a.names.split(","):
     if n not in prompts:
         say(f"[gate] {n}: not in prompts.json")
+# the tower's rank (rank 0: the table's own:0) feeds the reference's vision rows of every media prompt — whether or not it
+# holds the prompt's dumps (the comparing rank may be another). Checked here, before init: a rank stopping inside a
+# prompt would leave the other ranks waiting in its next collective.
+if R0:
+    miss = [n for n in names if media_rows(prompts[n]) and
+            not os.path.exists(os.path.join(a.ref, f"{n}.vision.safetensors"))]
+    if miss:
+        raise SystemExit(f"[gate] rank 0 (the tower's) has no reference vision rows for {', '.join(miss)} "
+                         f"(<ref>/<name>.vision.safetensors) — copy them beside its prompts.json")
 
 
 def steps_of(T):
@@ -404,7 +413,7 @@ for name in names:
         assert D["ids"].tolist() == ids, f"{name}: the dump's ids are not prompts.json's"
         assert D["pos_sel"].tolist() == sel, f"{name}: the dump's rows are not sel_positions'"
         assert D["pos_lg"].tolist() == plg, f"{name}: the dump's logit rows are not lg_positions'"
-    if mp and D is not None:
+    if mp and (D is not None or E.vision_here()):  # (the tower's rank feeds them, the comparing rank checks the count)
         fv = os.path.join(a.ref, f"{name}.vision.safetensors")
         if not os.path.exists(fv):
             raise SystemExit(f"[gate] {name}: {fv} missing (the media rows)")

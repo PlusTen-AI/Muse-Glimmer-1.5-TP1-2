@@ -702,6 +702,18 @@ uint16_t host_bf16(float f) {  // round to nearest even (finite inputs)
 
 unsigned warps_grid(long warps) { return unsigned((warps * 32 + 255) / 256); }
 
+// the FITQ form's tower epilogue (tower.h bias_act): y = bf16(y + b) then, gelu, bf16(GELU(y)) — in place
+__global__ void bias_act_k(bf16* y, int ldy, const float* b, int M, int n, int gelu) {
+  const long i = long(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= long(M) * n) return;
+  const int m = int(i / n), f = int(i % n);
+  bf16* p = y + size_t(m) * ldy + f;
+  float v = __bfloat162float(*p);
+  if (b) v = bf16r(__fadd_rn(v, b[f]));
+  if (gelu) v = gelu_erf(v);
+  *p = __float2bfloat16_rn(v);
+}
+
 }  // namespace
 
 // ---- host -----------------------------------------------------------------------------------------------------------
@@ -901,6 +913,13 @@ void shuffle(const bf16* n, const int* src, int L, bool pool, bf16* u, cudaStrea
 void rms(const bf16* x, bf16* y, int M, cudaStream_t s) {
   if (M <= 0) return;
   k_rms<<<warps_grid(M), 256, 0, s>>>(x, y, M);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void bias_act(bf16* y, int ldy, const float* b, int M, int n, bool gelu, cudaStream_t s) {
+  if (M <= 0 || n <= 0) return;
+  const long t = long(M) * n;
+  bias_act_k<<<unsigned((t + 255) / 256), 256, 0, s>>>(y, ldy, b, M, n, gelu ? 1 : 0);
   CUDA_CHECK(cudaGetLastError());
 }
 

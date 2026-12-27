@@ -68,7 +68,7 @@ T num(const ifb::Cfg& k, const char* key, T def, F parse) {
 
 // iface 1 init(cfg) → facts. cfg.draft: {kind "dflash2", n 15} — the drafter is made here (its rings with the target's
 // caches) when P3301 dflash2 is on and every rank has its files; None: no drafter. cfg.extra: draft_dir, graph_cap,
-// kv_dtype, ablit (server/model.py init_extra), the server's memory floors.
+// kv_dtype, ablit (server/model.py init_extra), fitq_act, the server's memory floors.
 py::dict init(const py::dict& cfg) {
   const ifb::Cfg k = ifb::read_cfg(cfg);
   if (k.world != 1 && k.world != 2)
@@ -81,6 +81,9 @@ py::dict init(const py::dict& cfg) {
                k.get("prefill_8bit").c_str());
   if (!off_word(k.get("prefill_attn_fp8", "False")))
     qlog::fail("init", "prefill_attn_fp8: no FP8 prompt attention in this engine (server/model.py PREFILL_ATTN_FP8)");
+  // serve.toml server.fitq_act (cfg.extra["fitq_act"], server/model.py FITQ_ACT): the FITQ library's activation form —
+  // read by the FITQ form only (a FITQ 2.0 pack in paths.weights); set before the engine loads (its workspaces)
+  fitq_set_act(k.get("fitq_act", "a16"));
   const std::string kd = k.get("kv_dtype", "fp8");  // (the G layers' KV; the S layers' and the drafter's: bf16)
   if (kd != "fp8" && kd != "nvfp4" && kd != "bf16")
     qlog::fail("init", "cfg.extra kv_dtype \"%s\" (fp8 | nvfp4 | bf16)", kd.c_str());

@@ -26,10 +26,12 @@ worker_addr = ["10.0.0.2"]
 # weights_port = 29651
 
 [paths]
-# Required. The checkpoint's folder (meta-models/Muse-Glimmer-1.5-30B-NVFP4) — with two machines the same path on both
-# nodes (./start.sh download fills it). The DFlash-2 drafter (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) goes in
-# the folder beside it, ../Muse-Glimmer-1.5-30B-NVFP4-assistant (./start.sh download fetches it there too).
-weights = "/data/models/Muse-Glimmer-1.5-30B-NVFP4"
+# Required. The weights' folder — the FITQ2 4.5 pack (karwin7664/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw, recommended) or
+# Meta's NVFP4 checkpoint (meta-models/Muse-Glimmer-1.5-30B-NVFP4: ./start.sh download nvfp4); the engine reads the form
+# from the folder. With two machines the same path on both nodes (./start.sh download fills it). The DFlash-2 drafter
+# (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) goes in the folder beside it,
+# ../Muse-Glimmer-1.5-30B-NVFP4-assistant (./start.sh download fetches it there too).
+weights = "/data/models/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw"
 # dflash2 = "/elsewhere/model.safetensors"           # the drafter's files elsewhere (default: the folder beside it)
 # dflash2_config = "/elsewhere/config.json"
 

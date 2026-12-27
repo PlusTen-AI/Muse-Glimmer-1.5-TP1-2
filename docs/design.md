@@ -4,8 +4,9 @@ The model's math is [model.md](model.md). This page is how the engine computes i
 
 ## Precision: the checkpoint's weights, as Meta's own engine computes them
 
-The served weights are the original checkpoint, `meta-models/Muse-Glimmer-1.5-30B-NVFP4` @ `10be8b0a`
-([README](../README.md#weights)): Meta's quantization-aware NVFP4 model as a modelopt `MIXED_PRECISION` package (five
+This section is Meta's NVFP4 checkpoint; the recommended FITQ2 4.5 pack (the default download since 1.2.0) runs
+the same engine with its own linears ([the FITQ form](#the-fitq-form-recommended-weights-120)). The NVFP4 checkpoint,
+`meta-models/Muse-Glimmer-1.5-30B-NVFP4` @ `10be8b0a` ([README](../README.md#weights)): Meta's quantization-aware NVFP4 model as a modelopt `MIXED_PRECISION` package (five
 safetensors shards, 17.43 GB), with its DFlash-2 assistant @ `29586efd` beside it (1.87 GB). The reference precision is
 that of Meta's own engine, muse-inference @ `57869f06`, on its NVFP4 build for SM120 (RTX PRO 6000 / 5090: GB10's
 tensor-core family; ExecuTorch `examples/models/muse-glimmer` and `backends/cuda` @ `3c0b0e2a`, exported with
@@ -36,6 +37,31 @@ whatever else is in the step. Decode, verify rows, copy rounds and cache reuse t
 same token, and a prompt row gives the same bits however its prefill call is packed or cut (`engine/tests/pack_check.py`).
 Prefill-kind and decode-kind attention sum in their own fixed orders (one pass against chunk partials) — the same
 rounding points, deterministic, but not each other's last bits; they are held to the reference gate instead (below).
+
+## The FITQ form (recommended weights, 1.2.0)
+
+The default weights since 1.2.0 are a FITQ 2.0 pack of the BF16 original (`meta-models/Muse-Glimmer-1.5-30B`):
+`karwin7664/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw` @ `1b552f09` (FITQ v2.0.1, 4.50 bpw, 18.0 GB) — attention fq5 / fq5p5 /
+fq6, FFN fq4 / fq4p5, `lm_head` fq6, the embedding int8row, the vision tower's linears and position table fq6. Against
+the BF16 original it is closer than Meta's NVFP4 checkpoint (KL of the model's own answers 0.0046 vs 0.0185, of held-out
+text 0.0152 vs 0.0550 — the same harness and tokens), so it is the recommended form; the NVFP4 checkpoint stays fully
+supported (`./start.sh download nvfp4`) and keeps its bits. The form comes from the weights folder: a
+`fitq_manifest.json` there makes `tools/tensor_table.py` write the pack's records as rows (module doc "FITQ"), and the
+engine loads whichever form the table holds (`model/load_fitq.cc`). No setting, no second start script.
+
+| tensors | stored | how they run |
+|---|---|---|
+| q / k / v / gate, o_proj, gate / up / down (52 × 8) | FITQ `packed`: input-major trellis streams, FP32 `s_row`, ±1 signs, rot 128 / 128 | the common `kernels/fitq` library (`fitq_dense.h`): prompt chunks A8 (`server.fitq_act = "a8_prefill"`: int8 per row and 128-block of the fp32 rotated activation, FORMAT.md §4 — the pack's activation route), decode / verify / draft A16; q ‖ k ‖ v ‖ gate as one `fitq_linear_n` set; gate and up with fp32 outputs and SwiGLU on the fp32 halves `bf16(fl(fl(g / fl(1 + e^−g)) · u))` (muse's fused gate ‖ up, as the NVFP4 form's `glu_f32`; `kernels/glue swiglu_f32`) |
+| `lm_head` | `packed` fq6, rot_out 1 | A16 in every step (the first token's logits too), the vocabulary rows as they are (101,024 a rank), then the soft cap as above |
+| `embed_tokens` | `int8row`: U8 + FP16 scale a row | `bf16(fp32(scale) · (u − 128))` (`kernels/glue embed_gather8`), then the weightless embed_norm |
+| norms | BF16 exact | as above |
+| vision tower, adapter, projection | linears and the position table `packed` fq6; biases, norms, patch embedding BF16 | the tower's linears by the FITQ library in the prompt-chunk kind (A8 under `a8_prefill`) with their bf16 biases; the position table decoded at load as FITQ's reader does; the rest of the tower code as above |
+| DFlash-2 drafter | the NVFP4 checkpoint's assistant | unchanged; it reads the pack's embedding and head |
+
+The KV cache, the attention, the norms' arithmetic and every serving rule are the NVFP4 form's. The gate's reference
+for this form is `tools/ref/mg15_ref.py --model <pack> --fitq-act a16 | a8_prefill` (`tools/ref/mg15_fitq_ref.py`):
+the same muse arithmetic with the pack's linears in the library's A16 / A8 arithmetic, so the gate holds this form to
+the NVFP4 gate's columns.
 
 ## TP = 2
 

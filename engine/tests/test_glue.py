@@ -24,6 +24,11 @@
    ffn_inq-off path) — h, x, codes, scales bitwise; ablit off and on (3c's writers); x not written (the engine's form)
    and a row alone (dec form) the same; and the off path's codes / scales == muse's torch quantizer (nvfp4_tensor.py
    _activation_reference: os = gs / bs, +0 codes where bs = 0) on the same x
+3e. P4739 fitq_a8in (the FITQ form): post_add_norm_a8 (the boundary + the next FITQ linears' A8 operand, packed rows
+   [a | s | S] in a 13,312-byte row) == post_add_norm(_ab)'s h and, on its x, FORMAT.md §4's operand as common quant_k
+   makes it (test_fitqd.py's numpy reference: x · σ_in, fwht128's butterflies, · kHad each fp32; amax, fl(127 / amax),
+   rne, fl(amax / 127); S: 32 fma chains then the xor butterfly) — a, s, S bitwise; ablit off and on; a row alone (dec
+   form) the same
 4. logit_softcap vs muse's _soft_cap in fp32 torch (model/model.py:690-694 on the head's bf16 value: fl(bf16(z) ·
    0.196…) not rounded, / 20 → tanh → × 20), −inf past vreal
 5. ms (L2 flushed, CUDA events, median of 7) vs the bytes floor at 237.6 GB/s: post_add_norm at M 1 / 4 / 16 / 64 /
@@ -362,6 +367,59 @@ err = (zk[fin] - zr[fin]).abs().max().item()
 check("logit_softcap", err <= 4e-6 * CAP and torch.equal(torch.isinf(zk), ~fin),
       f"vs tanh(fl(bf16(z)·0.196)/20)·20 fp32: {100 * same:.2f} % bitwise equal, max |diff| {err:.2e}; −inf at ids ≥ "
       "vreal")
+
+
+# ---------------------------------------------------------------------------------------------------- 3e. fitq_a8in
+def a8_ref(xb, si):
+    """quant_k's operand of bf16 rows xb [M, H] (numpy, test_fitqd's reference) → (a int8 [M, H], s [M, 52], S [M])"""
+    import numpy as np
+    sys.path.insert(0, HERE)
+    import test_fitqd as TF
+    Mr = xb.shape[0]
+    xr = (TF.fwht_f32((xb.float().cpu().numpy() * si.float().cpu().numpy()[None, :]).astype(np.float32)) *
+          TF.KHAD).astype(np.float32).reshape(Mr, H // 128, 128)
+    amax = np.maximum(np.abs(xr).max(-1), np.float32(1e-8)).astype(np.float32)
+    inv = (np.float32(127.0) / amax).astype(np.float32)
+    ar = np.rint((xr * inv[..., None]).astype(np.float32)).astype(np.int64)
+    sr = (amax / np.float32(127.0)).astype(np.float32)
+    sa = ar.sum(-1)
+    ch = np.zeros((Mr, 32), np.float32)
+    for kb in range(H // 128):
+        ch[:, kb % 32] = TF.fma32(sr[:, kb], sa[:, kb].astype(np.float32), ch[:, kb % 32])
+    for i in range(5):
+        ch = (ch + ch[:, np.arange(32) ^ (1 << i)]).astype(np.float32)
+    return ar.reshape(Mr, H).astype(np.int8), sr, ch[:, 0]
+
+
+def test_a8():
+    import numpy as np
+    NKB, RB = H // 128, 2 * H
+    si = (torch.randint(0, 2, (H,), device=dev, generator=g0) * 2 - 1).half()
+    for ab in (False, True):
+        M = 300
+        av = (torch.randn(M, H, device=dev, generator=g0) * 0.5).to(BF)
+        h0 = (torch.randn(M, H, device=dev, generator=g0) * 0.5).to(BF)
+        abv = writers[0][2] if ab else torch.empty(0, device=dev)
+        h1, x1 = h0.clone(), torch.empty(M, H, dtype=BF, device=dev)
+        m.post_add_norm_ab(av, w_post, h1, w_pre, x1, torch.empty(0, device=dev), False, abv, 1.0)
+        h2, q = h0.clone(), torch.zeros(M, RB, dtype=U8, device=dev)
+        m.post_add_norm_a8(av, w_post, h2, w_pre, si, q, False, abv, 1.0)
+        ar, sr, Sr = a8_ref(x1, si)
+        qc = q.cpu()
+        a_ = qc[:, :H].view(torch.int8).numpy()
+        s_ = qc[:, H:H + 4 * NKB].contiguous().view(torch.float32).numpy()
+        S_ = qc[:, H + 4 * NKB:H + 4 * NKB + 4].contiguous().view(torch.float32).numpy()[:, 0]
+        q1 = torch.zeros(1, RB, dtype=U8, device=dev)
+        h3 = h0[7:8].clone()
+        m.post_add_norm_a8(av[7:8], w_post, h3, w_pre, si, q1, True, abv, 1.0)
+        ok = (same_bits(h2, h1) and np.array_equal(a_, ar) and np.array_equal(s_, sr) and np.array_equal(S_, Sr) and
+              torch.equal(q1[0, :H + 4 * NKB + 4], q[7, :H + 4 * NKB + 4]) and same_bits(h3, h1[7:8]))
+        check(f"fitq_a8in{' + ablit' if ab else ''}", ok,
+              f"h == post_add_norm's; a / s / S == quant_k's on its x (a {int((a_ != ar).sum())}, s "
+              f"{int((s_ != sr).sum())}, S {int((S_ != Sr).sum())} differ); a row alone == in the batch")
+
+
+test_a8()
 
 
 # ---------------------------------------------------------------------------------------------------- 3b. the dumps

@@ -247,6 +247,9 @@ class Engine {
   // P4734 proj_mx8's rows (mx8pf.h): a prompt step's projections take the MXFP8 copies from this many rows (P4736
   // proj_mx8_small: kMx8PfSmallRows, else kMx8PfMinRows; P4734 off: never)
   int mx8_rows() const;
+  // P4739 fitq_a8in (the FITQ form): this prompt step's boundaries write X's rows as the next FITQ linears' A8 operand
+  // (attn.out → gate ‖ up, ffn.out → the next q ‖ k ‖ v ‖ gate; common FitqOp8), which read it there
+  bool aq_ = false;
   bool xq_ = false;  // P4735 qkvg_inq: this prompt step's FFN boundaries write X's rows as the next q ‖ k ‖ v ‖ gate's MXFP8
   std::vector<int> lmax_;
   struct Seg {  // the ctx op's pieces: taps rows [row, row + n) with meta rows [meta, meta + n)
@@ -277,6 +280,14 @@ class Engine {
   std::map<std::string, Tap> taps_;
 
   void build_program();  // layer.cc
+  // the FITQ form (model/load.h; layer.cc): its op table, its head (this rank's raw fp32 logits [M][vocab_r_] of x, at
+  // most hp_rows_ rows a call), its workspace (common kernels/fitq: one for the step stream — the plans' only compute
+  // stream —, the largest call's at load)
+  void build_program_fitq();
+  void fitq_head(const bf16* x, long ldx, int M, float* y, cudaStream_t s);
+  uint8_t* fws_ = nullptr;
+  size_t fws_bytes_ = 0;
+  int hp_rows_ = 0;
   void alloc_buffers();
   void draft_load();
   void run_step();

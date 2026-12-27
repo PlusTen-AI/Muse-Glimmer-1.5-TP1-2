@@ -216,6 +216,7 @@ struct Loader {
 }  // namespace
 
 ModelW load_model(const Weights& W) {
+  if (W.has(P + "layers.0.self_attn.q_proj.streams")) return load_model_fitq(W);  // the FITQ form (load_fitq.cc)
   const int world = W.world(), rank = W.rank();
   if (world != 1 && world != 2) qlog::fail("load", "world %d: the tensor table's placement is world 1 or 2", world);
   const auto t0 = std::chrono::steady_clock::now();
@@ -325,6 +326,9 @@ void free_model(ModelW& M) {
   if (M.embed.scales) cudaFree(M.embed.scales), M.embed.scales = nullptr;
   lin_free(M.head);
   if (M.norm) cudaFree(M.norm), M.norm = nullptr;
+  for (void* p : M.fdev) cudaFree(p);  // (the FITQ form: every part, the embedding, the head)
+  M.fdev.clear();
+  M.emb8 = I8Rows{}, M.head8 = FitqLin{};
 }
 
 }  // namespace PLUS_NS

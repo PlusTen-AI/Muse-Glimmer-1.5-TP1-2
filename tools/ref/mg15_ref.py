@@ -61,6 +61,10 @@ drafter + the vision tower), decoded per use.
   python3 tools/ref/mg15_ref.py --out <dir> [--model /models] [--draft /draft] [--names short,…] [--decode 16]
         [--gen 48] [--tp 1|2] [--kv fp8|nvfp4|bf16] [--repeat short,image]
   python3 tools/ref/mg15_ref.py --compare <dirA> <dirB>      (every tensor's sha256 in the two runs)
+--model <a FITQ 2.0 pack> (its fitq_manifest.json): the FITQ form (tools/ref/mg15_fitq_ref.py — this file's muse
+arithmetic with the pack's linears in the engine's FITQ library arithmetic; FITQ v2.0.2 importable, PYTHONPATH) and
+--fitq-act a16 | a8_prefill | a8 (the engine's server.fitq_act); the dumps as below (detail layers without the NVFP4
+operand bytes .mq / .ms / .uq / .us).
 --repeat: after the dumps, those prompts once more in the same process into <out>/repeat, then the hash comparison of
 their files (the determinism check of the dump: same input → same bits).
 
@@ -828,6 +832,8 @@ def main():
                     help="the target's KV cache rows: fp8 = the engine's default (S layers bf16, G layers e4m3 with "
                          "unit scale), nvfp4 = muse-inference's deployed form (S layers bf16, G layers NVFP4 with a unit "
                          "global scale), bf16 = every layer bf16")
+    ap.add_argument("--fitq-act", choices=("a16", "a8_prefill", "a8"), default="a16",
+                    help="a FITQ 2.0 pack in --model: the linears' activation form (the engine's server.fitq_act)")
     ap.add_argument("--repeat", default="", help="prompts run once more into <out>/repeat, then compared bitwise")
     ap.add_argument("--compare", nargs=2, default=None)
     a = ap.parse_args()
@@ -848,12 +854,16 @@ def main():
     names = [x for x in a.names.split(",") if x]
     rep = [x for x in a.repeat.split(",") if x]
     with torch.no_grad():
-        T_ = Target(ck, cfg, log)
+        from mg15_fitq_ref import FitqTarget, is_pack
+        fitq = is_pack(a.model)
+        T_ = FitqTarget(a.model, cfg, log, a.fitq_act) if fitq else Target(ck, cfg, log)
         Dr = Drafter(dk, cfg, log)
         vis = None
         if any(n in ("image", "video") for n in names + rep):
             from mg15_vision_ref import VisionRef
-            vis = VisionRef(ck, DEV, log)
+            from mg15_fitq_ref import FQ
+            vis = VisionRef(ck, DEV, log, bias_once=fitq,
+                            fitq=(T_.hx, FQ, a.fitq_act != "a16") if fitq else None)
         built = {n: build_prompt(n, a, tok, tmpl, vis, log) for n in dict.fromkeys(names + rep)}
         json.dump({n: v[0] for n, v in built.items()}, open(os.path.join(a.out, "prompts.json"), "w"))
         hashes, res = {}, {}
@@ -875,10 +885,15 @@ def main():
             "deterministic": det, "read_gib": round((ck.bytes + dk.bytes) / 2**30, 2),
             "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 1) if DEV == "cuda" else None,
             "seconds": round(time.time() - t0), "official": MUSE_COMMIT,
-            "input_scales": {f"L{l}": [L.gate.isc, L.up.isc, L.down.isc] for l, L in enumerate(T_.L)},
-            "weight_scale_2": {f"L{l}": [L.q.g, L.k.g, L.v.g, L.g.g, L.o.g, L.gate.g, L.up.g, L.down.g]
-                               for l, L in enumerate(T_.L)},
             "global_scale_ulps": T_.ulps}
+    if fitq:
+        meta.update(form="fitq", fitq_act=a.fitq_act,
+                    codes={f"L{l}": [L.q.code, L.k.code, L.v.code, L.g.code, L.o.code, L.gate.code, L.up.code,
+                                     L.down.code] for l, L in enumerate(T_.L)})
+    else:
+        meta.update(input_scales={f"L{l}": [L.gate.isc, L.up.isc, L.down.isc] for l, L in enumerate(T_.L)},
+                    weight_scale_2={f"L{l}": [L.q.g, L.k.g, L.v.g, L.g.g, L.o.g, L.gate.g, L.up.g, L.down.g]
+                                    for l, L in enumerate(T_.L)})
     json.dump(meta, open(os.path.join(a.out, "meta.json"), "w"), indent=1)
     log(f"done · {meta['read_gib']} GiB read · peak {meta['peak_gib']} GiB on the GPU · {time.time() - t0:.0f} s "
         f"→ {a.out}")

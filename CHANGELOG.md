@@ -2,6 +2,14 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.0 — 2026-12-28
+- weights: the recommended and default download is now the FITQ2 4.5 bpw pack of the BF16 original (`karwin7664/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw` @ `1b552f09`, 18.0 GB) — KL from the BF16 original 0.0046 on the model's own answers and 0.0152 on held-out text, against 0.0185 / 0.0550 for Meta's NVFP4 checkpoint (the same prompts and tokens). Meta's NVFP4 checkpoint stays supported, bit for bit as in 1.1.12: `./start.sh download nvfp4` into its own folder, `paths.weights` set to it. The engine takes the form from the weights' folder (`fitq_manifest.json`): no setting, the same start script
+- the FITQ form: every trunk linear (attention 5–6 bits, FFN 4–4.5), the head (6 bits), the embedding (8-bit rows) and the vision tower (6 bits) from the pack; prompt chunks with the pack's int8 activations (per row and 128 of the fp32 rotated input), decode / verify / drafts / the head with bf16 activations; the KV cache, attention, norms, drafter and every serving rule as before. Gate TP2 and TP1 against the reference with the pack's arithmetic; golden for both worlds
+- FITQ speed, each patch bitwise its base: A16 calls of 1 … 128 rows by the library's split-K GEMM forms (P1401, P1404, P1406 … P1409 — the c4 verify widths) and the FFN's calls to 56 rows by a warp-specialized form (P1411), the prompt chunk's A8 GEMM persistent with its members in one launch (P1410) and the boundaries writing the next linears' int8 operand (P4739); prompt attention on the turns kernel for the window layers with the gate rows prefetched and q's prep in the core (P4790 … P4792); the drafter's round-cost table measured on the FITQ form (TP2 and TP1)
+- speed (bench_lite --std, the FITQ2 4.5 pack): TP2 c1 code 90.6 · JSON 112.1 · prose 70.2 tok/s, c4 256.3 / 282.7 / 209.6; prefill 16K 2,827 tok/s (6.9 s), 128K 2,403 (54.3 s); TP1 c1 code 45.1 · JSON 55.2 tok/s, prefill 16K 1,846 (with the FITQ form's world-1 round-cost table)
+- common: the FITQ library's codes fq2p5 … fq5p5, any input width, the head unpadded, A16 decode to 128 rows and the A8 prompt GEMM forms above (common switches off), and `FitqModel::a8_xr` (the A8 operand from FORMAT.md §4's fp32 rotated input; off in common: Mistral 5 Flash unchanged; on here)
+- image `mg15-plus:a7eb1ec0` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.12 — 2026-12-27
 - common: server.slots default 4 → 8 (engines that set their own keep it)
 - image `mg15-plus:a7eb1ec0` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

@@ -68,6 +68,16 @@ void post_add_norm_q(torch::Tensor a, torch::Tensor w_post, torch::Tensor h, tor
 
 // the ffn_inq-off path's quantization (layer.cc ffn.gu): x bf16 [M][6656] → q / qs by gemm_act_quant_nv4 with gs / rgs
 // and os_div = div
+// P4739: the boundary handing x on as the next FITQ linears' A8 operand — sin fp16 ±1 [6656] (the members' σ_in), q U8
+// [M][row bytes ≥ 6656 + 212] ([a | s | S] a row, FitqOp8's packing); ab_v empty: no edit
+void post_add_norm_a8(torch::Tensor a, torch::Tensor w_post, torch::Tensor h, torch::Tensor w_next, torch::Tensor sin,
+                      torch::Tensor q, bool dec, torch::Tensor ab_v, double ab_s) {
+  TORCH_CHECK(q.dtype() == torch::kUInt8 && q.size(0) == h.size(0) && sin.dtype() == torch::kFloat16 &&
+              sin.numel() == E::kGlueH);
+  E::post_add_norm_a8(B(a), L(a), F(w_post), B(h), L(h), F(w_next), nullptr, 0, sin.data_ptr(), q.data_ptr<uint8_t>(),
+                      L(q), int(h.size(0)), dec, st(), F(ab_v), float(ab_s));
+}
+
 void act_quant_nv4(torch::Tensor x, double gs, double rgs, bool div, torch::Tensor q, torch::Tensor qs) {
   TORCH_CHECK(q.dtype() == torch::kUInt8 && qs.dtype() == torch::kUInt8 && x.size(1) == E::kGlueH &&
               q.size(1) == E::kGlueH / 2 && qs.size(1) == E::kGlueH / 16 && q.size(0) == x.size(0));
@@ -101,6 +111,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("post_add_norm", &post_add_norm);
   m.def("post_add_norm_ab", &post_add_norm_ab);
   m.def("post_add_norm_q", &post_add_norm_q);
+  m.def("post_add_norm_a8", &post_add_norm_a8);
   m.def("act_quant_nv4", &act_quant_nv4);
   m.def("rms_norm", &rms_norm);
   m.def("logit_softcap", &logit_softcap);

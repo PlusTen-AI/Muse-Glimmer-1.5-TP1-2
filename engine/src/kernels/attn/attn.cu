@@ -7,7 +7,9 @@
 // launches, P2900 / P2902 / P2910) and Inkling's (kv_dtype as a run-time form, the gate in the policy's out step and
 // fold, the fold's PRE form). P2928 sets the library's decode item order (core.cuh pv 64), P2929 runs
 // the 8-warp G-layer decode-kind core as the library's decode turns kernel (kernels/gqa/dec_turns.cuh) — glim-u2 12-19.
-// P4738 runs the G layers' prefill-kind core as kernels/attn/pf_g2.cuh (the turns kernel, one 64-step stream a turn).
+// P4738 runs the G layers' prefill-kind core as kernels/attn/pf_g2.cuh (the turns kernel, one 64-step stream a turn),
+// P4790 the S layers' too; P4791 / P4792 are pf_g2.cuh's X forms (the gate rows / out step, q's prep in the core) —
+// mg15-attnpf 12-28.
 // P2931 gives the G layers' decode-kind chunks at kvh 1 (TP2's rank) the library's halves (core.cuh kDecSplit: each
 // chunk two halves merged — the policy GlimGqa<1, true>), a 1-sequence step of ≤ 8 rows on the decode turns kernel's
 // cluster form (dec_turns.cuh CL 2: a chunk's halves on a cluster's two CTAs) — glspeed4 12-23.
@@ -55,6 +57,8 @@ __device__ __forceinline__ uint8_t* kv_row(const AttnKv& kv, bool local, int slo
   return const_cast<uint8_t*>(kv.pages.at(slot, pos));
 }
 __device__ __forceinline__ float sigm(float x) { return __fdiv_rn(1.f, __fadd_rn(1.f, expf(-x))); }
+// sigm's value by the correctly rounded reciprocal (IEEE RN of 1 ⊘ y is one value: __frcp_rn(y) == __fdiv_rn(1, y))
+__device__ __forceinline__ float sigm_r(float x) { return __frcp_rn(__fadd_rn(1.f, expf(-x))); }
 
 // ---- the step's rotary table: one thread a (row, frequency) ----------------------------------------------------------
 template <bool PDL>
@@ -107,7 +111,7 @@ __device__ __forceinline__ void norm_rope(float x[4], const float2* csr, int lan
 
 template <int KVH, bool PDL>
 __global__ void __launch_bounds__(256) prep_k(AttnRows R, AttnIn in, AttnKv kv, const float2* cs, bf16* qo, long ldqo,
-                                              uint8_t* kvw, int full, int dest) {
+                                              uint8_t* kvw, int full, int dest, int doq) {
   constexpr int QPW = 2 * KVH, KVC = KVH * kHd;
   if constexpr (PDL) p380::enter();
   const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -155,6 +159,7 @@ __global__ void __launch_bounds__(256) prep_k(AttnRows R, AttnIn in, AttnKv kv, 
       *reinterpret_cast<uint2*>(row + (KVC + h * kHd + 4 * lane) * 2) = *reinterpret_cast<const uint2*>(src);
     }
   }
+  if (!doq) return;  // P4792: the prompt core normalizes q itself (pf_g2.cuh, Pol::q_norm)
 #pragma unroll
   for (int hh = 0; hh < QPW; ++hh) {
     const int c = (QPW * warp + hh) * kHd + 4 * lane;
@@ -184,6 +189,7 @@ __global__ void __launch_bounds__(256) ring_store_k(AttnRows R, AttnKv kv, const
 // ---- core: the GQA library's skeleton (kernels/gqa/core.cuh) with Glimmer's policy ----------------------------------
 struct CoreArgs {
   AttnRows R;
+  const float2* cs;  // P4792: the step's rotary table (S layers; null on G layers)
   const bf16* q;
   const bf16* g;
   long ldq, ldg, ldy;
@@ -235,6 +241,86 @@ struct GlimGqa {
       *reinterpret_cast<uint32_t*>(yp + d) = pack_bf16x2(y0, y1);
     }
   }
+  // P4791 (pf_g2.cuh X & 1): pf_out for both halves of a lane's rows with the 32 gate words loaded first — the same
+  // arithmetic on the same words
+  static __device__ __forceinline__ void pf_out2(const Args& A, float O[16][4], const float l[2], bool vA, bool vB,
+                                                 int srowA, int srowB, int qhA, int qhB, int t4) {
+    const bf16* gA = A.g + srowA * A.ldg + qhA * kHd;
+    const bf16* gB = A.g + srowB * A.ldg + qhB * kHd;
+    uint32_t gv[2][16];
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+      const int d = 8 * dt + 2 * t4;
+      gv[0][dt] = vA ? *reinterpret_cast<const uint32_t*>(gA + d) : 0u;
+      gv[1][dt] = vB ? *reinterpret_cast<const uint32_t*>(gB + d) : 0u;
+    }
+#pragma unroll
+    for (int hr = 0; hr < 2; ++hr) {
+      if (!(hr ? vB : vA)) continue;
+      bf16* yp = A.y + (hr ? srowB : srowA) * A.ldy + (hr ? qhB : qhA) * kHd;
+#pragma unroll
+      for (int dt = 0; dt < 16; ++dt) {
+        const int d = 8 * dt + 2 * t4;
+        const float y0 = __fmul_rn(bf16r(__fdiv_rn(O[dt][2 * hr], l[hr])), bf16r(sigm_r(gk::bf16_lo(gv[hr][dt]))));
+        const float y1 = __fmul_rn(bf16r(__fdiv_rn(O[dt][2 * hr + 1], l[hr])), bf16r(sigm_r(gk::bf16_hi(gv[hr][dt]))));
+        *reinterpret_cast<uint32_t*>(yp + d) = pack_bf16x2(y0, y1);
+      }
+    }
+  }
+  // P4792 (pf_g2.cuh X & 2): 16 q rows of step row srow (a lane 4 values of each, prep_k's layout) through prep_k's
+  // norm_rope arithmetic, the 16 rows' steps interleaved: each row's Σx² (4 fmaf from 0, then the xor tree 16 … 1 —
+  // gk::warp_sum's order), r, the bf16 roundings, × 3.87, the RoPE rotation (local layers: the row's (cos, sin) loaded
+  // once: q_cs) — every value as norm_rope makes it
+  static __device__ __forceinline__ void q_cs(const Args& A, int srow, int lane, float c[4], float sn[4]) {
+    if (!A.cs) return;
+    const float2* csr = A.cs + (long)srow * kAttnFreqs;
+    const int f0 = 4 * (lane & 15);
+    const float4 c01 = *reinterpret_cast<const float4*>(csr + f0);
+    const float4 c23 = *reinterpret_cast<const float4*>(csr + f0 + 2);
+    c[0] = c01.x, c[1] = c01.z, c[2] = c23.x, c[3] = c23.z, sn[0] = c01.y, sn[1] = c01.w, sn[2] = c23.y, sn[3] = c23.w;
+  }
+  static __device__ __forceinline__ void q_norm16(const Args& A, float (&x)[16][4], const float c[4], const float sn[4],
+                                                  int lane) {
+    float ss[16];
+#pragma unroll
+    for (int hh = 0; hh < 16; ++hh) {
+      float v = 0.f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) v = fmaf(x[hh][i], x[hh][i], v);
+      ss[hh] = v;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+      for (int hh = 0; hh < 16; ++hh) ss[hh] += __shfl_xor_sync(0xffffffffu, ss[hh], o);
+    }
+#pragma unroll
+    for (int hh = 0; hh < 16; ++hh) {
+      const float r = __frsqrt_rn(__fadd_rn(__fmul_rn(ss[hh], 1.f / kHd), kAttnEps));
+#pragma unroll
+      for (int i = 0; i < 4; ++i) x[hh][i] = bf16r(__fmul_rn(x[hh][i], r));
+#pragma unroll
+      for (int i = 0; i < 4; ++i) x[hh][i] = bf16r(__fmul_rn(x[hh][i], kAttnQScale));
+    }
+    if (A.cs) {
+      const bool hi = lane >= 16;
+#pragma unroll
+      for (int hh = 0; hh < 16; ++hh) {
+        float p[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) p[i] = __shfl_xor_sync(0xffffffffu, x[hh][i], 16);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          x[hh][i] = hi ? __fadd_rn(__fmul_rn(x[hh][i], c[i]), __fmul_rn(p[i], sn[i]))
+                        : __fsub_rn(__fmul_rn(x[hh][i], c[i]), __fmul_rn(p[i], sn[i]));
+      }
+    }
+#pragma unroll
+    for (int hh = 0; hh < 16; ++hh) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) x[hh][i] = bf16r(x[hh][i]);
+    }
+  }
   struct FoldIn {
     float gv[4];
   };
@@ -263,6 +349,24 @@ static_assert(int(kAttnKvBf16) == gqa::kFmtBf16 && int(kAttnKvFp8) == gqa::kFmtF
 template <class Pol, int KVH, int KF>
 void dec_kvh(const AttnRows& rows, CoreArgs& a, bool full, cudaStream_t s);
 
+// pf_g2.cuh's X forms by run-time bits (P4791 | P4792)
+template <class Pol, int KF, int PD>
+void g2_x(const CoreArgs& a, int x, int grid, cudaStream_t s) {
+  switch (x) {
+    case 1: return gqa::pfg2::launch<Pol, KF, PD, 1>(a, grid, s);
+    case 2: return gqa::pfg2::launch<Pol, KF, PD, 2>(a, grid, s);
+    case 3: return gqa::pfg2::launch<Pol, KF, PD, 3>(a, grid, s);
+    default: return gqa::pfg2::launch<Pol, KF, PD, 0>(a, grid, s);
+  }
+}
+
+// the prompt core runs on pf_g2.cuh for this layer kind: G with P4738, S with P4790 (both with P2911)
+bool pf_g2_on(bool full) {
+  return patch::on(patch::attn_pf_pvqk) && patch::on(full ? patch::attn_pf_g2 : patch::attn_pf_g2s);
+}
+// P4792: q's prep in the prompt core (prep_k writes no q) — prep and core take the same answer
+bool pf_qn_on(bool full) { return pf_g2_on(full) && patch::on(patch::attn_pf_qn); }
+
 template <int KVH, int KF>
 void core_kvh(const AttnRows& rows, CoreArgs& a, bool full, AttnKind kind, cudaStream_t s) {
   using Pol = GlimGqa<KVH>;
@@ -271,10 +375,14 @@ void core_kvh(const AttnRows& rows, CoreArgs& a, bool full, AttnKind kind, cudaS
     const int grid = ((kAttnGqa * M + 127) / 128 + B) * KVH;
     a.pv |= patch::on(patch::attn_pf_lean) ? 16 : 0;  // P2912 (in P2911's kernel)
     // P4738 attn_pf_g2 (G layers): the turns kernel with each turn one stream of 64 steps, fragments PD steps ahead —
-    // PD 3 at kvh 1, 1 at kvh 2 (test_attn --pf-g2, B 12-23: the faster of 1 / 2 / 3 at each world)
-    if (full && patch::on(patch::attn_pf_pvqk) && patch::on(patch::attn_pf_g2))
-      gqa::pfg2::launch<Pol, KF, KVH == 1 ? 3 : 1>(a, grid, s);
-    else if (patch::on(patch::attn_pf_pvqk)) gqa::pft::launch_turns<Pol, KF>(a, grid, s);  // P2911
+    // PD 3 at kvh 1, 1 at kvh 2 (test_attn --pf-g2, B 12-23: the faster of 1 / 2 / 3 at each world); P4790 attn_pf_g2s
+    // (S layers, bf16 rows): PD 1 (B 12-28 probe, kvh 1 8192 @0: turns 2.025, PD 1 / 2 / 3 1.944 / 1.956 / 1.967 ms)
+    const int x = (patch::on(patch::attn_pf_gate) ? 1 : 0) | (pf_qn_on(full) ? 2 : 0);
+    if (full && pf_g2_on(true)) {
+      g2_x<Pol, KF, KVH == 1 ? 3 : 1>(a, x, grid, s);
+    } else if (!full && pf_g2_on(false)) {
+      if constexpr (KF == gqa::kFmtBf16) g2_x<Pol, KF, 1>(a, x, grid, s);
+    } else if (patch::on(patch::attn_pf_pvqk)) gqa::pft::launch_turns<Pol, KF>(a, grid, s);  // P2911
     else gqa::launch_core<Pol, 8, 64, KF, true, false>(a, grid, s);
     return;
   }
@@ -381,10 +489,11 @@ void attn_prep(const AttnRows& rows, const AttnIn& in, const AttnW& w, const Att
   if (dest && !kvw) qlog::fail("attn", "prefill-kind S prep needs kvw");
   if (!w.full && !cs) qlog::fail("attn", "S prep needs the step's rotary table");
   const bool pdl = kind == kAttnDec && p380::on(rows.M);
+  const int doq = kind == kAttnPrefill && pf_qn_on(w.full) ? 0 : 1;  // P4792: the prompt core preps q
   auto go = [&](auto kc) {
     constexpr int K = decltype(kc)::value;
-    if (pdl) p380::launch(prep_k<K, true>, dim3(rows.M), dim3(256), 0, s, rows, in, kv, cs, qo, ldqo, kvw, int(w.full), dest);
-    else prep_k<K, false><<<rows.M, 256, 0, s>>>(rows, in, kv, cs, qo, ldqo, kvw, int(w.full), dest);
+    if (pdl) p380::launch(prep_k<K, true>, dim3(rows.M), dim3(256), 0, s, rows, in, kv, cs, qo, ldqo, kvw, int(w.full), dest, doq);
+    else prep_k<K, false><<<rows.M, 256, 0, s>>>(rows, in, kv, cs, qo, ldqo, kvw, int(w.full), dest, doq);
   };
   w.kvh == 1 ? go(std::integral_constant<int, 1>{}) : go(std::integral_constant<int, 2>{});
   CUDA_CHECK(cudaGetLastError());
@@ -410,12 +519,14 @@ size_t attn_ws_bytes(int M, int kvh) {
 }
 
 void attn_core(const AttnRows& rows, const bf16* q, long ldq, const bf16* g, long ldg, const AttnW& w, const AttnKv& kv,
-               const uint8_t* kvw, void* ws, bf16* y, long ldy, AttnKind kind, cudaStream_t s) {
+               const uint8_t* kvw, void* ws, bf16* y, long ldy, AttnKind kind, cudaStream_t s, const float2* cs) {
   const int M = rows.M;
   if (M <= 0) return;
   check_kv(w.kvh, kv.fmt, w.full);
+  if (kind == kAttnPrefill && !w.full && pf_qn_on(false) && !cs)
+    qlog::fail("attn", "prefill-kind S core with P4792 needs the step's rotary table");
   CoreArgs a;
-  a.R = rows, a.q = q, a.g = g, a.ldq = ldq, a.ldg = ldg, a.ldy = ldy;
+  a.R = rows, a.cs = w.full ? nullptr : cs, a.q = q, a.g = g, a.ldq = ldq, a.ldg = ldg, a.ldy = ldy;
   a.kv = kv, a.kvw = kind == kAttnPrefill && !w.full ? kvw : nullptr, a.local = !w.full, a.y = y;
   a.po = static_cast<float*>(ws);
   a.pml = a.po ? a.po + size_t(kAttnMaxCh) * M * attn_qheads(w.kvh) * kAttnHd : nullptr;

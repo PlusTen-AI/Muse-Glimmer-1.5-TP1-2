@@ -129,6 +129,12 @@ void shuffle(const bf16* n, const int* src, int L, bool pool, bf16* u, cudaStrea
 // x [M][6656] → y [M][6656]
 void rms(const bf16* x, bf16* y, int M, cudaStream_t s);
 
+// The FITQ form's tower (a pack whose vision linears are FITQ records: model/vision.h): after a FITQ linear's bf16 output
+// y [M][ldy] (n columns), in place — b (fp32 of the bf16 bias [n], null: none): y = bf16(y + b) (the quantized linear's
+// bias add, as the NVFP4 form's MXFP8 projections: bf16(bf16(v) + e)); gelu: y = bf16(GELU(y)) (the erf GELU above, of
+// the bf16 value)
+void bias_act(bf16* y, int ldy, const float* b, int M, int n, bool gelu, cudaStream_t s);
+
 // ---- the engine hook (the prompt rows whose input embedding is given) ----------------------------------------------
 // e [M][H] bf16: e[rows[i]] = zero ? 0 : src[i] for i < n (rows device int [n], src [n][H]). H a multiple of 8.
 void put_rows(bf16* e, int H, const int* rows, int n, const bf16* src, bool zero, cudaStream_t s);

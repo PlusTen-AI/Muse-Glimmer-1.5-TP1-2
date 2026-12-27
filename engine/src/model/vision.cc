@@ -9,6 +9,8 @@
 #include <stdexcept>
 
 #include "core/log.h"
+#include "kernels/exl3/exl3_dense.h"  // (kExl3Prefill: the FITQ library's prompt-chunk kind)
+#include "model/load.h"               // (FitqLoader)
 #include "model/patches.h"
 
 namespace PLUS_NS {
@@ -91,6 +93,69 @@ const bf16* Vision::vec(const Weights& W, const std::string& name, size_t elems)
   return static_cast<const bf16*>(wdev(b.data(), b.size()));
 }
 
+const float* Vision::vec32(const Weights& W, const std::string& name, size_t elems) {
+  if (!W.has(name) || W.info(name).dtype != "BF16") qlog::fail("vision", "%s: missing or not bf16", name.c_str());
+  const auto b = W.slice(name);
+  if (b.size() != elems * 2) qlog::fail("vision", "%s: %zu bytes, expected %zu", name.c_str(), b.size(), elems * 2);
+  std::vector<float> v(elems);
+  for (size_t i = 0; i < elems; i++) {
+    uint16_t u;
+    std::memcpy(&u, b.data() + 2 * i, 2);
+    const uint32_t x = uint32_t(u) << 16;
+    std::memcpy(&v[i], &x, 4);
+  }
+  return static_cast<const float*>(wdev(v.data(), elems * 4));
+}
+
+const bf16* Vision::pos_table_fitq(const Weights& W, const std::string& key) {
+  using namespace vis;
+  const int in = kDim, out = kPosSide * kPosSide;
+  std::vector<void*> tmp;  // (the record's device parts: only for the decode below, freed here)
+  FitqLoader fl{W, tmp};
+  const FitqLin p = fl.lin(key, in, out);
+  if (p.rot_out != 1) qlog::fail("vision", "%s: rot_out %d (1 expected for the table)", key.c_str(), p.rot_out);
+  std::vector<half> q(size_t(in) * out);  // q − c [in][out] (row k, column n): the kernels' decode, exact in fp16
+  {
+    half* d = nullptr;
+    CUDA_CHECK(cudaMalloc(&d, q.size() * 2));
+    fitq_reconstruct(p, d, s_);
+    CUDA_CHECK(cudaStreamSynchronize(s_));
+    CUDA_CHECK(cudaMemcpy(q.data(), d, q.size() * 2, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaFree(d));
+  }
+  std::vector<float> sr(out);
+  {
+    const auto b = W.slice(key + ".s_row");
+    std::memcpy(sr.data(), b.data(), size_t(out) * 4);
+  }
+  std::vector<half> sg(in);
+  {
+    const auto b = W.slice(key + ".sign_in");
+    fitq_signs(reinterpret_cast<const uint32_t*>(b.data()), 0, in, sg.data());
+  }
+  for (void* d : tmp) cudaFree(d);
+  double hn[128][128];  // H128 / √128 (Sylvester, fp64: hadamard_matrix)
+  const double r = 1.0 / std::sqrt(128.0);
+  for (int j = 0; j < 128; j++)
+    for (int k = 0; k < 128; k++) hn[j][k] = (__builtin_popcount(unsigned(j & k)) & 1) ? -r : r;
+  std::vector<uint16_t> tab(size_t(out) * in);
+  std::vector<float> wt(in);
+  for (int n = 0; n < out; n++) {
+    for (int k = 0; k < in; k++)  // W~ = ((q − c) · unit) · s_row, fp32 one operation at a time
+      wt[k] = f_mul(f_mul(__half2float(q[size_t(k) * out + n]), p.unit), sr[n]);
+    for (int k = 0; k < in; k++) {
+      const int b0 = k / 128 * 128;
+      double acc = 0.0;
+      for (int j = 0; j < 128; j++) acc += double(wt[b0 + j]) * hn[j][k - b0];
+      const float w = float(acc * double(__half2float(sg[k])));  // (σ ±1: exact)
+      uint32_t u;
+      std::memcpy(&u, &w, 4);
+      tab[size_t(n) * in + k] = uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);  // bf16, ties to even
+    }
+  }
+  return static_cast<const bf16*>(wdev(tab.data(), tab.size() * 2));
+}
+
 // a bf16 [n][k] weight (no bias), K zero-padded to k_pad
 vis::VLin Vision::bf16_lin(const Weights& W, const std::string& name, int n, int k, int k_pad) {
   if (!W.has(name)) qlog::fail("vision", "%s: not in the tensor table", name.c_str());
@@ -103,6 +168,45 @@ vis::VLin Vision::bf16_lin(const Weights& W, const std::string& name, int n, int
   std::vector<uint8_t> pk(vis::vlin_wbytes(vis::kWBf16, n, k_pad));
   vis::vlin_pack_bf16(n, k_pad, k, reinterpret_cast<const uint16_t*>(b.data()), pk.data());
   const std::vector<float> al(n, 1.f), bi(n, 0.f);
+  Lw.w = static_cast<uint8_t*>(wdev(pk.data(), pk.size()));
+  Lw.alpha = static_cast<float*>(wdev(al.data(), size_t(n) * 4));
+  Lw.bias = static_cast<float*>(wdev(bi.data(), size_t(n) * 4));
+  return Lw;
+}
+
+// the FITQ form: bf16 [n_each][k] weights of each pre, concatenated along n, with their bf16 biases (α 1, bias fp32 of
+// the bf16 value: the GEMM's y = bf16(acc + b))
+vis::VLin Vision::bf16_lin_b(const Weights& W, const std::vector<std::string>& pre, int n_each, int k) {
+  const int n = n_each * int(pre.size());
+  std::vector<uint16_t> w;
+  std::vector<float> bi;
+  for (const auto& p : pre) {
+    std::vector<int64_t> sh;
+    const std::string wn = p + ".weight", bn = p + ".bias";
+    if (!W.has(wn) || !W.has(bn)) qlog::fail("vision", "%s: weight / bias not in the tensor table", p.c_str());
+    const auto b = W.slice(wn, &sh);
+    if (W.info(wn).dtype != "BF16" || sh != std::vector<int64_t>{n_each, k})
+      qlog::fail("vision", "%s: shape / dtype (bf16 [%d, %d] expected, whole on this rank)", wn.c_str(), n_each, k);
+    const size_t o = w.size();
+    w.resize(o + size_t(n_each) * k);
+    std::memcpy(w.data() + o, b.data(), b.size());
+    const auto bb = W.slice(bn);
+    if (W.info(bn).dtype != "BF16" || bb.size() != size_t(n_each) * 2)
+      qlog::fail("vision", "%s: bias dtype / size (bf16 [%d] expected)", bn.c_str(), n_each);
+    for (int f = 0; f < n_each; f++) {
+      uint16_t u;
+      std::memcpy(&u, bb.data() + 2 * size_t(f), 2);
+      const uint32_t x = uint32_t(u) << 16;
+      float v;
+      std::memcpy(&v, &x, 4);
+      bi.push_back(v);
+    }
+  }
+  vis::VLin Lw;
+  Lw.fmt = vis::kWBf16, Lw.n = n, Lw.k = k;
+  std::vector<uint8_t> pk(vis::vlin_wbytes(vis::kWBf16, n, k));
+  vis::vlin_pack_bf16(n, k, k, w.data(), pk.data());
+  const std::vector<float> al(n, 1.f);
   Lw.w = static_cast<uint8_t*>(wdev(pk.data(), pk.size()));
   Lw.alpha = static_cast<float*>(wdev(al.data(), size_t(n) * 4));
   Lw.bias = static_cast<float*>(wdev(bi.data(), size_t(n) * 4));
@@ -148,15 +252,48 @@ Vision::Vision(const Init& in) : s_(in.s), stage_rows_(in.stage_rows) {
   if (!present(W)) qlog::fail("vision", "the tensor table does not place model.vision_tower.* on this rank");
   if (stage_rows_ <= 0) qlog::fail("vision", "init: stage rows %d", stage_rows_);
   patch_ = bf16_lin(W, V + "patch_embedder.patch_embedding.weight", kDim, kPatchFeat, kPatchLd);
-  pos_tab_ = vec(W, V + "patch_embedder.position_embedding_table.weight", size_t(kPosSide) * kPosSide * kDim);
+  if (W.has(V + "patch_embedder.position_embedding_table.streams"))  // (a FITQ tower: the table a FITQ record)
+    pos_tab_ = pos_table_fitq(W, V + "patch_embedder.position_embedding_table");
+  else
+    pos_tab_ = vec(W, V + "patch_embedder.position_embedding_table.weight", size_t(kPosSide) * kPosSide * kDim);
   pre_w_ = vec(W, V + "ln_pre.weight", kDim), pre_b_ = vec(W, V + "ln_pre.bias", kDim);
   post_w_ = vec(W, V + "ln_post.weight", kDim), post_b_ = vec(W, V + "ln_post.bias", kDim);
   B_.resize(kDepth);
+  bf_ = W.has(L + "0.attn.q_proj.weight") && W.info(L + "0.attn.q_proj.weight").dtype == "BF16";  // (the FITQ form)
+  fq_ = W.has(L + "0.attn.q_proj.streams");  // (a FITQ tower)
+  FitqLoader fl{W, allocs_};
+  size_t fws = 0;
   for (int i = 0; i < kDepth; i++) {
     const std::string p = L + std::to_string(i) + ".";
     Block& b = B_[i];
     b.n1w = vec(W, p + "norm1.weight", kDim), b.n1b = vec(W, p + "norm1.bias", kDim);
     b.n2w = vec(W, p + "norm2.weight", kDim), b.n2b = vec(W, p + "norm2.bias", kDim);
+    if (fq_) {  // a FITQ tower (vision.h): the linears' records, the biases as stored
+      const char* nm[6] = {"attn.q_proj", "attn.k_proj", "attn.v_proj", "attn.proj", "mlp.fc1", "mlp.fc2"};
+      const int io[6][2] = {{kDim, kDim}, {kDim, kDim}, {kDim, kDim}, {kDim, kDim}, {kDim, kInter}, {kInter, kDim}};
+      for (int j = 0; j < 6; j++) {
+        b.fq[j] = fl.lin(p + nm[j], io[j][0], io[j][1]);
+        fws = std::max(fws, fitq_ws_bytes(b.fq[j], j >= 4 ? kMlpRows : kMaxPatches));
+      }
+      std::vector<float> bq;
+      for (int j = 0; j < 3; j++) {
+        const float* d = vec32(W, p + nm[j] + ".bias", kDim);
+        bq.resize(size_t(kDim) * (j + 1));
+        CUDA_CHECK(cudaMemcpy(bq.data() + size_t(kDim) * j, d, size_t(kDim) * 4, cudaMemcpyDeviceToHost));
+      }
+      b.bq32 = static_cast<const float*>(wdev(bq.data(), bq.size() * 4));
+      b.bp32 = vec32(W, p + "attn.proj.bias", kDim);
+      b.b1_32 = vec32(W, p + "mlp.fc1.bias", kInter);
+      b.b2_32 = vec32(W, p + "mlp.fc2.bias", kDim);
+      continue;
+    }
+    if (bf_) {  // the FITQ form: the BF16 original's tower as stored (vision.h)
+      b.qkv16 = bf16_lin_b(W, {p + "attn.q_proj", p + "attn.k_proj", p + "attn.v_proj"}, kDim, kDim);
+      b.proj16 = bf16_lin_b(W, {p + "attn.proj"}, kDim, kDim);
+      b.fc1 = bf16_lin_b(W, {p + "mlp.fc1"}, kInter, kDim);
+      b.fc216 = bf16_lin_b(W, {p + "mlp.fc2"}, kDim, kInter);
+      continue;
+    }
     b.qkv = gemm_upload(W, {p + "attn.q_proj.weight", p + "attn.k_proj.weight", p + "attn.v_proj.weight"});
     b.proj = gemm_upload(W, {p + "attn.proj.weight"});
     b.fc2 = gemm_upload(W, {p + "mlp.fc2.weight"});
@@ -183,9 +320,18 @@ Vision::Vision(const Init& in) : s_(in.s), stage_rows_(in.stage_rows) {
   }
   if (W.has(L + std::to_string(kDepth) + ".norm1.weight"))
     qlog::fail("vision", "more than %d tower layers in the table", kDepth);
-  a1_ = bf16_lin(W, "model.vision_adapter.fc1.weight", kProj, kShuf, kShuf);
-  a2_ = bf16_lin(W, "model.vision_adapter.fc2.weight", kProj, kProj, kProj);
-  prj_ = bf16_lin(W, "model.vision_projection.weight", kOut, kProj, kProj);
+  if (fq_) {  // (a FITQ tower: the adapter and the projection FITQ too; their calls' workspace)
+    fa1_ = fl.lin("model.vision_adapter.fc1", kShuf, kProj);
+    fa2_ = fl.lin("model.vision_adapter.fc2", kProj, kProj);
+    fprj_ = fl.lin("model.vision_projection", kProj, kOut);
+    for (const FitqLin* f : {&fa1_, &fa2_, &fprj_}) fws = std::max(fws, fitq_ws_bytes(*f, kMaxOut));
+    wbytes_ += fl.bytes;
+    fws_ = own(std::max<size_t>(fws, 256));
+  } else {
+    a1_ = bf16_lin(W, "model.vision_adapter.fc1.weight", kProj, kShuf, kShuf);
+    a2_ = bf16_lin(W, "model.vision_adapter.fc2.weight", kProj, kProj, kProj);
+    prj_ = bf16_lin(W, "model.vision_projection.weight", kOut, kProj, kProj);
+  }
 
   // the call's buffers: donors first (largest first, first fit), the rest of its own. Aliases: the processor rows
   // [P][1176] in Q3, the packed patch rows [P][1216] and the attention output in N; the shuffle [L][6144] at Q3's start
@@ -334,10 +480,12 @@ void Vision::encode(const std::vector<VisItem>& items) {
   // P2936 vis_ln_q8 (norm1 written as the qkv GEMM's MXFP8 activation) — each the same bits as the base
   // P2937 vis_fc1_w4 (fc1 in kernels/linear P004's schedule), P2938 vis_rope_v (rope 8 pairs a thread), P2939 vit_turns
   // (the attention's two 4-warp halves taking turns: q_rows 128)
-  const bool q128 = patch::on(patch::vit_q128), fc1q = patch::on(patch::vis_fc1_q8),
-             lnq = patch::on(patch::vis_ln_q8), w4 = patch::on(patch::vis_fc1_w4),
+  // (the FITQ form's bf16 tower: no MXFP8 operands, no NVFP4 weights — P2935 / P2936 / P2937 / P2940 do not apply)
+  const bool mxf = !bf_ && !fq_;  // (the checkpoint's MXFP8 / NVFP4 tower)
+  const bool q128 = patch::on(patch::vit_q128), fc1q = mxf && patch::on(patch::vis_fc1_q8),
+             lnq = mxf && patch::on(patch::vis_ln_q8), w4 = mxf && patch::on(patch::vis_fc1_w4),
              ropev = patch::on(patch::vis_rope_v), turns = patch::on(patch::vit_turns),
-             q8out = turns && patch::on(patch::vit_q8out);  // P2940 (with P2939): the attention writes proj's MXFP8
+             q8out = mxf && turns && patch::on(patch::vit_q8out);  // P2940 (with P2939): the attention writes proj's MXFP8
   const int qrows = q128 || turns ? 128 : vit::kQTile;
   out_n_ = 0;
   off_.clear();
@@ -485,10 +633,20 @@ void Vision::encode(const std::vector<VisItem>& items) {
     } else {
       add_ln(R_, i ? A_ : nullptr, b.n1w, b.n1b, N_, Pi, s_);
       mark("ln1");
-      mxq(N_, kDim, Pi, kDim, ws_att_, "qkv.q");
+      if (mxf) mxq(N_, kDim, Pi, kDim, ws_att_, "qkv.q");
     }
     if (taps_on_ && i) tap("block" + std::to_string(i - 1), R_, P, kDim);
-    mx(b.qkv, Pi, Q3_, b.qkv_b, ws_att_, "qkv");
+    if (fq_) {  // (a FITQ tower: q, k, v into q ‖ k ‖ v's columns, then the bias)
+      for (int j = 0; j < 3; j++)
+        fitq_linear(b.fq[j], kExl3Prefill, N_, Pi, kDim, Q3_ + kDim * j, s_, fws_, kQkv);
+      bias_act(Q3_, kQkv, b.bq32, Pi, kQkv, false, s_);
+      mark("qkv");
+    } else if (bf_) {  // (the FITQ form: q ‖ k ‖ v bf16 with its bias, one rounding)
+      gemm(b.qkv16, N_, kDim, Pi, Q3_, kQkv, kVBf16, s_);
+      mark("qkv");
+    } else {
+      mx(b.qkv, Pi, Q3_, b.qkv_b, ws_att_, "qkv");
+    }
     rope(Q3_, Pi, pos_, cos_, sin_, s_, ropev);
     mark("rope");
     if (full_layer(i)) {
@@ -498,21 +656,44 @@ void Vision::encode(const std::vector<VisItem>& items) {
       vit::attn(sh, Q3_, N_, tiles_win_, ntw, s_);
       mark("attn.win");
     }
-    if (!q8out) mxq(N_, kDim, Pi, kDim, ws_att_, "proj.q");
-    mx(b.proj, Pi, A_, b.proj_b, ws_att_, "proj");
+    if (fq_) {
+      fitq_linear(b.fq[3], kExl3Prefill, N_, Pi, kDim, A_, s_, fws_, kDim);
+      bias_act(A_, kDim, b.bp32, Pi, kDim, false, s_);
+      mark("proj");
+    } else if (bf_) {
+      gemm(b.proj16, N_, kDim, Pi, A_, kDim, kVBf16, s_);
+      mark("proj");
+    } else {
+      if (!q8out) mxq(N_, kDim, Pi, kDim, ws_att_, "proj.q");
+      mx(b.proj, Pi, A_, b.proj_b, ws_att_, "proj");
+    }
     add_ln(R_, A_, b.n2w, b.n2b, N_, Pi, s_);
     mark("ln2");
     for (int r0 = 0; r0 < Pi; r0 += kMlpRows) {  // the MLP in passes (the fc1 buffer)
       const int m = std::min(kMlpRows, Pi - r0);
+      if (fq_) {  // (a FITQ tower: fc1 + bias + GELU, fc2 + bias)
+        fitq_linear(b.fq[4], kExl3Prefill, N_ + size_t(r0) * kDim, m, kDim, H_, s_, fws_, kInter);
+        bias_act(H_, kInter, b.b1_32, m, kInter, true, s_);
+        mark("fc1");
+        fitq_linear(b.fq[5], kExl3Prefill, H_, m, kInter, A_ + size_t(r0) * kDim, s_, fws_, kDim);
+        bias_act(A_ + size_t(r0) * kDim, kDim, b.b2_32, m, kDim, false, s_);
+        mark("fc2");
+        continue;
+      }
       if (fc1q) {
         gemm_q8(b.fc1, N_ + size_t(r0) * kDim, kDim, m, ws_fc2_.q, kInter, static_cast<uint8_t*>(ws_fc2_.qs), s_, w4);
         mark("fc1");
       } else {
         gemm(b.fc1, N_ + size_t(r0) * kDim, kDim, m, H_, kInter, kVGelu, s_, w4);
         mark("fc1");
-        mxq(H_, kInter, m, kInter, ws_fc2_, "fc2.q");
+        if (mxf) mxq(H_, kInter, m, kInter, ws_fc2_, "fc2.q");
       }
-      mx(b.fc2, m, A_ + size_t(r0) * kDim, b.fc2_b, ws_fc2_, "fc2");
+      if (bf_) {  // (the FITQ form: fc2 bf16 with its bias)
+        gemm(b.fc216, H_, kInter, m, A_ + size_t(r0) * kDim, kDim, kVBf16, s_);
+        mark("fc2");
+      } else {
+        mx(b.fc2, m, A_ + size_t(r0) * kDim, b.fc2_b, ws_fc2_, "fc2");
+      }
     }
   }
   add_ln(R_, A_, post_w_, post_b_, N_, Pi, s_);  // r += the last MLP, then ln_post
@@ -526,12 +707,22 @@ void Vision::encode(const std::vector<VisItem>& items) {
   }
   mark("shuffle");
   tap("shuffled", Q3_, Lr, kShuf);
-  gemm(a1_, Q3_, kShuf, Lr, A_, kProj, kVGelu, s_);
-  gemm(a2_, A_, kProj, Lr, R_, kProj, kVGelu, s_);
-  mark("adapter");
-  tap("adapter", R_, Lr, kProj);
   bf16* pj = Q3_ + size_t(kMaxPatches) * kDim;
-  gemm(prj_, R_, kProj, Lr, pj, kOut, kVBf16, s_);
+  if (fq_) {  // (a FITQ tower: the adapter's fc1 / fc2 then GELU, the projection)
+    fitq_linear(fa1_, kExl3Prefill, Q3_, Lr, kShuf, A_, s_, fws_, kProj);
+    bias_act(A_, kProj, nullptr, Lr, kProj, true, s_);
+    fitq_linear(fa2_, kExl3Prefill, A_, Lr, kProj, R_, s_, fws_, kProj);
+    bias_act(R_, kProj, nullptr, Lr, kProj, true, s_);
+    mark("adapter");
+    tap("adapter", R_, Lr, kProj);
+    fitq_linear(fprj_, kExl3Prefill, R_, Lr, kProj, pj, s_, fws_, kOut);
+  } else {
+    gemm(a1_, Q3_, kShuf, Lr, A_, kProj, kVGelu, s_);
+    gemm(a2_, A_, kProj, Lr, R_, kProj, kVGelu, s_);
+    mark("adapter");
+    tap("adapter", R_, Lr, kProj);
+    gemm(prj_, R_, kProj, Lr, pj, kOut, kVBf16, s_);
+  }
   mark("projection");
   tap("proj", pj, Lr, kOut);
   rms(pj, out_, Lr, s_);

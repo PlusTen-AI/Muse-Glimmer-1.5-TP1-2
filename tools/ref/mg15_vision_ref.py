@@ -197,9 +197,14 @@ def shuffle_perm(t, h, w, m):
 
 # ---------------------------------------------------------------------------------------------------------- reference
 class VisionRef:
-    def __init__(self, ck, dev=DEV, log=print):
+    def __init__(self, ck, dev=DEV, log=print, bias_once=False, fitq=None):
         t0 = time.time()
         self.ck, self.dev, self.log = ck, dev, log
+        self.bias_once = bias_once  # (the FITQ form: the pack's BF16 tower, the engine's one-rounding bias)
+        # fitq = (HxFile, FQ, a8): a pack whose tower linears are FITQ records — each through mg15_fitq_ref.FQ (the
+        # engine's library arithmetic, A8 when a8: the prompt kind under fitq_act a8_prefill / a8), bf16 out, then the
+        # bias in bf16 (the engine's tower.h bias_act)
+        self.fitq = fitq
         cfg = ck.cfg
         vc = cfg["vision_config"]
         self.vc = vc
@@ -233,6 +238,9 @@ class VisionRef:
         def lin(p, bias=True):
             """a linear in stored form, its format from the tensors present (checked against quantized_layers)"""
             d = dict(b=g(p + ".bias") if bias else None)
+            if fitq and fitq[0].tensors.get(p + ".weight", {}).get("kind") == "packed":
+                d.update(kind="fq", f=fitq[1](fitq[0], p + ".weight"))
+                return d
             if ck.has(p + ".weight_scale_inv"):
                 d.update(kind="mx", w=g(p + ".weight"), s=g(p + ".weight_scale_inv"))
                 algo = "MXFP8"
@@ -249,7 +257,11 @@ class VisionRef:
 
         pe = VT + "patch_embedder."
         self.patch_w = g(pe + "patch_embedding.weight")
-        self.pos_tab = g(pe + "position_embedding_table.weight")
+        if fitq and fitq[0].tensors.get(pe + "position_embedding_table.weight", {}).get("kind") == "packed":
+            # (the table a FITQ record: its values as FITQ's reader gives them, then the tower's bf16)
+            self.pos_tab = fitq[0].weight(pe + "position_embedding_table.weight").to(BF).to(dev)
+        else:
+            self.pos_tab = g(pe + "position_embedding_table.weight")
         self.ln_pre = (g(VT + "ln_pre.weight"), g(VT + "ln_pre.bias"))
         self.ln_post = (g(VT + "ln_post.weight"), g(VT + "ln_post.bias"))
         self.layers = []
@@ -259,8 +271,12 @@ class VisionRef:
                 n1=(g(p + "norm1.weight"), g(p + "norm1.bias")), n2=(g(p + "norm2.weight"), g(p + "norm2.bias")),
                 q=lin(p + "attn.q_proj"), k=lin(p + "attn.k_proj"), v=lin(p + "attn.v_proj"),
                 proj=lin(p + "attn.proj"), fc1=lin(p + "mlp.fc1"), fc2=lin(p + "mlp.fc2")))
-        self.a1, self.a2 = g(VA + "fc1.weight"), g(VA + "fc2.weight")
-        self.vp = g(VPROJ)
+        if fitq and fitq[0].tensors.get(VA + "fc1.weight", {}).get("kind") == "packed":
+            self.a1, self.a2, self.vp = (fitq[1](fitq[0], n + ".weight") for n in (VA + "fc1", VA + "fc2",
+                                                                                   VPROJ[:-len(".weight")]))
+        else:
+            self.a1, self.a2 = g(VA + "fc1.weight"), g(VA + "fc2.weight")
+            self.vp = g(VPROJ)
         # double (Meta muse-inference make_2d_rope: inverse frequencies, angles, cos / sin in double → fp32)
         self.inv_freq = 1.0 / (self.theta ** (torch.arange(0, self.hd // 2, 2, dtype=torch.float64) / (self.hd // 2)))
         log(f"[vision] {L} blocks, hidden {self.H}, heads {self.nh}×{self.hd}, ij {self.ij}, vcr {self.vcr}; "
@@ -341,8 +357,17 @@ class VisionRef:
             return bf(y.float() + L["b"].float()), xq        # SG fp8_utils.py: `output += bias`
         if L["kind"] == "nv":
             return self.lin_w4a16(x, L), None
+        if L["kind"] == "fq":  # (a FITQ tower linear: the library's arithmetic, bf16 out, then the bias in bf16)
+            y = bf(L["f"].mm(x, self.fitq[2]))
+            return (bf(y.float() + L["b"].float()) if L["b"] is not None else y), None
+        if self.bias_once and L["b"] is not None:  # (the FITQ form's BF16 tower: the bias in the sum, one rounding)
+            return bf(mm32(x, L["w"]) + L["b"].float()), None
         y = lin_bf16(x, L["w"])
         return (bf(y.float() + L["b"].float()) if L["b"] is not None else y), None
+
+    def dense(self, x, w):
+        """the adapter's / the projection's linear (no bias): bf16 as stored, or a FITQ record (bf16 out)"""
+        return lin_bf16(x, w) if torch.is_tensor(w) else bf(w.mm(x, self.fitq[2]))
 
     @staticmethod
     def lin_w4a16(x, L):
@@ -396,7 +421,8 @@ class VisionRef:
         if det:
             for key, val in (("ln1", n1), ("qkv_in_q", xq), ("q", q), ("k", k), ("v", v), ("attn", a), ("proj", p),
                              ("mid", mid), ("ln2", n2), ("fc1", f1), ("act", ac), ("fc2", f2)):
-                T(f"{pre}b{i}.{key}", val)
+                if val is not None:  # (qkv_in_q: an MXFP8 tower's activation only)
+                    T(f"{pre}b{i}.{key}", val)
         T(f"{pre}b{i}.out", out)
         return out
 
@@ -467,11 +493,11 @@ class VisionRef:
             ci += 1
         x = torch.cat(parts) if len(parts) > 1 else parts[0]
         T("shuffle", x)
-        a1 = gelu(lin_bf16(x, self.a1))
+        a1 = gelu(self.dense(x, self.a1))
         T("adapter1", a1)
-        a2 = gelu(lin_bf16(a1, self.a2))
+        a2 = gelu(self.dense(a1, self.a2))
         T("adapter2", a2)
-        pr = lin_bf16(a2, self.vp)
+        pr = self.dense(a2, self.vp)
         T("proj", pr)
         out = rms(pr, self.rms_eps)
         T("out", out)

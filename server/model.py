@@ -1,7 +1,9 @@
 """MODEL: the model's part of the server process (server/main.py and engine/tests read it; the rest of server/ is
 model-independent). Import has no side effects, stdlib only.
 
-Muse Glimmer 1.5 30B (NVFP4), world 1 (one GB10) | 2 (TP2). The engine's numbers below that are not the checkpoint's
+Muse Glimmer 1.5 30B, world 1 (one GB10) | 2 (TP2). Two weight forms, one engine, picked from the weights folder: a
+FITQ 2.0 pack of the BF16 original (fitq_manifest.json present — FORM; the recommended FITQ2 4.5 pack is the default
+download since 1.2.0) or Meta's NVFP4 checkpoint (./start.sh download nvfp4). The engine's numbers below that are not the checkpoint's
 are first estimates (marked): the first load measures them (engine/tests/mem_report.py, step_prof) and replaces them."""
 
 # the banner's engine name
@@ -85,6 +87,32 @@ ROUND_VERIFY_MS_W = {1: {                                                       
         (72, 98.62), (80, 99.39), (88, 101.13), (96, 102.91), (104, 105.32), (112, 107.57), (120, 109.48),
         (128, 111.55))}}
 ROUND_REST_MS_W = {1: ((1, 11.70), (4, 15.46), (8, 21.70))}
+# The FITQ form's own (world 2; 12-28, mg15-fitq-c4, A–B): the same measure (step_prof --seqs 1,4,8,16 --reps 48
+# --reps-at 1=96 at --ctx 8192, prose + code at the serving sampling, 16 slots) with P1401 + P1404 + P1406 … P1409 (A16
+# verify ≤ 128 rows by fdk; past 128 rows the prompt GEMM: B 16 at 144 rows 191 ms — the steps the rule stops before):
+# [width] prose and the rest of a round (draft + accept + commit, the mean of prose and code) — results/runs/
+# 2026-12-28-mg15-fitq-c4/measure2-w2.log. The rates stay the NVFP4 form's (the drafter's, measured against it). World 1
+# (12-28, mg15-rel, A alone, the merged 1.2.0 tree): the same measure at --seqs 1,4,8 (8 slots) — results/runs/
+# 2026-12-28-mg15-rel/measure-w1.log.
+ROUND_VERIFY_MS_FITQ_W = {1: {                                                                            # world 1
+    1: ((1, 75.25), (2, 78.28), (3, 78.84), (4, 79.38), (5, 80.13), (6, 80.70), (7, 81.26), (8, 81.82), (9, 83.19),
+        (10, 83.78), (11, 84.45), (12, 85.10), (13, 85.65), (14, 86.29), (15, 86.97), (16, 87.47)),
+    4: ((4, 80.98), (8, 83.38), (12, 86.02), (16, 88.56), (20, 111.22), (24, 112.39), (28, 113.43), (32, 114.36),
+        (36, 117.34), (40, 118.22), (44, 119.58), (48, 120.46), (52, 123.46), (56, 124.69), (60, 136.42), (64, 138.20)),
+    8: ((8, 85.88), (16, 90.84), (24, 114.56), (32, 116.83), (40, 119.66), (48, 122.38), (56, 126.64), (64, 139.99),
+        (72, 159.81), (80, 165.05), (88, 173.10), (96, 175.79), (104, 202.63), (112, 204.82), (120, 209.53),
+        (128, 211.62))},
+    2: {                                                                                                  # world 2
+    1: ((1, 40.90), (2, 40.80), (3, 40.75), (4, 40.85), (5, 40.74), (6, 40.82), (7, 40.95), (8, 40.93), (9, 41.14),
+        (10, 41.30), (11, 41.59), (12, 41.92), (13, 41.91), (14, 42.24), (15, 42.66), (16, 42.97)),
+    4: ((4, 41.25), (8, 41.80), (12, 42.91), (16, 43.66), (20, 46.52), (24, 47.62), (28, 48.99), (32, 49.89),
+        (36, 55.97), (40, 56.92), (44, 59.37), (48, 59.60), (52, 69.56), (56, 69.76), (60, 71.25), (64, 72.75)),
+    8: ((8, 43.65), (16, 45.24), (24, 49.09), (32, 51.37), (40, 57.23), (48, 60.40), (56, 71.38), (64, 73.64),
+        (72, 92.18), (80, 96.01), (88, 99.79), (96, 101.84), (104, 115.02), (112, 117.64), (120, 120.46), (128, 123.64)),
+    16: ((16, 48.14), (32, 54.05), (48, 62.73), (64, 76.41), (80, 98.11), (96, 104.13), (112, 120.11), (128, 126.14),
+         (144, 190.73), (160, 193.60), (176, 199.25), (192, 204.21), (208, 213.02), (224, 219.43), (240, 224.99),
+         (256, 230.92))}}
+ROUND_REST_MS_FITQ_W = {1: ((1, 12.96), (4, 17.01), (8, 22.80)), 2: ((1, 8.03), (4, 10.96), (8, 15.44), (16, 25.98))}
 # r_1 … r_15: r_j = a_j / a_{j−1} from the emitted-length histogram of whole chains (every draft verified: no table,
 # P684 off; B 1 and 4, prose + code at the serving sampling, 576 sequence-rounds a world, 12-23) — each world its own
 # measurement (world 1 emitted 1…16 137/115/105/67/37/29/15/16/9/7/4/7/2/1/2/23, world 2 137/138/97/69/41/42/15/9/8/3/3/
@@ -112,7 +140,8 @@ def _world(S):
 
 def draft_args(S):
     """draft_init's args (docs/iface.md §1.2; engine/tests/bind/engine.cpp): round_cost (ms by B = 1 … slots and R = 0 …
-    rmax verify rows, flattened — server/dspark_cost.py over the tables above: the world's own), rmax, rate (r_1 …
+    rmax verify rows, flattened — server/dspark_cost.py over the tables above: the world's own, the FITQ form's when
+    the weights are a FITQ pack and the world has one), rmax, rate (r_1 …
     r_15, the world's own), th (drafts 2 …). S None (tests): the run's world's serving defaults (serve.model.toml [world.<N>] tables)."""
     import dspark_cost  # (common server/, stdlib only)
     w = _world(S)
@@ -122,13 +151,18 @@ def draft_args(S):
     slots = int(S["server"]["slots"])
     rmax = dspark_cost.rmax_of(slots, DRAFTS)
     vm, rm = ROUND_VERIFY_MS_W.get(w, ROUND_VERIFY_MS), ROUND_REST_MS_W.get(w, ROUND_REST_MS)
+    if w in ROUND_VERIFY_MS_FITQ_W and weights_form(S)[0] == "fitq":  # (the FITQ form's own steps)
+        vm, rm = ROUND_VERIFY_MS_FITQ_W[w], ROUND_REST_MS_FITQ_W[w]
     return {"round_cost": dspark_cost.round_cost(slots, rmax, vm, rm), "rmax": rmax,
             "rate": list(DRAFT_RATES_W.get(w, DRAFT_RATES)), "th": list(DRAFT_TH)}
 
 
 def verify_note(S):
     """the start line's words for how a round's drafts are verified"""
-    return "verify lengths by the round-cost table (drafter rule 12-13; measured 12-23, world %d)" % _world(S)
+    w = _world(S)
+    fq = w in ROUND_VERIFY_MS_FITQ_W and weights_form(S)[0] == "fitq"
+    return "verify lengths by the round-cost table (drafter rule 12-13; measured %s, world %d)" % (
+        "12-28, the FITQ form" if fq else "12-23", w)
 
 
 KV_DTYPES = ("fp8", "nvfp4", "bf16")
@@ -277,6 +311,48 @@ def download_extra(S):
     return [(repo, rev, name, rel, oid)]
 
 
+# ---- the weight form (12-27): a FITQ 2.0 pack of the BF16 original in paths.weights (its fitq_manifest.json) or the NVFP4
+# checkpoint. tools/tensor_table.py reads the folder the same way, and the engine takes the form from the table
+# (model/load.h) — no setting, no second start script.
+FITQ_MANIFEST = "fitq_manifest.json"
+# MODEL (optional): the FITQ activation forms beside "a16" that serve.toml server.fitq_act may name (cfg.extra
+# ["fitq_act"]): "a8" — every FITQ linear with int8 activations; "a8_prefill" — the same in prompt chunks only (decode /
+# verify / draft A16). Read by the FITQ form only; the NVFP4 checkpoint has no FITQ linears (the engine says so).
+FITQ_ACT = ("a8", "a8_prefill")
+
+
+def weights_form(S=None):
+    """("fitq" | "nvfp4", the manifest path or "") of the weights folder: the container's view (_ckpt_dir) first, else
+    paths.weights on the host; a folder this node cannot see: "nvfp4" (the engine decides by its table at load)"""
+    import os
+    if S is None:
+        import settings  # (server/settings.py, stdlib only)
+        S = settings.load()
+    for d in (_ckpt_dir(S), str((S or {}).get("paths", {}).get("weights", "") or "")):
+        if d and os.path.isfile(os.path.join(d, FITQ_MANIFEST)):
+            return "fitq", os.path.join(d, FITQ_MANIFEST)
+    return "nvfp4", ""
+
+
+def fitq_note(path):
+    """the start line's words for a FITQ 2.0 pack: snapshot, final bpw, its packed linears' GiB by code (whole pack,
+    from the manifest's shapes and FORMAT.md §2's tile words)"""
+    import json
+    words = {"fq2p5": 20, "fq3": 24, "fq3p5": 28, "fq4": 32, "fq4p5": 36, "fq5": 40, "fq5p5": 44, "fq6": 48}
+    m = json.load(open(path))
+    by = {}
+    for r in m.get("tensors", {}).values():
+        if r.get("kind") == "packed":
+            n, k = r["shape"]
+            c = r["code"]
+            b = (n // 16) * (k // 16) * words.get(c, 0) * 4 + 4 * n
+            x = by.setdefault(c, [0, 0])
+            x[0], x[1] = x[0] + 1, x[1] + b
+    meta = m.get("meta", {})
+    codes = " · ".join(f"{c} {v[1] / 2**30:.2f} GiB ({v[0]})" for c, v in sorted(by.items(), key=lambda x: words.get(x[0], 0)))
+    return f"FITQ 2.0 pack (snapshot {meta.get('snapshot')}, final_bpw {meta.get('final_bpw')}) · {codes}"
+
+
 def init_extra(S):
     """init's cfg.extra: draft_dir — the DFlash-2 assistant's folder (empty: the folder of MG15_DFLASH2, the launcher's
     mount of EXTRA_FILES, else beside the checkpoint: ../Muse-Glimmer-1.5-30B-NVFP4-assistant); graph_cap — step graphs
@@ -289,11 +365,24 @@ def init_extra(S):
         import settings  # (server/settings.py, stdlib only)
         S = settings.load()
     f, note = ablit(S)
-    if note and getattr(getattr(sys.modules.get("__main__"), "a", None), "rank", None) == 0:
+    rank0 = getattr(getattr(sys.modules.get("__main__"), "a", None), "rank", None) == 0
+    if note and rank0:
         import qlog
         qlog.ok("ablit", f"on · {note}")
+    form, man = weights_form(S)
+    if rank0:
+        try:
+            import qlog  # (the server's: the start line; a test's process has none — no line)
+        except ImportError:
+            qlog = None
+        if qlog:
+            fa = str(S.get("server", {}).get("fitq_act", "a16"))
+            qlog.ok("weights", (fitq_note(man) + f" · server.fitq_act {fa}") if form == "fitq" else
+                    "NVFP4 checkpoint (meta-models/Muse-Glimmer-1.5-30B-NVFP4)")
     m = S.get("model", {})
-    return {"draft_dir": "", "graph_cap": int(m.get("graph_cap", 128)), "kv_dtype": kv_dtype(S), "ablit": f}
+    # (fitq_act: the server lays its own server.fitq_act over this key; the tests' init takes this one)
+    return {"draft_dir": "", "graph_cap": int(m.get("graph_cap", 128)), "kv_dtype": kv_dtype(S), "ablit": f,
+            "fitq_act": str(S.get("server", {}).get("fitq_act", "a16"))}
 
 
 # The DFlash-2 drafter: meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant @ 29586efd (W4A16 NVFP4 as stored, 1.87 GB),
@@ -375,14 +464,40 @@ MEM_GROUPS = [("vision (rank 0)", ("visual",)), ("attention", ("attn",)), ("ffn"
               ("embed + lm_head", ("embed", "lm_head")), ("norms", ("norm",)), ("drafter", ("dfl",))]
 
 
+# the FITQ form's extra over the values above (ESTIMATES from the plan-4.0 pack's bytes — 18.8 GB: text 14.96, the bf16
+# tower 3.84 —, until its first load measures them): world 2 rank 0 +1.6 (the bf16 tower 3.58 GiB vs 1.66, the text
+# −0.3) + 0.8 (gate / up / SwiGLU rows 0.46, the padded head's rows 0.1, the FITQ workspace and A8 decode cache ~0.35,
+# less the NVFP4 operand rows) = 2.4; rank 1 −0.3 + 0.8 = 0.5; world 1 −0.6 + 1.9 + 1.5 = 2.8
+FITQ_EXTRA_GIB = {(2, 0): 2.4, (2, 1): 0.5, (1, 0): 2.8}
+
+
+def _files_form():
+    try:
+        return weights_form()[0]
+    except Exception:  # (a tool without the settings files: the default form)
+        return "nvfp4"
+
+
+FORM = _files_form()
+
+
 def engine_gib(chunk, rank=0, world=2):
-    """GiB one rank takes before its caches at a prefill chunk of `chunk` rows (world 2 rank 1: no tower)."""
+    """GiB one rank takes before its caches at a prefill chunk of `chunk` rows (world 2 rank 1: no tower); the FITQ form
+    (FORM, from the settings' weights folder at import) adds FITQ_EXTRA_GIB."""
     base = ENGINE_GIB_W1 if world == 1 else ENGINE_GIB - (RANK1_LESS_GIB if rank else 0.0)
+    if FORM == "fitq":
+        base += FITQ_EXTRA_GIB.get((world, 0 if world == 1 else rank), 0.0)
     return base + max(0, chunk - 4096) * CHUNK_GIB * (2 if world == 1 else 1) / 4096
 
 
-# ./start.sh download variants / shared files: none
-VARIANTS = {}
+# (server/control.py) ./start.sh download <variant> --set paths.weights=<its own folder>: other weight sets — name →
+# (what, pinned commit, GiB fetched, repository). The default (serve.model.toml weights_repo) is the FITQ2 4.5 pack;
+# nvfp4: Meta's own quantization-aware NVFP4 checkpoint (the 1.0.0 … 1.1.12 default; the same engine runs it). No
+# shared files (the forms have none in common)
+VARIANTS = {
+    "nvfp4": ("Meta's NVFP4 checkpoint", "10be8b0abc62ea899ac715f7d9ad29517b203604", 16,
+              "meta-models/Muse-Glimmer-1.5-30B-NVFP4"),
+}
 SHARED = {}
 # MemAvailable a node needs before a start (./start.sh check): 0 = not checked until the first load measures it
 NEED_MEM_GIB = 0

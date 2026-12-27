@@ -1,6 +1,7 @@
 # AGENTS.md — for an AI agent installing or running this server
 
-You are setting up Meta's Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B-NVFP4` with its DFlash-2 drafter) on one
+You are setting up Meta's Muse Glimmer 1.5 (the recommended FITQ2 4.5 pack
+`karwin7664/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw`, or Meta's NVFP4 checkpoint, with Meta's DFlash-2 drafter) on one
 GB10 machine (DGX Spark; TP1) or two (TP2) for a person. This page is the whole procedure: each step, the command, what
 a good result looks like, and when to stop and ask. The README has the background.
 
@@ -18,7 +19,7 @@ and the API key if one was set.
 - **Settings go in `serve.local.toml`** (git ignores it). Do not edit `serve.toml` or `serve.model.toml`. Do not put an
   API key on a command line; it goes in `serve.local.toml` or `MG15_SERVER_API_KEY`.
 - **Long steps are normal.** The first image build takes 10–30 min, the engine's first build a few minutes, the
-  download 19.3 GB. Run them in the background and follow the output; do not cancel them for being slow.
+  download 19.9 GB. Run them in the background and follow the output; do not cancel them for being slow.
 - **Say what you measured and what you assumed.** Do not report success before the checks below pass.
 
 ## Ask the person first
@@ -26,10 +27,12 @@ and the API key if one was set.
 1. **One machine or two.** One (TP1, `./start-tp1.sh`): the whole model on it, no cable, no ssh — skip step 2 and
    every worker item below. Two (TP2): which machine is the head (serves the API) and how it reaches the other one by
    ssh (`user@host` or a `~/.ssh/config` name).
-2. Whether the checkpoint `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (17.43 GB: `config.json`, the tokenizer files,
-   `chat_template.jinja`, five `model-0000N-of-00005.safetensors` and their index) and its drafter
-   `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` (1.87 GB, a folder of that name **beside** the checkpoint's
-   folder) are already there, and at which path (one machine: their folders there; two machines:)
+2. Which weights: the FITQ2 4.5 pack `karwin7664/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw` (recommended — closer to the
+   original model; 18.0 GB: `config.json`, the tokenizer files, `chat_template.jinja`, `fitq_manifest.json`, six
+   `model-0000N-of-00006.safetensors` and their index) or Meta's NVFP4 checkpoint
+   `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (17.43 GB, five shards; supported, lower quality). Either one needs the
+   drafter `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` (1.87 GB, a folder of that name **beside** the weights'
+   folder). Whether they are already there, and at which path (one machine: their folders there; two machines:)
    - on both machines, at the same path (the usual way: `cluster.weights_on = "both"`, the default), or
    - the checkpoint on the head only (`weights_on = "head"`: the worker reads its half over the cable while loading
      and keeps only the small files at the same path); the drafter stays on each machine.
@@ -76,7 +79,7 @@ below then runs as `./start-tp1.sh` in place of `./start.sh` (`./stop.sh` stays 
 
 ```toml
 [paths]
-weights = "/data/models/Muse-Glimmer-1.5-30B-NVFP4"   # the checkpoint's folder (the drafter's folder beside it)
+weights = "/data/models/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw"   # the weights' folder (the drafter's folder beside it)
 ```
 
 `./start-tp1.sh` is `./start.sh` at `cluster.world = 1`, which does not read the worker settings, so a two-machine file
@@ -91,10 +94,10 @@ worker_addr = ["10.0.0.2"]         # the worker's CX7 address from step 2
 # weights_on = "head"              # only when the worker has no copy (default "both": the same path on each machine)
 
 [paths]
-weights = "/data/models/Muse-Glimmer-1.5-30B-NVFP4"   # the checkpoint's folder (the same path on both machines)
+weights = "/data/models/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw"   # the weights' folder (the same path on both machines)
 ```
 
-Checkpoint or drafter missing: look first, then download (`HF_TOKEN` is used if set). It fetches the checkpoint at its
+Weights or drafter missing: look first, then download (`HF_TOKEN` is used if set). It fetches the FITQ2 4.5 pack at its
 pinned commit into `paths.weights` and the drafter at its pinned commit into the folder beside it, checked by sha256
 (two machines: on both; with `weights_on = "head"`: the checkpoint on the head, its small files and the drafter on the
 worker too); what is already in place is kept.
@@ -102,9 +105,10 @@ worker too); what is already in place is kept.
 ```sh
 ./start.sh download --dry-run   # nothing fetched or changed: what each node has and what would be fetched
 ./start.sh download             # into each machine's folder (one machine: ./start-tp1.sh download)
+./start.sh download nvfp4       # instead: Meta's NVFP4 checkpoint (set paths.weights to its own folder first)
 ```
 
-A rerun resumes. It ends with `[download] checkpoint on both nodes · 5 shards · 16 GiB` (one machine: on this node;
+A rerun resumes. It ends with `[download] checkpoint on both nodes · 6 shards · 17 GiB` (NVFP4: 5 shards · 16 GiB) (one machine: on this node;
 with `weights_on = "head"`: `checkpoint on <head> · its small files on <worker>`), then the drafter.
 
 ## 4. Check
@@ -133,7 +137,7 @@ means:
 | `drafter` (yellow) | the DFlash-2 drafter missing on a machine: the server would decode plainly (`patches.dflash2` off); `./start.sh download` fetches it |
 | `server` / `idle CPU` | the server is already running (a note); an idle server busy on CPU: report it |
 
-A good `weights` line: `<paths.weights> · index … · config … · 5 shards · 16 GiB · same on both` (with
+A good `weights` line: `<paths.weights> · index … · config … · 6 shards · 17 GiB · same on both` (NVFP4: 5 shards · 16 GiB) (with
 `weights_on = "head"`: `on <head> · <worker> reads its half from it`); a good `drafter` line: `<its folder> · present on
 …`. `image … built here on the first start` and `… copied from the head on the first start` are notes, not errors.
 
@@ -147,10 +151,10 @@ tail -f start.log
 
 It ends with `[start] ready · N s · http://<head>:8888/v1` (the first start includes the image build, with two
 machines its copy to the worker, and the engine's build; a later start about a minute). Two machines, before it:
-`[kv pool] rank0 · … · 77–80 GiB · ≈ 24M tokens …` and `[serve] … · 16 slots · KV pool 77–80 GiB · ≤ 1,048,576 tokens a
+`[kv pool] rank0 · … · 79.7 GiB · ≈ 25M tokens …` and `[serve] … · 16 slots · KV pool 79.7 GiB · ≤ 1,048,576 tokens a
 request · chunk 8192 · 15 drafts a round …` (as measured on two DGX Sparks; a pool well below that: report it). One machine:
 `[start] link · world 1: one node, no link`, `[comm] rank0 · TP1 · one GPU — no NCCL, no transport …`, then
-`[kv pool] rank0 · … · 70.3 GiB · ≈ 10.7M tokens · MemAvailable now …` and `[serve] … · 8 slots · KV pool 70.3 GiB · ≤
+`[kv pool] rank0 · … · 70.6 GiB · ≈ 11.0M tokens · MemAvailable now …` and `[serve] … · 8 slots · KV pool 70.6 GiB · ≤
 1,048,576 tokens a request …` (as measured on one DGX Spark; a pool well below that: report it). If a rank stops, the server goes down
 (two machines: both) and the line names the log folder (`.work/results/serve/`, one machine
 `.work/results/serve-tp1/`); read the last lines there and report them.
@@ -170,8 +174,8 @@ With an API key, add `-H "Authorization: Bearer $KEY"` (and `--key` to `server_c
 
 Tell the person:
 
-- Base URL `http://<head>:8888/v1`, model `meta-models/Muse-Glimmer-1.5`, the key if set, and the weights (the original
-  NVFP4 checkpoint @ `10be8b0a` with its DFlash-2 drafter @ `29586efd`, as Meta serves them).
+- Base URL `http://<head>:8888/v1`, model `meta-models/Muse-Glimmer-1.5`, the key if set, and the weights (the FITQ2
+  4.5 pack @ `1b552f09`, or Meta's NVFP4 checkpoint @ `10be8b0a`, with Meta's DFlash-2 drafter @ `29586efd`).
 - Context: 1,048,576 tokens a request (set this as the context length in agent clients); a request without
   `max_tokens` may write up to 131,072.
 - Thinking is on by default (the template's xhigh). `reasoning_effort` `none` turns it off (with tools offered it runs
@@ -180,7 +184,8 @@ Tell the person:
   back as `reasoning_content`.
 - Tools (OpenAI `tools` / `tool_calls`; `tool_choice` `required` and a named function are forced), images
   (`image_url` parts) and video (`video_url` parts).
-- The weights run as Meta serves them. The KV cache is FP8 by default (global layers e4m3 with unit scale, window layers
+- The FITQ2 4.5 pack's linears run at 16-bit activations while replying and 8-bit activations while reading a prompt
+  (the pack's own form); Meta's NVFP4 checkpoint runs as Meta's engine runs it. The KV cache is FP8 by default (global layers e4m3 with unit scale, window layers
   bf16); `[model] kv_dtype = "nvfp4"` is Meta's engine's form (global layers NVFP4, about 1.8× the tokens in the pool),
   `"bf16"` puts every layer in bf16 (about half the tokens). There is no other precision setting.
 - Up to 16 requests are served at once on two machines, 8 on one; more wait in line. One machine or two: the same

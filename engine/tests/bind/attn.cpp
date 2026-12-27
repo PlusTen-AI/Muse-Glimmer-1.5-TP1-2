@@ -25,7 +25,8 @@ long L(const torch::Tensor& t) { return has(t) ? long(t.stride(0)) : 0; }
 uint8_t* U(const torch::Tensor& t) { return has(t) ? reinterpret_cast<uint8_t*>(t.data_ptr()) : nullptr; }
 float* F(const torch::Tensor& t) { return has(t) ? t.data_ptr<float>() : nullptr; }
 
-int g_pmax = -1;  // the rows' pmax (attn_dec_long; −1: not given — the long-context form), set by pmax()
+int g_pmax = -1;
+torch::Tensor g_cs;  // the rotary table core() passes (P4792's S layers; set by core_cs(), empty: null)  // the rows' pmax (attn_dec_long; −1: not given — the long-context form), set by pmax()
 E::AttnRows rows_of(const torch::Tensor& pos, const torch::Tensor& slot, const torch::Tensor& seq, int est = 0) {
   TORCH_CHECK(pos.dtype() == torch::kInt32 && slot.dtype() == torch::kInt32 && seq.dtype() == torch::kInt32);
   E::AttnRows r;
@@ -82,7 +83,8 @@ void core(torch::Tensor pos, torch::Tensor slot, torch::Tensor seq, int est, tor
   E::AttnW w;
   w.full = full, w.kvh = kvh;
   E::attn_core(rows_of(pos, slot, seq, est), B(q), L(q), B(g), L(g), w, kv_of(table, page_rows, ring, kvh, fmt), U(kvw),
-               has(ws) ? ws.data_ptr() : nullptr, B(y), L(y), E::AttnKind(kind), st());
+               has(ws) ? ws.data_ptr() : nullptr, B(y), L(y), E::AttnKind(kind), st(),
+               has(g_cs) ? reinterpret_cast<const float2*>(g_cs.data_ptr()) : nullptr);
 }
 
 void ring_store(torch::Tensor pos, torch::Tensor slot, torch::Tensor seq, int kvh, int fmt, torch::Tensor ring,
@@ -103,6 +105,7 @@ void dec_nw(int nw) { E::g_attn_dec_nw = nw; }
 void dec_cl(int cl) { E::g_attn_dec_cl = cl; }
 int cl_max(int fmt) { return E::attn_dec_cl_max(fmt); }
 void pmax(int p) { g_pmax = p; }
+void core_cs(torch::Tensor cs) { g_cs = cs; }
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -118,6 +121,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("dec_cl", &dec_cl);
   m.def("cl_max", &cl_max);
   m.def("pmax", &pmax);
+  m.def("core_cs", &core_cs);
   m.attr("DEC_LONG_BF16_W2") = E::kAttnDecLongBf16W2;
   m.attr("RING") = E::kAttnRing;
   m.attr("MAXCH") = E::kAttnMaxCh;

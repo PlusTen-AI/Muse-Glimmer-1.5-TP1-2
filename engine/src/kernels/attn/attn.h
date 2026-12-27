@@ -105,6 +105,12 @@
 //                        tile a turn
 //   (P2928 / P2929 / P2930 on steps with attn_dec_long(rows.pmax, kvh, fmt): bf16 KV at kvh 1 from position 64K, FP8 and
 //   NVFP4 at every length — FP8's rule 12-19, NVFP4's not measured yet)
+//   P4738 attn_pf_g2     G layers' prefill-kind core as kernels/attn/pf_g2.cuh (a turn one 64-step stream)
+//   P4790 attn_pf_g2s    S layers' prefill-kind core on pf_g2.cuh too (PD 1)
+//   P4791 attn_pf_gate   pf_g2.cuh: the CTA's gate rows into L2 near the loop's end, the out step's gate words loaded
+//                        before its arithmetic (its 32 reads were serial: y may alias g)
+//   P4792 attn_pf_qn     pf_g2.cuh: q's prep (norm, × 3.87, RoPE on S) in the prompt core from the projection's raw q —
+//                        attn_prep of a prompt step then writes K / V only; attn_core needs the step's rotary table (cs)
 // Every decode-kind launch (M ≤ 64) is PDL when P380 dec_pdl is on. All launches are graph-capturable (no host sync,
 // rows from device arrays, workspaces from the caller).
 #pragma once
@@ -213,7 +219,8 @@ void attn_rope(const AttnRows& rows, const float* inv_freq, float2* cs, AttnKind
 // [M][qcols] bf16 (ldqo; may be in.q: in place), the row's K / V (kv.fmt's form; S layers bf16):
 //   kAttnDec      → the cache (G: pages; S: the ring) — each sequence ≤ kAttnSpecRows rows
 //   kAttnPrefill  G: → the pages; S: → kvw [M][row bytes] (the chunk's own rows, read by attn_core; the ring is written
-//                 by attn_ring_store after the core: a long chunk's rows would overwrite ring rows its first rows read)
+//                 by attn_ring_store after the core: a long chunk's rows would overwrite ring rows its first rows read);
+//                 with P4792 no q (the core preps it)
 // in.g is not read here.
 void attn_prep(const AttnRows& rows, const AttnIn& in, const AttnW& w, const AttnKv& kv, const float2* cs, bf16* qo,
                long ldqo, uint8_t* kvw, AttnKind kind, cudaStream_t s);
@@ -227,12 +234,14 @@ size_t attn_ws_bytes(int M, int kvh);
 // off) — the step graph's key carries it (model.cc)
 int attn_dec_warps(int est);
 
-// The core: q = the prep's qo; g = the gate rows (the projection's, bf16); kvw the prefill-kind S rows (null
-// otherwise); y [M][qcols] bf16 (ldy).
+// The core: q = the prep's qo (P4792 on a prompt step: the projection's q, which prep left as it was); g = the gate rows
+// (the projection's, bf16); kvw the prefill-kind S rows (null otherwise); y [M][qcols] bf16 (ldy); cs the step's
+// rotary table (attn_rope; read by a prompt step's S layers with P4792, else unused).
 //   kAttnDec      chunk partials → ws, then the fold (a second launch, PDL) writes y
-//   kAttnPrefill  y directly (P2911: the library's turns kernel)
+//   kAttnPrefill  y directly (P2911: the library's turns kernel; P4738 / P4790: pf_g2.cuh)
 void attn_core(const AttnRows& rows, const bf16* q, long ldq, const bf16* g, long ldg, const AttnW& w, const AttnKv& kv,
-               const uint8_t* kvw, void* ws, bf16* y, long ldy, AttnKind kind, cudaStream_t s);
+               const uint8_t* kvw, void* ws, bf16* y, long ldy, AttnKind kind, cudaStream_t s,
+               const float2* cs = nullptr);
 
 // Prefill-kind S layers, after attn_core: rows of position > (the sequence's last) − 2048 from kvw → the ring.
 // (A prefill in lanes: prep → core → ring_store per lane, lanes in position order.)

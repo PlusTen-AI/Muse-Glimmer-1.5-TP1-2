@@ -24,7 +24,19 @@
 // These rows replace the token rows of the language model's input AFTER its embedding norm (they are not normed again:
 // transformers modeling_muse_glimmer.py:885 masked_scatter onto the normed embeddings, vLLM :1878).
 //
-// Memory: weights (1.6 GiB: MXFP8 packed by kernels/gemm, NVFP4 / bf16 by tower.h's packing) and buffers of its own
+// The FITQ form (12-27, model/load.h): the pack keeps the BF16 original's tower exact (FITQ --vision exact), so the
+// tower runs it as stored: q ‖ k ‖ v, proj, fc1, fc2 bf16 weights with their bias in tower.h's GEMM (vis::gemm kWBf16:
+// one fp32 MMA chain, y = bf16(acc + b) — one rounding, as a bf16 nn.Linear with its bias; fc1 then GELU as above) —
+// the rest of the path unchanged; the form is read from the checkpoint (q_proj's dtype BF16); P2935 / P2936 / P2937 /
+// P2940 (MXFP8 operands / NVFP4 weights) do not apply there. A pack whose tower linears are FITQ records (e.g. fq6,
+// rot_out 1 — q / k / v / proj / fc1 / fc2, the adapter's fc1 / fc2, the projection; the form read from the table: a
+// q_proj .streams row): each through the common FITQ library at the prompt-chunk kind (kExl3Prefill: A8 under
+// server.fitq_act a8_prefill / a8, as the prompt rows), bf16 out, then the bias in bf16 (tower.h bias_act: bf16(y + b),
+// the NVFP4 form's quantized projections' rounding) and fc1's / the adapter's GELU of the bf16 value; the biases, norms,
+// patch embedding and position table BF16 as stored.
+//
+// Memory: weights (1.6 GiB: MXFP8 packed by kernels/gemm, NVFP4 / bf16 by tower.h's packing; the FITQ form's bf16 tower
+// 3.6 GiB) and buffers of its own
 // (out [kMaxOut][6656], the staging rows, the rope tables, the row maps, two GemmWs); the call's activations (≤
 // kMaxPatches tower rows) in the engine's prefill activations when given as donors (free between steps), what does not
 // fit there in buffers of its own. Nothing grows after construction.
@@ -36,6 +48,7 @@
 
 #include "core/common.h"
 #include "core/weights.h"
+#include "kernels/fitq/fitq_dense.h"
 #include "kernels/gemm/gemm.h"
 #include "kernels/vision/tower.h"
 #include "kernels/vision/vit.h"
@@ -114,7 +127,11 @@ class Vision {
  private:
   struct Block {
     GemmLin qkv, proj, fc2;
-    vis::VLin fc1;
+    vis::VLin fc1;                 // NVFP4 (the checkpoint) or bf16 with its bias (the FITQ form)
+    vis::VLin qkv16, proj16, fc216;  // the FITQ form: bf16 with their biases (empty in the checkpoint's form)
+    FitqLin fq[6];                 // a FITQ tower: q, k, v, proj, fc1, fc2 (empty otherwise)
+    const float *bq32 = nullptr, *bp32 = nullptr, *b1_32 = nullptr, *b2_32 = nullptr;  // their biases fp32 of bf16
+                                   // (q ‖ k ‖ v [4608], proj, fc1, fc2)
     const bf16 *n1w = nullptr, *n1b = nullptr, *n2w = nullptr, *n2b = nullptr, *qkv_b = nullptr, *proj_b = nullptr,
                *fc2_b = nullptr;
   };
@@ -160,6 +177,17 @@ class Vision {
   void* wdev(const void* host, size_t bytes);  // a weight → device
   const bf16* vec(const Weights& W, const std::string& name, size_t elems);  // a bf16 vector → device
   vis::VLin bf16_lin(const Weights& W, const std::string& name, int n, int k, int k_pad);
+  // the FITQ form: bf16 weights [n_i][k] concatenated along n with their bf16 biases (names: <pre>.weight / .bias)
+  vis::VLin bf16_lin_b(const Weights& W, const std::vector<std::string>& pre, int n_each, int k);
+  bool bf_ = false;  // the FITQ form's bf16 tower
+  bool fq_ = false;  // a FITQ tower (FITQ linears: Block::fq, fa1_ / fa2_ / fprj_)
+  FitqLin fa1_, fa2_, fprj_;
+  void* fws_ = nullptr;  // the FITQ calls' workspace (the largest call's at construction)
+  const float* vec32(const Weights& W, const std::string& name, size_t elems);  // a bf16 vector → fp32 on the device
+  // a FITQ tower's position table (a FITQ record [1024][1536], rot_out 1): its values as FITQ's reader gives them
+  // (HxFile.weight: W~ = ((q − c) · unit) · s_row in fp32, W = W~ · blockdiag(H128 / √128) · diag(σ_in) in fp64,
+  // rounded once to fp32) then bf16 — the table the tower reads, on the device
+  const bf16* pos_table_fitq(const Weights& W, const std::string& key);
   vis::VLin nvfp4_lin(const Weights& W, const std::string& pre, int n, int k);  // pre.weight / weight_scale / _2 / bias
   void tap(const std::string& name, const bf16* src, long rows, long cols);
 };

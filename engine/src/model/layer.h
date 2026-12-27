@@ -25,8 +25,14 @@ struct Engine::Bufs {
   bf16* TAP;             // the drafter's taps [5][6656] 65 KiB: h after layers 1, 13, 25, 37, 49 (null: no drafter)
   bf16* HR;              // the logit rows' x [logit_rows][6656]
   float *LOGP, *LOG;     // this rank's vocabulary part [logit_rows][101024] (world 2; null at world 1) · [logit_rows][202048]
+  // the FITQ form (null in the NVFP4 form, whose FQ / FQS / HQ / HS / XQ / XQS are null in the FITQ form): gate's and
+  // up's fp32 rows [9984 / 19968] each (SwiGLU reads the fp32 halves, as muse's fused gate ‖ up), SwiGLU's bf16 rows
+  // [same] (down's input)
+  float *FG, *FU;
+  bf16* FA;
   // program buffer ids
   int bCS, bE, bH, bX, bQKVG, bY, bPART, bFQ, bFQS, bHQ, bZ, bTAP, bHEAD, bGLOB, bRING;
+  int bFA = -1;          // (the FITQ form)
 };
 
 }  // namespace PLUS_NS

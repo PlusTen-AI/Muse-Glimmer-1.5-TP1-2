@@ -5,11 +5,14 @@
 // on muse's bf16 head value.
 #include "kernels/glue/glue.h"
 
+#include <cuda_fp16.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 
 #include "core/log.h"
+#include "kernels/expert/fmt_fitq.cuh"      // rot128f / quant8: the FITQ A8 operand's (P4739, quant_k's functions)
 #include "kernels/expert/fmt_nvfp4_a4.cuh"  // block_scale(_div) / e2m1x2: gemm_act_quant_nv4's (P4733)
 #include "kernels/gemm/gemm_prim.cuh"
 #include "kernels/linear/linear_mx8.cuh"  // mx8::ceil_log2 / pow2neg / e4m3x4: mx8pf_act's (P4735)
@@ -124,6 +127,59 @@ __global__ void __launch_bounds__(NT) bnd_k(const bf16* a, long lda, const float
   if (tap) store16(tap + m * ldt, t, hv);
   const float rh = row_rstd(hv, kGlueEps, red);
   norm_out(hv, rh, w_next, t, x + m * ldx);
+}
+
+// P4739 (the FITQ form): bnd_k's arithmetic, then x — as bnd_k stores it, bf16 — as the next FITQ linears' A8 operand
+// (common fitq_dense.h FitqOp8) instead of x: the row in shared memory, a warp a 128-block (blocks warp, warp + 13, …)
+// through fmt_fitq.cuh rot128f / quant8 (common quant_k's functions on the same bf16 values and σ_in: the same a and s
+// bits), S by 32 chains j (lane j: fmaf over the blocks j, j + 32, … from +0) and the xor butterfly 1 … 16 (quant_k's
+// order). The packed row at q + m · ldq: [a 6656 int8][s 52 fp32][S fp32]. AB: bnd_k's ablit edit first.
+template <bool PDL, bool AB>
+__global__ void __launch_bounds__(NT) bnda_k(const bf16* a, long lda, const float* w_post, bf16* h, long ldh,
+                                             const float* w_next, bf16* tap, long ldt, const half* sin, uint8_t* q,
+                                             long ldq, const float* ab_v, float ab_s) {
+  constexpr int NKB = H / 128;
+  if constexpr (PDL) p380::enter();
+  __shared__ float red[NWARP];
+  __shared__ __align__(16) bf16 xs[H];
+  __shared__ float sb[NKB];
+  __shared__ int sab[NKB];
+  const int m = blockIdx.x, t = threadIdx.x;
+  float av[16], hv[16], wp[16];
+  load16(a + m * lda, t, av);
+  if constexpr (AB) ab_edit(av, ab_v, ab_s, t, red);
+  const float ra = row_rstd(av, kGluePostEps, red);
+  loadw(w_post, t, wp);
+  load16(h + m * ldh, t, hv);
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const float z = gk::bf16r(__fmul_rn(__fmul_rn(av[i], ra), wp[i]));  // (bnd_k's)
+    hv[i] = gk::bf16r(__fadd_rn(hv[i], z));
+  }
+  store16(h + m * ldh, t, hv);
+  if (tap) store16(tap + m * ldt, t, hv);
+  const float rh = row_rstd(hv, kGlueEps, red);
+  norm_out(hv, rh, w_next, t, xs);  // (bnd_k's x, into shared memory)
+  __syncthreads();
+  const int warp = t >> 5, lane = t & 31;
+  uint8_t* qr = q + m * ldq;
+  for (int kb = warp; kb < NKB; kb += NWARP) {
+    float v[4];
+    fitq::rot128f(xs, sin, kb * 128, lane, v);
+    float sc;
+    int sa;
+    const uint32_t b = fitq::quant8(v, sc, sa);
+    *reinterpret_cast<uint32_t*>(qr + kb * 128 + 4 * lane) = b;
+    if (lane == 0) sb[kb] = sc, sab[kb] = sa, reinterpret_cast<float*>(qr + H)[kb] = sc;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float ch = 0.f;
+    for (int kb = lane; kb < NKB; kb += 32) ch = __fmaf_rn(sb[kb], float(sab[kb]), ch);
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) ch = __fadd_rn(ch, __shfl_xor_sync(~0u, ch, d));
+    if (lane == 0) reinterpret_cast<float*>(qr + H)[NKB] = ch;
+  }
 }
 
 // P4733: bnd_k's arithmetic, then x (as stored: bf16) to NVFP4 — thread t's 8 columns of half p (c = 3328·p + 8·t + j)
@@ -284,6 +340,28 @@ __global__ void __launch_bounds__(NT) gather_k(const int* tok, EmbW w, bf16* e, 
   dst[0] = o0, dst[1] = o1;
 }
 
+// the FITQ form's int8row gather (glue.h embed_gather8): thread t its 16 columns 16t … 16t + 15 (as gather_k)
+template <bool PDL>
+__global__ void __launch_bounds__(NT) gather8_k(const int* tok, EmbW8 w, bf16* e, long lde) {
+  if constexpr (PDL) p380::enter();
+  const int m = blockIdx.x, t = threadIdx.x, rr = tok[m] - w.v0;
+  uint4 o0 = make_uint4(0u, 0u, 0u, 0u), o1 = o0;
+  if (rr >= 0 && rr < w.nv) {
+    const uint4 c = *reinterpret_cast<const uint4*>(w.q + (long)rr * H + 16 * t);
+    const float sc = __half2float(static_cast<const __half*>(w.scales)[rr]);
+    const uint32_t cw[4] = {c.x, c.y, c.z, c.w};
+    float f[16];
+#pragma unroll
+    for (int k = 0; k < 16; ++k) f[k] = __fmul_rn(sc, float(int((cw[k >> 2] >> (8 * (k & 3))) & 255u) - 128));
+    o0 = make_uint4(gk::pack_bf16x2(f[0], f[1]), gk::pack_bf16x2(f[2], f[3]), gk::pack_bf16x2(f[4], f[5]),
+                    gk::pack_bf16x2(f[6], f[7]));
+    o1 = make_uint4(gk::pack_bf16x2(f[8], f[9]), gk::pack_bf16x2(f[10], f[11]), gk::pack_bf16x2(f[12], f[13]),
+                    gk::pack_bf16x2(f[14], f[15]));
+  }
+  uint4* dst = reinterpret_cast<uint4*>(e + m * lde + 16 * t);
+  dst[0] = o0, dst[1] = o1;
+}
+
 __global__ void normw_k(const bf16* w, int n, float add, float* out) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) out[i] = __fadd_rn(__bfloat162float(w[i]), add);
@@ -318,6 +396,26 @@ void embed_gather(const int* tok, int M, const EmbW& w, bf16* e, long lde, bool 
   if (M <= 0) return;
   if (lde % 8) qlog::fail("glue", "embed_gather: lde %ld not a multiple of 8", lde);
   row_launch(gather_k<true>, gather_k<false>, M, dec, s, tok, w, e, lde);
+}
+
+__global__ void swiglu_f32_k(const float* __restrict__ g, const float* __restrict__ u, size_t n, bf16* __restrict__ o) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+    const float x = g[i];
+    o[i] = __float2bfloat16_rn(__fmul_rn(__fdiv_rn(x, __fadd_rn(1.0f, expf(-x))), u[i]));
+  }
+}
+
+void swiglu_f32(const float* g, const float* u, size_t n, bf16* out, cudaStream_t s) {
+  if (!n) return;
+  const size_t blocks = std::min<size_t>((n + 255) / 256, 65535);
+  swiglu_f32_k<<<unsigned(blocks), 256, 0, s>>>(g, u, n, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void embed_gather8(const int* tok, int M, const EmbW8& w, bf16* e, long lde, bool dec, cudaStream_t s) {
+  if (M <= 0) return;
+  if (lde % 8) qlog::fail("glue", "embed_gather8: lde %ld not a multiple of 8", lde);
+  row_launch(gather8_k<true>, gather8_k<false>, M, dec, s, tok, w, e, lde);
 }
 
 void embed_out(const bf16* e, long lde, const int* vrow, const bf16* vis, long ldv, bf16* h, long ldh,
@@ -362,6 +460,21 @@ void post_add_norm_mx8(const bf16* a, long lda, const float* w_post, bf16* h, lo
   else
     row_launch(bndm_k<true, false>, bndm_k<false, false>, M, dec, s, a, lda, w_post, h, ldh, w_next, tap, ldt, q, ldq,
                qs, ldqs, ab_v, ab_s);
+}
+
+void post_add_norm_a8(const bf16* a, long lda, const float* w_post, bf16* h, long ldh, const float* w_next, bf16* tap,
+                      long ldt, const void* sin, uint8_t* q, long ldq, int M, bool dec, cudaStream_t s,
+                      const float* ab_v, float ab_s) {
+  if (M <= 0) return;
+  if (ldq % 16 || ldq < H + 4 * (H / 128) + 4 || reinterpret_cast<uintptr_t>(q) % 16 || !sin)
+    qlog::fail("glue", "post_add_norm_a8: ldq %ld", ldq);
+  const half* sn = static_cast<const half*>(sin);
+  if (ab_v)
+    row_launch(bnda_k<true, true>, bnda_k<false, true>, M, dec, s, a, lda, w_post, h, ldh, w_next, tap, ldt, sn, q, ldq,
+               ab_v, ab_s);
+  else
+    row_launch(bnda_k<true, false>, bnda_k<false, false>, M, dec, s, a, lda, w_post, h, ldh, w_next, tap, ldt, sn, q,
+               ldq, ab_v, ab_s);
 }
 
 void rms_norm(const bf16* h, long ldh, const float* w, bf16* x, long ldx, int M, bool dec, cudaStream_t s) {

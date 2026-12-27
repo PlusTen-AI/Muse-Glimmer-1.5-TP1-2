@@ -49,9 +49,14 @@ first pass when --fmt names one form):
    inside), twice the same; kvh 2: on == off (no halves); then the cluster form's resident clusters and the G layer
    (prep + core + fold graph, L2 flushed, the step's pmax given) off vs on at 32K / 64K / 128K — B 1 also the halves in
    turn, B > 1 also the cluster form forced — vs the bytes floor
+9. --pf-x (mg15-attnpf 12-28): only P4790 (S layers on pf_g2.cuh), P4791 (the gate rows / out step) and P4792 (q's
+   prep in the prompt core) — a whole prompt layer (prep + core) in each form == the form before them (P4738 G, P2912
+   S, prep writing q): y and the KV rows (G pages / S kvw) bitwise at 8192 @0, 4096 @3000 (S across the ring) and 2
+   sequences (200 @5000 + 401 @9000: a part row tile), both worlds, every G form + S once; then the 8192-row chunk @0
+   kvh 1 layer ms (L2 flushed, median of 7) per form and the step's 13 G + 39 S vs the 103 TF floor
   tools/agent.sh s2c --gpu python3 engine/tests/test_attn.py
       (--build: compile only; --no-time; --kvh 1|2: one world; --fmt fp8|nvfp4|bf16: the G layers' form; --u2; --pf-g2;
-      --split)"""
+      --split; --pf-x)"""
 import argparse
 import math
 import os
@@ -80,6 +85,9 @@ ap.add_argument("--pf-g2", action="store_true", help="glspeed3-pfa (P4738): only
                 "8192-row ms @64K / @128K (P2912 vs P4738)")
 ap.add_argument("--u2-ctx", action="store_true", help="glim-u2 run 3: only the G layer's base path vs the long-context "
                 "form (P2928 / P2929 / P2930) at 8K … 1M — ms and their outputs' bits (no core checks)")
+ap.add_argument("--pf-x", action="store_true", help="mg15-attnpf (P4790 / P4791 / P4792): only a whole prompt layer "
+                "(prep + core) per form == the form before them (y and KV rows, both worlds and forms), then the 8192-row "
+                "chunk @0 kvh 1 ms")
 ap.add_argument("--split", action="store_true", help="glspeed4 (P2931): only the G layers' decode-kind halves — fp64 "
                 "vs P2931 off, every form bitwise, alone == inside, kvh 2 on == off; then the G layer's ms off vs on")
 a = ap.parse_args()
@@ -1009,6 +1017,104 @@ def time_pf_g2(kvh, fmt):
         torch.cuda.empty_cache()
 
 
+# ---------------------------------------------------------------------------------------------------- 9. --pf-x
+# the forms: (name, patches off of P4790 / P4791 / P4792); "before" = P4738 G, P2912 S, prep writing q
+PFX = ("attn_pf_g2s", "attn_pf_gate", "attn_pf_qn")
+PFX_FORMS = [("before", PFX), ("P4790", ("attn_pf_gate", "attn_pf_qn")), ("P4790+P4791", ("attn_pf_qn",)),
+             ("P4790+P4792", ("attn_pf_gate",)), ("all", ())]
+
+
+def pfx_set(offs):
+    for p_ in PFX:
+        m.patch(p_, p_ not in offs)
+
+
+def pfx_layer(seqs, buf, full, kvh, fmt, fc, ring, kvw, cs):
+    """one prompt layer: prep (on buf's q, in place) + core → fn → y"""
+    QC, KC = 2048 * kvh, 128 * kvh
+    pos, slot, seq = rows_of(seqs)
+    y = torch.full((pos.numel(), QC), float("nan"), dtype=BF, device=dev)
+    q, k, v, g = buf[:, :QC], buf[:, QC:QC + KC], buf[:, QC + KC:QC + 2 * KC], buf[:, QC + 2 * KC:]
+    lfm = lf(full, fmt)
+    tab, rng, kw, c_ = (fc.table, E, E, E) if full else (E, ring, kvw, cs)
+
+    def f():
+        m.prep(pos, slot, seq, q, k, v, full, kvh, lfm, tab, PR, rng, c_, q, kw, 1)
+        m.core_cs(c_)
+        m.core(pos, slot, seq, 0, q, g, full, kvh, lfm, tab, PR, rng, kw, E, y, 1)
+        m.core_cs(E)
+        return y
+    return f
+
+
+def test_pf_x(kvh, fmt):
+    F = FN[fmt]
+    QC, KC, CTX = 2048 * kvh, 128 * kvh, 10240
+    cases = [("8192 @0", [(0, 0, 8192)]), ("4096 @3000", [(0, 3000, 4096)]), ("2 seqs", [(0, 5000, 200), (1, 9000, 401)])]
+    for full in kinds(fmt):
+        fc = Full(2, CTX, kvh, fmt) if full else None
+        if full:
+            fc.fill_rand()
+        pool0 = fc.pool.clone() if full else None
+        ring = rand_rows(2, RING, rb(kvh, BF16), fmt=BF16)
+        for name, seqs in cases:
+            pos, slot, seq = rows_of(seqs)
+            M = pos.numel()
+            cs = torch.empty(M, 64, 2, device=dev)
+            m.rope(pos, slot, seq, INVF_D, cs, 1)
+            raw = (2 * torch.randn(M, 2 * QC + 2 * KC, device=dev)).to(BF)
+            outs = []
+            for fname, offs in PFX_FORMS:
+                pfx_set(offs)
+                if full:
+                    fc.pool.copy_(pool0)
+                kvw = torch.zeros(M, rb(kvh, BF16), dtype=U8, device=dev)
+                y = pfx_layer(seqs, raw.clone(), full, kvh, fmt, fc, ring, kvw, cs)().clone()
+                outs.append((fname, y, fc.pool.clone() if full else kvw))
+            pfx_set(())
+            y0, k0 = outs[0][1], outs[0][2]
+            ok = all(same_bits(y_, y0) and torch.equal(k_, k0) for _, y_, k_ in outs[1:])
+            check(f"pf-x {F if full else 'S'} kvh{kvh} {name}", ok and not torch.isnan(y0.float()).any().item(),
+                  "y and the KV rows: " + " == ".join(n_ for n_, _, _ in outs))
+        del fc, pool0
+        torch.cuda.empty_cache()
+
+
+def time_pf_x(kvh, fmt):
+    F = FN[fmt]
+    QC, KC, n = 2048 * kvh, 128 * kvh, 8192
+    seqs = [(0, 0, n)]
+    pos, slot, seq = rows_of(seqs)
+    cs = torch.empty(n, 64, 2, device=dev)
+    m.rope(pos, slot, seq, INVF_D, cs, 1)
+    fc = Full(1, n + 64, kvh, fmt)
+    fc.fill_rand()
+    ring = rand_rows(1, RING, rb(kvh, BF16), fmt=BF16)
+    kvw = torch.zeros(n, rb(kvh, BF16), dtype=U8, device=dev)
+    buf = (2 * torch.randn(n, 2 * QC + 2 * KC, device=dev)).to(BF)
+    keys = {full: sum(i + 1 if full else min(i + 1, WIN) for i in range(n)) for full in (True, False)}
+    fl = {full: keys[full] * 16 * kvh * 128 * 4 / TF_PEAK * 1e3 for full in (True, False)}
+    t = {}
+    for full in (True, False):
+        for fname, offs in PFX_FORMS:
+            if full and fname == "P4790":  # (P4790 is the S layers' only: the G layer's arm is "before")
+                continue
+            pfx_set(offs)
+            t[(full, fname)] = timeit(pfx_layer(seqs, buf, full, kvh, fmt, fc, ring, kvw, cs), 7)
+            pfx_set(())
+            tag = f"{F} G" if full else "S"
+            say("ms", f"{tag:>6} kvh{kvh} pf-x 8192 @0 {fname:>11}: layer (prep + core) {t[(full, fname)]:.4f} ms "
+                f"({t[(full, fname)] / fl[full]:.3f}× the core's 103 TF floor {fl[full]:.4f})")
+    t[(True, "P4790")] = t[(True, "before")]
+    fs = 13 * fl[True] + 39 * fl[False]
+    for fname, _ in PFX_FORMS:
+        st = 13 * t[(True, fname)] + 39 * t[(False, fname)]
+        say("ms", f"{F:>5} kvh{kvh} pf-x 8192 @0 {fname:>11}: step 13 G + 39 S layers {st:.1f} ms · floor {fs:.1f} "
+            f"({st / fs:.3f}×)")
+    del fc
+    torch.cuda.empty_cache()
+
+
 # ---------------------------------------------------------------------------------------------------- 8. --split
 # the forms of a decode-kind G step at kvh 1 with P2931 on: (name, cluster override, warps override, patches off)
 SPLIT_FORMS = [("cluster", 1, 0, ()), ("cluster NS1", 1, 0, ("attn_dec_pair",)), ("in turn 4w", -1, 4, ()),
@@ -1175,6 +1281,14 @@ if a.split:
         for kvh in KVHS:
             for fmt in FMTS:
                 time_split(kvh, fmt)
+    say("attn", "all ok" if not fails else f"FAILED: {', '.join(fails)}")
+    sys.exit(1 if fails else 0)
+if a.pf_x:
+    for fmt in FMTS:
+        for kvh in KVHS:
+            test_pf_x(kvh, fmt)
+    if not a.no_time:
+        time_pf_x(1, FMTS[0])
     say("attn", "all ok" if not fails else f"FAILED: {', '.join(fails)}")
     sys.exit(1 if fails else 0)
 if a.pf_g2:

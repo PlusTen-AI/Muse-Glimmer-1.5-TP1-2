@@ -64,6 +64,21 @@ struct EmbW {
 // (no embed_norm); the target's goes on to embed_out.
 void embed_gather(const int* tok, int M, const EmbW& w, bf16* e, long lde, bool dec, cudaStream_t s);
 
+// The FITQ form's embedding (a FITQ 2.0 pack's int8row table, FORMAT.md §1.3: w = fp32(scale) · fp32(u − 128); model/
+// load.h I8Rows): rows [v0, v0 + nv) of this rank — q U8 [nv][6656], scales fp16 [nv]. e as embed_gather: row m =
+// bf16(fp32(scale[r]) · (u − 128)) for r = tok[m] − v0 in range (the product exact in fp32: an fp16 times an 8-bit
+// integer; one rounding — the bf16 table FITQ's reader puts in the model, quant/mg15/kl kl_mg15.py), else 0.
+struct EmbW8 {
+  const uint8_t* q = nullptr;
+  const void* scales = nullptr;  // fp16 [nv]
+  int v0 = 0, nv = kGlueVocab;
+};
+void embed_gather8(const int* tok, int M, const EmbW8& w, bf16* e, long lde, bool dec, cudaStream_t s);
+// The FITQ form's SwiGLU on fp32 halves (gate and up from fitq_linear's fp32 outputs): out[i] = bf16(fl(fl(g / fl(1 +
+// expf(−g))) · u)) — muse's fused gate ‖ up epilogue (nvfp4_gated_gemm.py _silu_mul), the expression of the NVFP4 form's
+// glu_f32 (common gemm_nv4.cuh glu, no clamp)
+void swiglu_f32(const float* g, const float* u, size_t n, bf16* out, cudaStream_t s);
+
 // h [M][6656] (ldh): vrow (optional, device [M], null: none) ≥ 0 → h = vis row vrow[m] (bf16 [·][6656], ldv; the
 // vision tower's rows), else h = bf16(rms(e, 1e-5)); then x = bf16(rms(h, 1e-5) · w_in) (layer 0's input_layernorm)
 void embed_out(const bf16* e, long lde, const int* vrow, const bf16* vis, long ldv, bf16* h, long ldh,
@@ -98,6 +113,14 @@ void post_add_norm_q(const bf16* a, long lda, const float* w_post, bf16* h, long
 void post_add_norm_mx8(const bf16* a, long lda, const float* w_post, bf16* h, long ldh, const float* w_next, bf16* tap,
                        long ldt, uint8_t* q, long ldq, uint8_t* qs, long ldqs, int M, bool dec, cudaStream_t s,
                        const float* ab_v = nullptr, float ab_s = 0.f);
+
+// P4739 (the FITQ form's prompt steps) — the boundary above with its x handed on as the next FITQ linears' A8 operand
+// (common fitq_dense.h FitqOp8: per row at q + m · ldq [a 6656 int8][s 52 fp32][S fp32] — FORMAT.md §4 on the fp32
+// x_rot of x and sin, the σ_in of the members, as common quant_k makes it: the same bits), x itself not written (one
+// row buffer holds it: q = X's row, ldq its bytes). tap: as post_add_norm. ab_v / ab_s: the ablit edit as there.
+void post_add_norm_a8(const bf16* a, long lda, const float* w_post, bf16* h, long ldh, const float* w_next, bf16* tap,
+                      long ldt, const void* sin, uint8_t* q, long ldq, int M, bool dec, cudaStream_t s,
+                      const float* ab_v = nullptr, float ab_s = 0.f);
 
 // x = bf16(rms(h, 1e-5) · w) (no add; e.g. the final norm over rows already summed)
 void rms_norm(const bf16* h, long ldh, const float* w, bf16* x, long ldx, int M, bool dec, cudaStream_t s);

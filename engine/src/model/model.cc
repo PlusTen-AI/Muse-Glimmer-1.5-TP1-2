@@ -91,7 +91,10 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     comm_ = std::make_unique<Comm>(t);
   }
   pc_ = std::make_unique<CommP>(*comm_);
-  W_ = load_model(*w_);
+  W_ = load_model(*w_);  // (the form by the table: the NVFP4 checkpoint or a FITQ 2.0 pack — model/load.h)
+  if (!W_.fitq && fitq_act() != "a16")
+    qlog::info("model", "rank %d · server.fitq_act %s: not used (the NVFP4 checkpoint has no FITQ linears)", c_.rank,
+               fitq_act().c_str());
   if (!c_.ablit.empty()) load_ablit(W_, c_.ablit);  // [model] ablit (off: nothing loaded, every boundary as always)
   emb_g_ = dmalloc<float>(1);  // the embedding's global scale gs (muse: the gather's e4m3 / gs — kernels/glue)
   CUDA_CHECK(cudaMemcpy(emb_g_, &W_.embed.g, 4, cudaMemcpyHostToDevice));
@@ -109,6 +112,40 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   gws_ = gemm_ws_alloc(0, 0, 0);
   // decode-kind rows a step at most: a verify of every slot (logit rows), each sequence ≤ kAttnSpecRows
   dec_rows_ = std::min({MR, std::max(c_.logit_rows, kAttnSpecRows), c_.slots * kAttnSpecRows});
+  if (W_.fitq) {  // the FITQ form: one workspace for the step stream at the largest call on it (Mistral 5 Flash's
+                  // model.cc: every trunk linear and the fused groups at the step's rows, the head at hp_rows_ — a
+                  // workspace is scratch, its size changes no call; the A8 operand lives there), then the A8 prompt
+                  // decode cache (server.fitq_act a8 / a8_prefill; common fitq_impl.cuh dcache_get: entries appended
+                  // in call order, every one dropped when the next does not fit) sized for two whole layers' linears
+                  // the cache takes (fitq_dcache_bytes: K ≥ 3072 — q / k / v / gate + gate / up / down —, o too under
+                  // P1410's K ≥ 2048, +2 × 13.6 MB at TP2; the prefill lanes take a layer's calls in turn,
+                  // P713's wave may run one layer behind) — one layer's set alone (≈ 228 MB at TP2) overflowed a cache
+                  // of the larger sublayer's set (≈ 199 MB): every layer cleared it, the later lanes decoded again.
+                  // Cached and direct A8 GEMMs give the same bits (common test_fitqd force 11)
+    hp_rows_ = std::max({c_.logit_rows, c_.slots * kDflBlock, 128});
+    size_t b = fitq_ws_bytes(W_.head8, hp_rows_), dc = 0;
+    for (const LayerW& B : W_.L) {
+      const FitqLin* g4[4] = {&B.f.q, &B.f.k, &B.f.v, &B.f.g};
+      const FitqLin* g2[2] = {&B.f.gate, &B.f.up};
+      b = std::max({b, fitq_ws_bytes_n(g4, 4, R), fitq_ws_bytes_n(g2, 2, R)});
+      for (const FitqLin* x : {&B.f.q, &B.f.k, &B.f.v, &B.f.g, &B.f.o, &B.f.gate, &B.f.up, &B.f.down})
+        b = std::max(b, fitq_ws_bytes(*x, R));
+      auto sz = [](std::initializer_list<const FitqLin*> v) {
+        size_t n = 0;
+        for (const FitqLin* x : v) n += fitq_dcache_bytes(*x);  // (K ≥ 3072; ≥ 2048 under P1410: o too)
+        return n;
+      };
+      dc = std::max(dc, 2 * sz({&B.f.q, &B.f.k, &B.f.v, &B.f.g, &B.f.o, &B.f.gate, &B.f.up, &B.f.down}));
+    }
+    fws_bytes_ = b;
+    fws_ = dmalloc<uint8_t>(b);
+    fitq_init();
+    if (!(fitq_model().a8 || fitq_model().a8_pf)) dc = 0;
+    if (dc) dc += size_t(16) << 10;  // (each entry rounded up to 256 bytes)
+    fitq_dcache_init(dc, s_);
+    qlog::info("model", "rank %d · FITQ workspace %.1f MiB · A8 prompt decode cache %.1f MiB · server.fitq_act %s",
+               c_.rank, b / double(1 << 20), dc / double(1 << 20), fitq_act().c_str());
+  }
 
   // ---- caches
   if (patch::on(patch::kv_pool)) pool_ = std::make_unique<KvPool>(1);
@@ -167,10 +204,11 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   CUDA_CHECK(cudaDeviceSynchronize());
   qlog::ok("model", "rank %d ready · world %d · weights %.2f GiB · %d slots × %ld positions · %d rows a step · %d logit "
            "rows · %d decode-kind rows · KV G %s (%d B a row) · S bf16 (%d B) · KV pool %zu chunks · vision %s · "
-           "DFlash-2 %s · MemAvailable %.2f → %.2f GiB", c_.rank, W, W_.bytes / double(1 << 30), c_.slots, c_.ctx, MR,
+           "DFlash-2 %s · %s · MemAvailable %.2f → %.2f GiB", c_.rank, W, W_.bytes / double(1 << 30), c_.slots, c_.ctx, MR,
            c_.logit_rows, dec_rows_, kv_name(c_.kv_fmt), row_kv_, row_ring_,
            cache_->total_chunks(),
-           vis_ ? "here" : "rank 0", dfl_ ? "on" : "off", mem0, mem_available_gib(false));
+           vis_ ? "here" : "rank 0", dfl_ ? "on" : "off", W_.fitq ? W_.form.c_str() : "NVFP4 checkpoint", mem0,
+           mem_available_gib(false));
 }
 
 Engine::~Engine() {
@@ -185,13 +223,13 @@ Engine::~Engine() {
   free_model(W_);
   gemm_ws_free(gws_);
   for (void* p : {(void*)emb_g_, (void*)inv_freq_, (void*)glob_tbl_, (void*)d_vrows_, (void*)d_vmap_,
-                  (void*)d_tap_rows_})
+                  (void*)d_tap_rows_, (void*)fws_})
     if (p) cudaFree(p);
   if (b_) {
     Bufs& b = *b_;
     for (void* p : {(void*)b.CS, (void*)b.E, (void*)b.H, (void*)b.X, (void*)b.QKVG, (void*)b.Y, (void*)b.PART,
                     (void*)b.FQ, (void*)b.FQS, (void*)b.XQ, (void*)b.XQS, (void*)b.HQ, (void*)b.HS, (void*)b.Z, (void*)b.TAP, (void*)b.HR,
-                    (void*)b.LOGP, (void*)b.LOG})
+                    (void*)b.LOGP, (void*)b.LOG, (void*)b.FG, (void*)b.FU, (void*)b.FA})
       if (p) cudaFree(p);
   }
   for (auto& [n, t] : taps_) cudaFree(t.d);
@@ -209,11 +247,18 @@ void Engine::alloc_buffers() {
     buf_bytes_ += std::max<size_t>(n, 1) * sizeof(*p);
   };
   b.TAP = nullptr, b.LOGP = nullptr;
+  b.FG = b.FU = nullptr, b.FA = nullptr;
   mk(b.CS, R * kAttnFreqs), mk(b.E, R * H), mk(b.H, R * H), mk(b.X, R * H), mk(b.QKVG, R * qkvg_);
-  mk(b.Y, R * qcols_), mk(b.PART, R * H), mk(b.FQ, R * kFq), mk(b.FQS, R * kFqs);
-  mk(b.HQ, R * (ffn_r_ / 2)), mk(b.HS, R * (ffn_r_ / 16)), mk(b.Z, R * H);
-  b.XQ = b.XQS = nullptr;
-  if (patch::on(patch::proj_mx8)) mk(b.XQ, R * H), mk(b.XQS, R * (H / 32));  // P4734 (qkvg's k = H ≥ o's k)
+  if (W_.fitq) {  // the FITQ form: gate / up fp32 rows, SwiGLU bf16 rows (no NVFP4 / MXFP8 bytes)
+    mk(b.Y, R * qcols_), mk(b.PART, R * H), mk(b.Z, R * H);
+    b.FQ = b.FQS = b.HQ = b.HS = b.XQ = b.XQS = nullptr;
+    mk(b.FG, R * ffn_r_), mk(b.FU, R * ffn_r_), mk(b.FA, R * ffn_r_);
+  } else {
+    mk(b.Y, R * qcols_), mk(b.PART, R * H), mk(b.FQ, R * kFq), mk(b.FQS, R * kFqs);
+    mk(b.HQ, R * (ffn_r_ / 2)), mk(b.HS, R * (ffn_r_ / 16)), mk(b.Z, R * H);
+    b.XQ = b.XQS = nullptr;
+    if (patch::on(patch::proj_mx8)) mk(b.XQ, R * H), mk(b.XQS, R * (H / 32));  // P4734 (qkvg's k = H ≥ o's k)
+  }
   if (dfl_) mk(b.TAP, R * kTapsW);
   mk(b.HR, LR * H);
   if (c_.world > 1) mk(b.LOGP, LR * vocab_r_);  // (world 1: the head writes LOG itself)
@@ -260,12 +305,22 @@ void Engine::draft_load() {
   in.ctx_rows = kDflCtxRows;  // (its rings' K / V bf16 whatever kv_dtype: muse's DFlash-2 KV, model/dflash.h)
   dsk::Hooks hk;
   hk.embed = [this](const int* tok, int B, bf16* out, cudaStream_t s) {
+    if (W_.fitq) {  // the FITQ form: the int8row rows raw (no embed_norm), the same all-reduce
+      EmbW8 e8;
+      e8.q = W_.emb8.q, e8.scales = W_.emb8.scales, e8.v0 = W_.emb8.row0, e8.nv = W_.emb8.rows;
+      embed_gather8(tok, B, e8, out, kHidden, true, s);
+      if (c_.world > 1) pc_->all_reduce(out, size_t(B) * kHidden, false, s, false);
+      return;
+    }
     EmbW e;
     e.codes = W_.embed.codes, e.scales = W_.embed.scales, e.g = emb_g_, e.v0 = W_.embed.row0, e.nv = W_.embed.rows;
     embed_gather(tok, B, e, out, kHidden, true, s);
     if (c_.world > 1) pc_->all_reduce(out, size_t(B) * kHidden, false, s, false);
   };
-  hk.head = [this](const bf16* h, int M, float* out, cudaStream_t s) { lin_forward_f32(W_.head, h, out, M, s); };
+  hk.head = [this](const bf16* h, int M, float* out, cudaStream_t s) {
+    if (W_.fitq) fitq_head(h, kHidden, M, out, s);  // (the FITQ form: the pack's head, A16)
+    else lin_forward_f32(W_.head, h, out, M, s);
+  };
   dfl_->load(in, hk, s_);
   CUDA_CHECK(cudaStreamSynchronize(s_));
   {  // its file was read whole (dsk::st_source, 1.9 GB): its pages out of the page cache, as weights_done does for the
@@ -351,6 +406,10 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   // FFN boundaries hand layers 1 … 51 their q ‖ k ‖ v ‖ gate activation as MXFP8 in X's rows (layer.cc)
   xq_ = prefill && M >= mx8_rows() && tap_rows_.empty() && b_->XQ && !W_.L.empty() && W_.L[0].qkvg8.w &&
         patch::on(patch::qkvg_inq);
+  // P4739 (the FITQ form, A8 prompt chunks): a prompt step of ≥ 512 rows (every call of it — a lane's ≥ 512 rows — past
+  // the A8 GEMM's 64), no taps (they read x as bf16)
+  aq_ = W_.fitq && prefill && M >= 512 && tap_rows_.empty() && (fitq_model().a8 || fitq_model().a8_pf) &&
+        patch::on(patch::fitq_a8in);
   pmax_ = int(*std::max_element(end.begin(), end.end()) - 1);
   // the drafter's context rows: a decode-kind step's every row (one piece); a prefill-kind step's last ring_rows()
   // rows of each sequence (a piece each)

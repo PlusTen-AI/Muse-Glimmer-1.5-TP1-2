@@ -3,7 +3,8 @@
 // (lin_forward_f32, fp32 sums — every row bitwise the decode kernel's at any M) and muse's logit path (the head's
 // bf16 value, × 0.196 and 20·tanh(·/20) in fp32: glue logit_softcap) over hidden(), the final norm's rows every step writes for all its rows (prompt
 // steps run every row of every layer: no prompt_lp_next); this rank's vocabulary part [vocab_r_ · rank, +vocab_r_)
-// (world 1: all of it) — the records' one row gather puts the parts together in rank order.
+// (world 1: all of it) — the records' one row gather puts the parts together in rank order. The FITQ form: the pack's
+// head through fitq_head (layer.cc, kExl3Dec: A16 whatever server.fitq_act), the same soft cap.
 #include <cstdio>
 #include <stdexcept>
 
@@ -20,7 +21,8 @@ LpOut Engine::prompt_lp(int row0, const std::vector<int>& targets, int top) {
   }
   if (!lp_) lp_ = std::make_unique<Lp>(*comm_, kVocab, vocab_r_, c_.rank * vocab_r_);
   return lp_->run([this](int r0, int n, float* y, cudaStream_t s) {
-    lin_forward_f32(W_.head, hidden() + size_t(r0) * kHidden, y, n, s);
+    if (W_.fitq) fitq_head(hidden() + size_t(r0) * kHidden, kHidden, n, y, s);  // (the FITQ form: the step's head op's)
+    else lin_forward_f32(W_.head, hidden() + size_t(r0) * kHidden, y, n, s);
     logit_softcap(y, n, vocab_r_, c_.rank * vocab_r_, kVocab, s);
   }, row0, targets, top, s_);
 }
