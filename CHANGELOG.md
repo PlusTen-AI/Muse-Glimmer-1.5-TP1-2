@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.12 — 2026-12-27
+- common: server.slots default 4 → 8 (engines that set their own keep it)
+- image `mg15-plus:a7eb1ec0` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.11 — 2026-12-26
 - KV cache `[model] kv_dtype` = `fp8` by default: the 13 global layers' rows e4m3 with unit scale (saturating, read back exactly — the 1.0.x form, the common gqa library's FP8 rows) at 3,328 B a token a node at TP2 / 6,656 B at TP1; the window layers' and the drafter's rings stay bf16; `nvfp4` (Meta's form, the 1.1.0–1.1.10 default) and `bf16` remain. FP8 rows take every attention speed path the NVFP4 rows take (P2911 / P2912 / P4738 prefill, P2928–P2930 decode, P2931 halves and its cluster form). Gate TP2 6/6 against the reference with the same KV; 8K verify steps (TP2, the same run, nvfp4 → fp8): 1 × 1 37.09 → 36.90 ms, 1 × 16 39.57 → 39.64, 4 × 16 51.66 → 51.84; rounds c1 prose 47.39 → 48.24 · code 45.92 → 46.44, c4 prose 56.94 → 56.24 · code 54.66 → 57.08 (rows a round differ between the runs); KV pool ≈ 24M tokens at TP2 (was ≈ 43.6M), ≈ 10.7M at TP1 (was ≈ 19.0M)
 
