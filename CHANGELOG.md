@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.2 — 2026-12-28
+- `./start.sh download nvfp4` into a folder named after the default pack (`…-FITQ2-4.5bpw`) stops and names a folder of its own instead of filling it with Meta's NVFP4 checkpoint (common: a download variant from its own repository into the folder named after the default weights' repository stops — no other engine has such a variant); AGENTS: ~21 GB free for the weights
+- common: `./start.sh download`: a variant from its own repository into the folder named after the default weights' repository stops; bench_lite's decode items use a fixed prompt a task (decode numbers comparable across versions); FITQ unit tests at Mistral 5 Flash's shapes — outputs unchanged
+- image `mg15-plus:a7eb1ec0` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.1 — 2026-12-28
 - prompt speed of the FITQ form, each patch bitwise its base (the same weights, the same outputs: golden TP2 and TP1 unchanged, every stage): gate ‖ up and its SwiGLU as one launch (P1412 `fitq_glu`); the prompt GEMM's decode cache holds every layer's int8 weight fragments, decoded once at the first prompt after load (P4795 `fitq_dc_all`); the persistent prompt GEMM leaves one SM to the collectives' kernels, so the reduce-scatter and gather run under it (P4796 `fitq_pf_res`); the prompt rows carried between layers as the 6,880-byte int8 operand instead of 13,312-byte bf16 rows — half the gathered bytes — with the embedding writing layer 0's operand and the final norm's rows going to the head's input (P4797 `fitq_x8`). An 8,192-row chunk at position 0 on one pair 2,707 → 1,909 ms
 - memory: P4795's resident int8 weights take 11.7 GiB a node at TP2 and 23.4 GiB at TP1, and the KV pool gives up that room: TP2 79.7 → 67.7 GiB ≈ 25M → 21M tokens, TP1 70.6 → 48.2 GiB ≈ 11M → 7.5M tokens (measured at the start, the FITQ2 4.5 pack; the memory left free after start unchanged, ~20 GiB). Meta's NVFP4 checkpoint unchanged

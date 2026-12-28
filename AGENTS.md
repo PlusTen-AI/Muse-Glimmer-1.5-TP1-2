@@ -36,7 +36,7 @@ and the API key if one was set.
    - on both machines, at the same path (the usual way: `cluster.weights_on = "both"`, the default), or
    - the checkpoint on the head only (`weights_on = "head"`: the worker reads its half over the cable while loading
      and keeps only the small files at the same path); the drafter stays on each machine.
-   If not: a folder with ~20 GB free at the same path on both machines (on the head only with `weights_on = "head"`;
+   If not: a folder with ~21 GB free at the same path on both machines (on the head only with `weights_on = "head"`;
    the same path must be creatable on the worker), and whether to download now.
 3. Optional: a port other than 8888, an API key, fewer requests at once (16 on two machines, 8 on one), a smaller KV
    pool, or another KV cache form (`[model] kv_dtype`: `"nvfp4"` — Meta's engine's form, about 1.8× the tokens in the
@@ -105,7 +105,8 @@ worker too); what is already in place is kept.
 ```sh
 ./start.sh download --dry-run   # nothing fetched or changed: what each node has and what would be fetched
 ./start.sh download             # into each machine's folder (one machine: ./start-tp1.sh download)
-./start.sh download nvfp4       # instead: Meta's NVFP4 checkpoint (set paths.weights to its own folder first)
+./start.sh download nvfp4       # instead: Meta's NVFP4 checkpoint (set paths.weights to its own folder first —
+                                #   into the FITQ2 pack's folder name it stops)
 ```
 
 A rerun resumes. It ends with `[download] checkpoint on both nodes · 6 shards · 17 GiB` (NVFP4: 5 shards · 16 GiB) (one machine: on this node;
