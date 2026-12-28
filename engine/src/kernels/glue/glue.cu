@@ -313,6 +313,54 @@ __global__ void __launch_bounds__(NT) embed_out_k(const bf16* e, long lde, const
   norm_out(hv, r, w_in, t, x + m * ldx);
 }
 
+// P4797: embed_out_k's h, then x (norm_out's bf16, in shared memory) to layer 0's q ‖ k ‖ v ‖ gate A8 operand row —
+// bnda_k's tail as it is (rot128f / quant8 a 128-block a warp, S by 32 chains over the blocks and the xor butterfly)
+template <bool PDL>
+__global__ void __launch_bounds__(NT) embed_a8_k(const bf16* e, long lde, const int* vrow, const bf16* vis, long ldv,
+                                                 bf16* h, long ldh, const float* w_in, const half* sin, uint8_t* q,
+                                                 long ldq) {
+  constexpr int NKB = H / 128;
+  if constexpr (PDL) p380::enter();
+  __shared__ float red[NWARP];
+  __shared__ __align__(16) bf16 xs[H];
+  __shared__ float sb[NKB];
+  __shared__ int sab[NKB];
+  const int m = blockIdx.x, t = threadIdx.x;
+  const int vr = vrow ? vrow[m] : -1;  // uniform in the CTA
+  float hv[16];
+  if (vr >= 0) {
+    load16(vis + (long)vr * ldv, t, hv);  // a media row: the tower's row as is
+  } else {
+    load16(e + m * lde, t, hv);
+    const float r = row_rstd(hv, kGlueEps, red);  // embed_norm (weightless)
+#pragma unroll
+    for (int i = 0; i < 16; ++i) hv[i] = gk::bf16r(__fmul_rn(hv[i], r));
+  }
+  store16(h + m * ldh, t, hv);
+  const float r = row_rstd(hv, kGlueEps, red);
+  norm_out(hv, r, w_in, t, xs);  // (embed_out_k's x, into shared memory)
+  __syncthreads();
+  const int warp = t >> 5, lane = t & 31;
+  uint8_t* qr = q + m * ldq;
+  for (int kb = warp; kb < NKB; kb += NWARP) {
+    float v[4];
+    fitq::rot128f(xs, sin, kb * 128, lane, v);
+    float sc;
+    int sa;
+    const uint32_t b = fitq::quant8(v, sc, sa);
+    *reinterpret_cast<uint32_t*>(qr + kb * 128 + 4 * lane) = b;
+    if (lane == 0) sb[kb] = sc, sab[kb] = sa, reinterpret_cast<float*>(qr + H)[kb] = sc;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float ch = 0.f;
+    for (int kb = lane; kb < NKB; kb += 32) ch = __fmaf_rn(sb[kb], float(sab[kb]), ch);
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) ch = __fadd_rn(ch, __shfl_xor_sync(~0u, ch, d));
+    if (lane == 0) reinterpret_cast<float*>(qr + H)[NKB] = ch;
+  }
+}
+
 // one CTA a row, thread t = the 16-column block t: 8 code bytes, 1 scale byte
 template <bool PDL>
 __global__ void __launch_bounds__(NT) gather_k(const int* tok, EmbW w, bf16* e, long lde) {
@@ -475,6 +523,15 @@ void post_add_norm_a8(const bf16* a, long lda, const float* w_post, bf16* h, lon
   else
     row_launch(bnda_k<true, false>, bnda_k<false, false>, M, dec, s, a, lda, w_post, h, ldh, w_next, tap, ldt, sn, q,
                ldq, ab_v, ab_s);
+}
+
+void embed_out_a8(const bf16* e, long lde, const int* vrow, const bf16* vis, long ldv, bf16* h, long ldh,
+                  const float* w_in, const void* sin, uint8_t* q, long ldq, int M, bool dec, cudaStream_t s) {
+  if (M <= 0) return;
+  if (ldq % 16 || ldq < H + 4 * (H / 128) + 4 || reinterpret_cast<uintptr_t>(q) % 16 || !sin)
+    qlog::fail("glue", "embed_out_a8: ldq %ld", ldq);
+  row_launch(embed_a8_k<true>, embed_a8_k<false>, M, dec, s, e, lde, vrow, vis, ldv, h, ldh, w_in,
+             static_cast<const half*>(sin), q, ldq);
 }
 
 void rms_norm(const bf16* h, long ldh, const float* w, bf16* x, long ldx, int M, bool dec, cudaStream_t s) {

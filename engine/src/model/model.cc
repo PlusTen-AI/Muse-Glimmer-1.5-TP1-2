@@ -123,11 +123,11 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
                   // of the larger sublayer's set (≈ 199 MB): every layer cleared it, the later lanes decoded again.
                   // Cached and direct A8 GEMMs give the same bits (common test_fitqd force 11)
     hp_rows_ = std::max({c_.logit_rows, c_.slots * kDflBlock, 128});
-    size_t b = fitq_ws_bytes(W_.head8, hp_rows_), dc = 0;
+    size_t b = fitq_ws_bytes(W_.head8, hp_rows_), dc = 0, all = 0;
     for (const LayerW& B : W_.L) {
       const FitqLin* g4[4] = {&B.f.q, &B.f.k, &B.f.v, &B.f.g};
       const FitqLin* g2[2] = {&B.f.gate, &B.f.up};
-      b = std::max({b, fitq_ws_bytes_n(g4, 4, R), fitq_ws_bytes_n(g2, 2, R)});
+      b = std::max({b, fitq_ws_bytes_n(g4, 4, R), fitq_ws_bytes_n(g2, 2, R), fitq_ws_bytes_glu(B.f.gate, R)});  // (P1412)
       for (const FitqLin* x : {&B.f.q, &B.f.k, &B.f.v, &B.f.g, &B.f.o, &B.f.gate, &B.f.up, &B.f.down})
         b = std::max(b, fitq_ws_bytes(*x, R));
       auto sz = [](std::initializer_list<const FitqLin*> v) {
@@ -136,11 +136,17 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
         return n;
       };
       dc = std::max(dc, 2 * sz({&B.f.q, &B.f.k, &B.f.v, &B.f.g, &B.f.o, &B.f.gate, &B.f.up, &B.f.down}));
+      for (const FitqLin* x : {&B.f.q, &B.f.k, &B.f.v, &B.f.g, &B.f.o, &B.f.gate, &B.f.up, &B.f.down})
+        all += (fitq_dcache_bytes(*x) + 255) & ~size_t(255);  // (P4795: an entry's bytes as the cache rounds them)
     }
     fws_bytes_ = b;
     fws_ = dmalloc<uint8_t>(b);
     fitq_init();
     if (!(fitq_model().a8 || fitq_model().a8_pf)) dc = 0;
+    // P4795 fitq_dc_all (set at load): every layer's prompt linears at once — entries never dropped, so each linear is
+    // decoded at the first prompt chunk after load and read from the cache by every later chunk (TP2 11.7 GiB a rank)
+    dc_all_ = dc && patch::on(patch::fitq_dc_all);
+    if (dc_all_) dc = all;
     if (dc) dc += size_t(16) << 10;  // (each entry rounded up to 256 bytes)
     fitq_dcache_init(dc, s_);
     qlog::info("model", "rank %d · FITQ workspace %.1f MiB · A8 prompt decode cache %.1f MiB · server.fitq_act %s",
@@ -252,7 +258,7 @@ void Engine::alloc_buffers() {
   if (W_.fitq) {  // the FITQ form: gate / up fp32 rows, SwiGLU bf16 rows (no NVFP4 / MXFP8 bytes)
     mk(b.Y, R * qcols_), mk(b.PART, R * H), mk(b.Z, R * H);
     b.FQ = b.FQS = b.HQ = b.HS = b.XQ = b.XQS = nullptr;
-    mk(b.FG, R * ffn_r_), mk(b.FU, R * ffn_r_), mk(b.FA, R * ffn_r_);
+    mk(b.FG, R * ffn_r_), mk(b.FU, R * ffn_r_), mk(b.FA, R * ffn_r_), mk(b.XF, R * H);
   } else {
     mk(b.Y, R * qcols_), mk(b.PART, R * H), mk(b.FQ, R * kFq), mk(b.FQS, R * kFqs);
     mk(b.HQ, R * (ffn_r_ / 2)), mk(b.HS, R * (ffn_r_ / 16)), mk(b.Z, R * H);
@@ -274,7 +280,8 @@ void Engine::alloc_buffers() {
              buf_bytes_ / double(1 << 30), R, LR);
 }
 
-const bf16* Engine::hidden() const { return b_->X; }
+const bf16* Engine::hidden() const { return b_->XF ? b_->XF : b_->X; }
+uint8_t* Engine::x8(int r0) const { return reinterpret_cast<uint8_t*>(b_->X) + size_t(r0) * ld8(); }
 
 // ---- the drafter (model/dflash.h: the checkpoint's DFlash-2 assistant on core/drafter.h) ------------------------------
 // Its folder: init's draft_dir, else the folder of MG15_DFLASH2 (the launcher's mount of server/model.py EXTRA_FILES),
@@ -402,6 +409,9 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   if (int(lr.size()) > c_.logit_rows) qlog::fail("step", "%zu logit rows > %d", lr.size(), c_.logit_rows);
   cache_->reserve(slot, end, s_);  // (KvFull before anything changed)
   M_ = M, B_ = B, R_ = int(lr.size()), prefill_ = prefill, verify_ = verify;
+  // P4795 off at run time with the whole-model cache made at load (a test's off arm): a prompt step starts from an empty
+  // cache — every linear decoded once a step, as the two-layer cache does (stream order keeps earlier readers safe)
+  if (dc_all_ && prefill && !patch::on(patch::fitq_dc_all)) fitq_dcache_clear();
   // P4735 qkvg_inq (with P4734's copies): a prompt step of ≥ mx8_rows() rows, no taps (they read x as bf16) — the
   // FFN boundaries hand layers 1 … 51 their q ‖ k ‖ v ‖ gate activation as MXFP8 in X's rows (layer.cc)
   xq_ = prefill && M >= mx8_rows() && tap_rows_.empty() && b_->XQ && !W_.L.empty() && W_.L[0].qkvg8.w &&
@@ -410,6 +420,8 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   // the A8 GEMM's 64), no taps (they read x as bf16)
   aq_ = W_.fitq && prefill && M >= 512 && tap_rows_.empty() && (fitq_model().a8 || fitq_model().a8_pf) &&
         patch::on(patch::fitq_a8in);
+  x8_ = aq_ && patch::on(patch::fitq_x8);  // (P4797)
+  if (W_.fitq) prog_.set_row(b_->bX, ld8());
   pmax_ = int(*std::max_element(end.begin(), end.end()) - 1);
   // the drafter's context rows: a decode-kind step's every row (one piece); a prefill-kind step's last ring_rows()
   // rows of each sequence (a piece each)

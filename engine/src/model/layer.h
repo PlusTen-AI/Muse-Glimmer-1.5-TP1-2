@@ -30,9 +30,11 @@ struct Engine::Bufs {
   // [same] (down's input)
   float *FG, *FU;
   bf16* FA;
+  bf16* XF = nullptr;    // (the FITQ form) the final norm's rows 13 KiB — the head's and hidden()'s input (P4797: X's rows
+                         // may be A8 operand rows to the last layer)
   // program buffer ids
   int bCS, bE, bH, bX, bQKVG, bY, bPART, bFQ, bFQS, bHQ, bZ, bTAP, bHEAD, bGLOB, bRING;
-  int bFA = -1;          // (the FITQ form)
+  int bFA = -1, bXF = -1;  // (the FITQ form)
 };
 
 }  // namespace PLUS_NS

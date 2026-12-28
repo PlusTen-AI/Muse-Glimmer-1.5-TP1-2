@@ -31,6 +31,10 @@ void fitq_set_act(const std::string& form) {
 }
 const std::string& fitq_act() { return g_fitq_act; }
 
+// P4796: the SMs the persistent prompt GEMM leaves to the collectives (C–D 12-28 pf_timeline e2, 8192-row chunk @0,
+// medians: 1 SM 1,968 ms · 2 2,011 · 4 2,046 · 8 2,194; none 2,479 in e1)
+constexpr int kPfRes = 1;
+
 FitqModel fitq_model() {
   FitqModel m;
   m.pdl = true;
@@ -45,6 +49,7 @@ FitqModel fitq_model() {
   m.dsw = patch::on(patch::fitq_dsw);
   m.pf8n = patch::on(patch::fitq_pf8n);
   m.dws = patch::on(patch::fitq_dws);
+  m.pf_res = patch::on(patch::fitq_pf_res) ? kPfRes : 0;  // (P4796)
   return m;
 }
 

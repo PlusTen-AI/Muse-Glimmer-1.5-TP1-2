@@ -28,8 +28,32 @@ but its quality falls short of the original, so the FITQ2 4.5 pack is the one to
 > stop and ask you. Agents: start there.
 
 <!-- NUMBERS: server/bench_lite.py --std, served defaults, effort max, the FITQ2 4.5 pack (the recommended weights).
-     1.2.0: engine 1.2.0 (2026-12-28; TP2 on one pair, TP1 on one Spark). Earlier versions' numbers (Meta's NVFP4 checkpoint) are in
-     the git history of this file. -->
+     1.2.1: engine 1.2.1 (2026-12-28; TP2 on one pair, TP1 on one Spark); 1.2.0 the same day, the same machines. Earlier
+     versions' numbers (Meta's NVFP4 checkpoint) are in the git history of this file. A new version adds a table and keeps
+     the earlier ones. -->
+**Engine 1.2.1** (faster prompt reading; decode unchanged — the same decode path, bit for bit, so its numbers are 1.2.0's)
+
+| Decode tok/s (8K context · effort max · T 1.0 · 2,048 tokens) | TP2 · 1 agent | TP2 · 4 at once (total) | TP1 · 1 agent | TP1 · 4 at once (total) |
+| :--- | ---: | ---: | ---: | ---: |
+| code | 90.6 | 256.3 | 45.1 | 120.7 |
+| JSON | **112.1** | **282.7** | **55.2** | **123.9** |
+| prose | 70.2 | 209.6 | 29.6 | 110.6 |
+
+| Prefill (a cold prompt · one request) | TP2 · tok/s | TP2 · first token | TP1 · tok/s | TP1 · first token |
+| :--- | ---: | ---: | ---: | ---: |
+| 16K | **3,648** | 5.4 s | **2,099** | 9.3 s |
+| 32K | 3,619 | 10.8 s | 2,025 | 19.3 s |
+| 64K | 3,443 | 18.9 s | 1,913 | 34.0 s |
+| 128K | 3,032 | 43.0 s | 1,656 | 78.8 s |
+
+**1M context per request · two Sparks: 16 requests at once, a shared KV pool of ≈ 21M tokens · one
+Spark: 8 at once, ≈ 7.5M tokens.**
+
+<details>
+<summary>Earlier: 1.2.0</summary>
+
+**Engine 1.2.0**
+
 | Decode tok/s (8K context · effort max · T 1.0 · 2,048 tokens) | TP2 · 1 agent | TP2 · 4 at once (total) | TP1 · 1 agent | TP1 · 4 at once (total) |
 | :--- | ---: | ---: | ---: | ---: |
 | code | 90.6 | 256.3 | 45.1 | 120.7 |
@@ -43,8 +67,9 @@ but its quality falls short of the original, so the FITQ2 4.5 pack is the one to
 | 64K | 2,701 | 24.1 s | 1,718 | 37.8 s |
 | 128K | 2,403 | 54.3 s | 1,508 | 86.5 s |
 
-**1M context per request · two Sparks: 16 requests at once, a shared KV pool of ≈ 25M tokens · one
-Spark: 8 at once, ≈ 11M tokens.**
+KV pool ≈ 25M tokens on two Sparks, ≈ 11M on one.
+
+</details>
 
 ```sh
 git clone https://github.com/PlusTen-AI/Muse-Glimmer-1.5-TP1-2.git && cd Muse-Glimmer-1.5-TP1-2
@@ -55,7 +80,7 @@ cp serve.local.toml.example serve.local.toml   # the weights' folder; two Sparks
 ./stop.sh          # drains, stops the server running here (TP1 or TP2), reports that nothing is left behind
 ```
 
-**Engine: Plus 1.2.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -76,8 +101,10 @@ cp serve.local.toml.example serve.local.toml   # the weights' folder; two Sparks
   global attention, the DFlash-2 drafter, the vision tower.
 - **One Spark or two.** One Spark runs the whole model with no cable and no collectives (`./start-tp1.sh`); two
   share each layer over their ConnectX-7 cable for more speed and room. The same build and the same rules on both.
-- **Room to spare.** 18.0 GB of weights leave a shared KV pool of about 25M tokens on two Sparks — 16 agents at
-  once — and about 11M on one — 8 at once — each up to the full 1M context.
+- **Room to spare.** 18.0 GB of weights leave a shared KV pool of about 21M tokens on two Sparks — 16 agents at
+  once — and about 7.5M on one — 8 at once — each up to the full 1M context. (Since 1.2.1 the prompt path keeps every
+  layer's decoded int8 weights resident — 11.7 GiB a node on two Sparks, 23.4 GiB on one — for faster prompt reading;
+  the pool gives up that room: it was about 25M / 11M tokens in 1.2.0.)
 - **1M context, agent-ready.** Prefix reuse across turns (even when the client drops the last reasoning), tool calls
   and reasoning parsed on the stream, `tool_choice` required / named forced, reasoning efforts mapped onto the
   template's low / medium / high / xhigh, copy drafts of up to 64 tokens a round when a reply rewrites a file, OpenAI
@@ -129,7 +156,7 @@ The FITQ2 4.5 pack changes the weights and their linears' activations (bold); th
 <!-- CKPT: serve.model.toml [paths] weights_repo / weights_revision, server/model.py VARIANTS and EXTRA_FILES name the same files. -->
 | Weights | download | on | KV pool |
 | :--- | ---: | ---: | ---: |
-| **[`karwin7664/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw) @ `1b552f09`** (recommended, the default) | **18.0 GB** | each node | TP2 **≈ 25M tokens** · TP1 **≈ 11M tokens** |
+| **[`karwin7664/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw) @ `1b552f09`** (recommended, the default) | **18.0 GB** | each node | TP2 **≈ 21M tokens** · TP1 **≈ 7.5M tokens** |
 | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) @ `10be8b0a` (Meta's, `./start.sh download nvfp4`) | 17.43 GB | each node | TP2 ≈ 24M tokens · TP1 ≈ 10.7M tokens |
 | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) @ `29586efd` (DFlash-2, both) | **1.87 GB** | each node | — |
 <!-- /CKPT -->
@@ -164,7 +191,7 @@ The FITQ2 4.5 pack changes the weights and their linears' activations (bold); th
 
 ## Performance
 
-<!-- NUMBERS (continued): server/bench_lite.py --std, the same runs as the tables at the top. -->
+<!-- NUMBERS (continued): server/bench_lite.py --std, the same runs as the decode table at the top (1.2.0's; decode unchanged in 1.2.1). -->
 The tables at the top: `server/bench_lite.py --std` on one pair (TP2) and on one Spark (TP1), served defaults, the
 FITQ2 4.5 pack — answers of 2,048 tokens after an 8K-token context with effort max, then cold prompts of 16K to 128K
 read alone (16K: the median of three).
@@ -181,8 +208,8 @@ read alone (16K: the median of three).
   ConnectX-7 cable**, IPv4 on the CX7 interfaces, RoCE v2; both rails of the port are found and used by themselves.
 - **Docker** with the **NVIDIA Container Toolkit** on each, **Python ≥ 3.11** on the hosts (standard library only;
   nothing is installed on the hosts); with two, **key-based ssh** from the head to the worker.
-- **The whole machine**: no other GPU process — TP2 with its 80 GiB pool leaves about 19 GiB available on the
-  head and 22 GiB on the worker (the head holds the vision tower); TP1 with its 71 GiB pool about 20 GiB (with less
+- **The whole machine**: no other GPU process — TP2 with its 68 GiB pool leaves about 20 GiB available on the
+  head and 22 GiB on the worker (the head holds the vision tower); TP1 with its 48 GiB pool about 19 GiB (with less
   room the pool is smaller); the weights and the drafter (19.9 GB) and ~25 GB for the image on each disk.
 
 ## Settings
@@ -200,7 +227,7 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port; with a key, `/v1/*` needs `Authorization: Bearer <key>` |
 | `server.slots` | `16` (TP1 `8`) | Requests served at the same time |
 | `server.context` | `1048576` | Tokens a request at most (the model's limit) |
-| `server.kv_pool_gib` | `81` (TP1 `72`) | The shared KV pool, GiB a node, at most — the start keeps ~20 GiB free, so it measured 79.7 GiB ≈ 25M tokens (TP1 70.6 GiB ≈ 11M) with the FITQ2 4.5 pack; `0` = all the room |
+| `server.kv_pool_gib` | `81` (TP1 `72`) | The shared KV pool, GiB a node, at most — the start keeps ~20 GiB free, so with the FITQ2 4.5 pack (its prompt path's resident int8 weights: 11.7 GiB a node, TP1 23.4) it measured 67.7 GiB ≈ 21M tokens (TP1 48.2 GiB ≈ 7.5M); `0` = all the room |
 | `model.kv_dtype` | `fp8` | The KV cache: `fp8` (the global layers e4m3, the window layers bf16), `nvfp4` (Meta's form: the global layers NVFP4 — about 1.8× the tokens in the pool) or `bf16` (every layer bf16: twice the bytes a token, half the tokens) |
 | `model.ablit` | `""` | `"on"`: OpenUncensored's refusal edit at run time (README "Weights") |
 | `decode.draft` | `true` | Speculative decoding with the DFlash-2 drafter (`false`: plain decoding, the drafter not loaded) |

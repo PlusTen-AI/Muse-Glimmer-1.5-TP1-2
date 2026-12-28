@@ -250,6 +250,13 @@ class Engine {
   // P4739 fitq_a8in (the FITQ form): this prompt step's boundaries write X's rows as the next FITQ linears' A8 operand
   // (attn.out → gate ‖ up, ffn.out → the next q ‖ k ‖ v ‖ gate; common FitqOp8), which read it there
   bool aq_ = false;
+  // P4797 fitq_x8 (with aq_): X's rows are the A8 operand rows themselves, kOp8Row bytes apart (Program::set_row: the
+  // lanes' SP gathers move those bytes, not the bf16 row's) — embed.out writes layer 0's too; the final norm's rows go to
+  // XF (the head's input) in every step
+  bool x8_ = false;
+  static constexpr long kOp8Row = (kHidden + 4 * (kHidden / 128) + 4 + 15) / 16 * 16;  // [a 6656][s 52 × 4][S 4] → 6880
+  uint8_t* x8(int r0) const;  // X's row r0 as the A8 operand (aq_: stride kOp8Row under x8_, else the bf16 row's 13,312)
+  long ld8() const { return x8_ ? kOp8Row : long(kHidden) * 2; }
   bool xq_ = false;  // P4735 qkvg_inq: this prompt step's FFN boundaries write X's rows as the next q ‖ k ‖ v ‖ gate's MXFP8
   std::vector<int> lmax_;
   struct Seg {  // the ctx op's pieces: taps rows [row, row + n) with meta rows [meta, meta + n)
@@ -287,6 +294,7 @@ class Engine {
   void fitq_head(const bf16* x, long ldx, int M, float* y, cudaStream_t s);
   uint8_t* fws_ = nullptr;
   size_t fws_bytes_ = 0;
+  bool dc_all_ = false;  // P4795 at load: the decode cache holds every layer's prompt linears (model.cc)
   int hp_rows_ = 0;
   void alloc_buffers();
   void draft_load();

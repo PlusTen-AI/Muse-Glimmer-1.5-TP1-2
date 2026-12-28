@@ -58,6 +58,13 @@ engine loads whichever form the table holds (`model/load_fitq.cc`). No setting, 
 | vision tower, adapter, projection | linears and the position table `packed` fq6; biases, norms, patch embedding BF16 | the tower's linears by the FITQ library in the prompt-chunk kind (A8 under `a8_prefill`) with their bf16 biases; the position table decoded at load as FITQ's reader does; the rest of the tower code as above |
 | DFlash-2 drafter | the NVFP4 checkpoint's assistant | unchanged; it reads the pack's embedding and head |
 
+Prompt chunks (1.2.1, each the same bits as the plain form): gate ‖ up and its SwiGLU in one launch with the same
+operations, the gate's fp32 values kept per CTA (`fitq_glu_n`); every layer's int8 weight fragments decoded once, at
+the first prompt after load, and kept resident for every later chunk (11.7 GiB a rank at TP2, 23.4 GiB at TP1 — the KV
+pool gets that much less); the persistent prompt GEMM leaves one SM so the collectives' kernels run under it; the rows
+between layers carried as the next linears' int8 operand (6,880 B a row instead of 13,312 B of bf16), the embedding
+writing layer 0's and the final norm writing the head's bf16 input.
+
 The KV cache, the attention, the norms' arithmetic and every serving rule are the NVFP4 form's. The gate's reference
 for this form is `tools/ref/mg15_ref.py --model <pack> --fitq-act a16 | a8_prefill` (`tools/ref/mg15_fitq_ref.py`):
 the same muse arithmetic with the pack's linears in the library's A16 / A8 arithmetic, so the gate holds this form to
@@ -86,8 +93,8 @@ layer passes through, with no NCCL, no cable and no transport. Prefill lanes (P2
 sequence-parallel projections (P261) need two ranks and are off. The sums a TP2 rank splits in two partials run whole
 here, so TP1 is its own engine to the last bits — deterministic and batch-invariant like TP2, held to the same
 reference gate and to its own stage hashes (`golden/golden-tp1.json`). The engine took about 23 GiB of the node
-before its caches at 1.0.0 (measured at an 8,192-row chunk; 1.1.0's MXFP8 copy of the prompt projections adds ≈ 4.3); TP1 serves 8 slots and a 72 GiB pool (`serve.model.toml`
-`[world.1.server]`). The drafter's verify lengths use a round-cost table measured at world 1.
+before its caches at 1.0.0 (measured at an 8,192-row chunk; 1.1.0's MXFP8 copy of the prompt projections adds ≈ 4.3); TP1 serves 8 slots and a pool of at most 72 GiB (`serve.model.toml`
+`[world.1.server]`; the FITQ2 4.5 pack measured 48.2 GiB at the 1.2.1 start, its resident prompt weights' 23.4 GiB first). The drafter's verify lengths use a round-cost table measured at world 1.
 
 ## The layer
 
@@ -162,11 +169,13 @@ output passes a weightless RMSNorm first (media rows are taken as they come from
   bf16 6,656 / 13,312 B).
   The pool is a GiB budget, at most 81 / 72 GiB (`serve.model.toml` `[world.N.server]`; the start also keeps
   `memory_free_gib 20` free, and the window and drafter rings come out of the pool too, so the memory left after start
-  is unchanged by the KV form) so every node gets the same pool, shared by the 16 (TP1 8) slots — at FP8 77.1 GiB ≈
-  24.15M tokens at TP2 (measured at a 1.1.11 start on a pair with 1.56 GiB less memory a node; 80.0 GiB ≈ 24.5M) and
-  70.3 GiB ≈ 10.7M at TP1 (estimate; NVFP4: 80.0 GiB ≈ 43.6M and 70.3 GiB ≈ 19.0M, measured at the 1.1.0 start, with
-  P4734's weight copy loaded). A request is placed when the pool holds its prompt and its
-  output reservation.
+  is unchanged by the KV form) so every node gets the same pool, shared by the 16 (TP1 8) slots. The FITQ2 4.5 pack
+  at FP8: 67.7 GiB ≈ 21.2M tokens at TP2 and 48.2 GiB ≈ 7.5M at TP1 (measured at the 1.2.1 start: P4795's resident
+  int8 weights of the prompt GEMMs take 11.7 / 23.4 GiB first — 1.2.0, without them: 79.7 GiB ≈ 25.0M and 70.6 GiB ≈
+  11.0M). Meta's NVFP4 checkpoint at FP8: 77.1 GiB ≈ 24.15M tokens at TP2 (measured at a 1.1.11 start on a pair with
+  1.56 GiB less memory a node; 80.0 GiB ≈ 24.5M) and 70.3 GiB ≈ 10.7M at TP1 (estimate; its NVFP4 KV: 80.0 GiB ≈ 43.6M
+  and 70.3 GiB ≈ 19.0M, measured at the 1.1.0 start, with P4734's weight copy loaded). A request is placed when the
+  pool holds its prompt and its output reservation.
 - What only moves forward has a fixed size, mapped at a slot's first step: the 39 window layers' bf16 rings (2,048 + 64
   rows: 40.2 MiB a slot a rank at TP2, 80.4 at TP1) and the drafter's five bf16 rings (2,048 + 16 + 64 rows: 21.3 /
   42.5 MiB). Every cache row is positional — a rejected verify row is
@@ -180,7 +189,7 @@ output passes a weightless RMSNorm first (media rows are taken as they come from
   node has under 3 GiB available and get HTTP 503 under 2 GiB; the start checks each rank after the pool with the
   graphs, the HTTP process (1.9 GiB on rank 0: measured, the high-water of rendering and tokenizing a 1M-token prompt)
   and a dip reserved; after a minute idle the engine gives back what serving took beyond its warm-up. Measured at ready
-  with the served pools: TP2 19.8 GiB available on the head, 22.0 on the worker; TP1 20.3–20.5 GiB.
+  with the served pools (1.2.1, the FITQ2 4.5 pack): TP2 19.8 GiB available on the head, 22.4 on the worker; TP1 19.2 GiB.
 
 ## Speculative decoding (`engine/src/model/dflash.{h,cc}`, `model/dfl_len.h`)
 

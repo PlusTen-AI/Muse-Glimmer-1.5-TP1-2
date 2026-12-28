@@ -152,7 +152,8 @@ slots = 16
 # GiB: the KV forms change what it holds, not what it takes (the S / drafter rings come out of it too), so the value
 # stays with kv_dtype fp8 and its bf16 rings (1.1.11, 12-26) — 16 slots' rings 0.96 GiB, the rest at 3,328 B a token:
 # measured 12-26 ≈ 24.15M tokens a rank (a pool of 77.1 GiB on a pair with 1.56 GiB less MemTotal a node; the full 80
-# GiB ≈ 24.5M, estimate); nvfp4 at 1,872 B: measured 12-23 ≈ 44.15M
+# GiB ≈ 24.5M, estimate); nvfp4 at 1,872 B: measured 12-23 ≈ 44.15M. The FITQ2 4.5 pack (1.2.1): its prompt GEMMs'
+# resident int8 weights (P4795) take 11.7 GiB first, so memory_free_gib 20 gives 67.7 GiB ≈ 21.2M tokens (measured)
 kv_pool_gib = 81.0
 
 [world.1.server]
@@ -160,5 +161,6 @@ slots = 8
 # the pool measured at world 1 (S3 srv1, D alone 12-19): memory_free_gib 20 gave 72.8 GiB and MemAvailable 19.7 GiB
 # after ready — fixed here so every node gets the same pool (memory_free_gib still applies). The same value with
 # kv_dtype fp8 (as world 2) — 8 slots' rings 0.96 GiB, the rest at 6,656 B a token: ≈ 10.9M tokens (estimate from
-# nvfp4's measured 12-23 ≈ 19.44M at 3,744 B)
+# nvfp4's measured 12-23 ≈ 19.44M at 3,744 B). The FITQ2 4.5 pack (1.2.1): P4795's resident int8 weights take 23.4
+# GiB first, so memory_free_gib 20 gives 48.2 GiB ≈ 7.5M tokens (measured)
 kv_pool_gib = 72.0

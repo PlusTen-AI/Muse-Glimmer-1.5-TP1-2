@@ -151,10 +151,10 @@ tail -f start.log
 
 It ends with `[start] ready · N s · http://<head>:8888/v1` (the first start includes the image build, with two
 machines its copy to the worker, and the engine's build; a later start about a minute). Two machines, before it:
-`[kv pool] rank0 · … · 79.7 GiB · ≈ 25M tokens …` and `[serve] … · 16 slots · KV pool 79.7 GiB · ≤ 1,048,576 tokens a
+`[kv pool] rank0 · … · 67.7 GiB · ≈ 21.2M tokens …` and `[serve] … · 16 slots · KV pool 67.7 GiB · ≤ 1,048,576 tokens a
 request · chunk 8192 · 15 drafts a round …` (as measured on two DGX Sparks; a pool well below that: report it). One machine:
 `[start] link · world 1: one node, no link`, `[comm] rank0 · TP1 · one GPU — no NCCL, no transport …`, then
-`[kv pool] rank0 · … · 70.6 GiB · ≈ 11.0M tokens · MemAvailable now …` and `[serve] … · 8 slots · KV pool 70.6 GiB · ≤
+`[kv pool] rank0 · … · 48.2 GiB · ≈ 7.5M tokens · MemAvailable now …` and `[serve] … · 8 slots · KV pool 48.2 GiB · ≤
 1,048,576 tokens a request …` (as measured on one DGX Spark; a pool well below that: report it). If a rank stops, the server goes down
 (two machines: both) and the line names the log folder (`.work/results/serve/`, one machine
 `.work/results/serve-tp1/`); read the last lines there and report them.

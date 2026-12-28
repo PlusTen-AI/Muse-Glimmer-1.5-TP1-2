@@ -121,6 +121,10 @@ void post_add_norm_mx8(const bf16* a, long lda, const float* w_post, bf16* h, lo
 void post_add_norm_a8(const bf16* a, long lda, const float* w_post, bf16* h, long ldh, const float* w_next, bf16* tap,
                       long ldt, const void* sin, uint8_t* q, long ldq, int M, bool dec, cudaStream_t s,
                       const float* ab_v = nullptr, float ab_s = 0.f);
+// P4797: embed_out's h, and x as layer 0's q ‖ k ‖ v ‖ gate A8 operand row instead of bf16 (post_add_norm_a8's operand
+// form and arithmetic on embed_out's bf16 x; q, ldq as there)
+void embed_out_a8(const bf16* e, long lde, const int* vrow, const bf16* vis, long ldv, bf16* h, long ldh,
+                  const float* w_in, const void* sin, uint8_t* q, long ldq, int M, bool dec, cudaStream_t s);
 
 // x = bf16(rms(h, 1e-5) · w) (no add; e.g. the final norm over rows already summed)
 void rms_norm(const bf16* h, long ldh, const float* w, bf16* x, long ldx, int M, bool dec, cudaStream_t s);

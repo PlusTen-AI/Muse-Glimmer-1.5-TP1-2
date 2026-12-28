@@ -340,7 +340,8 @@ void Engine::build_program() {
 // member bitwise its own fitq_linear call) into QKVG's column ranges; attn.o, ffn.down = fitq_linear (bf16 out, the
 // partial then its all-reduce as before); ffn.gu = gate and up with fp32 outputs into FG / FU, then SwiGLU on the fp32
 // halves bf16(fl(fl(g / fl(1 + e^−g)) · u)) into FA (glue swiglu_f32: muse's fused gate ‖ up epilogue, the NVFP4 form's
-// glu_f32 — the reference tools/ref/mg15_fitq_ref.py); the head = the fq6 head (fitq_head). Step kinds: prompt chunks kExl3Prefill (A8 under server.fitq_act a8_prefill / a8), every other step
+// glu_f32 — the reference tools/ref/mg15_fitq_ref.py; P1412: the same operations in the pair's GEMM, common
+// fitq_glu_n); the head = the fq6 head (fitq_head). Step kinds: prompt chunks kExl3Prefill (A8 under server.fitq_act a8_prefill / a8), every other step
 // kExl3Dec (A16); the head always kExl3Dec (Mistral 5 Flash's head op: the logits' form whatever fitq_act — a prompt's
 // first token A16 like its decode). The boundaries without P4733 / P4735 (their outputs are NVFP4 / MXFP8 operands);
 // the embedding from the int8row table (glue embed_gather8).
@@ -361,6 +362,7 @@ void Engine::build_program_fitq() {
   b.bX = p.buf("X", b.X, H2), b.bQKVG = p.buf("QKVG", b.QKVG, long(qkvg_) * 2), b.bY = p.buf("Y", b.Y, long(qcols_) * 2);
   b.bPART = p.buf("PART", b.PART, H2);
   b.bFA = p.buf("FA", b.FA, long(ffn_r_) * 2);  // (FG / FU: ffn.gu's private rows)
+  b.bXF = p.buf("XF", b.XF, H2);                 // (the final norm's rows: the last ffn.out → the head)
   b.bFQ = b.bFQS = b.bHQ = -1;
   b.bZ = p.buf("Z", b.Z, H2);
   b.bTAP = b.TAP ? p.buf("TAP", b.TAP, long(kTapsW) * 2) : -1;
@@ -396,8 +398,9 @@ void Engine::build_program_fitq() {
     const int kv = kAttnHd * kvh_;
     const FitqCall cs[4] = {{&f.q, x, H, y, qkvg_}, {&f.k, x, H, y + qcols_, qkvg_},
                             {&f.v, x, H, y + qcols_ + kv, qkvg_}, {&f.g, x, H, y + qcols_ + 2 * kv, qkvg_}};
-    if (aq_ && c.layer > 0) {  // P4739: the previous FFN boundary wrote X's rows as this A8 operand
-      const FitqOp8 op{R0(c, b.X, H), H * 2};
+    if (aq_ && (c.layer > 0 || x8_)) {  // P4739: the previous FFN boundary (P4797: embed.out too) wrote X's rows as
+                                        // this A8 operand
+      const FitqOp8 op{x8(c.r0), int(ld8())};
       if (!fitq_linear_n(cs, 4, fk(), c.n, c.s, fws_, &op))
         qlog::fail("fitq", "L%d q ‖ k ‖ v ‖ gate: the A8 operand in X not taken (%d rows)", c.layer, c.n);
     } else {
@@ -448,8 +451,8 @@ void Engine::build_program_fitq() {
     const LayerW& w = LW(c);
     if (tapping(c)) tap(tl(c, "y"), b.PART, H * 2, {H}, 0, c.s);
     if (aq_)  // P4739: x as gate ‖ up's A8 operand in X's rows (glue post_add_norm_a8)
-      post_add_norm_a8(R0(c, b.PART, H), H, w.n_pa, R0(c, b.H, H), H, w.n_pf, nullptr, 0, w.f.gate.sin,
-                       reinterpret_cast<uint8_t*>(R0(c, b.X, H)), H * 2, c.n, !prefill_, c.s, w.ab_pa, w.ab_s_pa);
+      post_add_norm_a8(R0(c, b.PART, H), H, w.n_pa, R0(c, b.H, H), H, w.n_pf, nullptr, 0, w.f.gate.sin, x8(c.r0),
+                       ld8(), c.n, !prefill_, c.s, w.ab_pa, w.ab_s_pa);
     else
       post_add_norm(R0(c, b.PART, H), H, w.n_pa, R0(c, b.H, H), H, w.n_pf, R0(c, b.X, H), H, nullptr, 0, c.n, !prefill_,
                     c.s, w.ab_pa, w.ab_s_pa);
@@ -468,7 +471,11 @@ void Engine::build_program_fitq() {
     FitqCall cs[2] = {{&f.gate, x, H, nullptr, ffn_r_}, {&f.up, x, H, nullptr, ffn_r_}};
     cs[0].yf = g, cs[1].yf = u;
     if (aq_) {  // P4739: the attention boundary wrote X's rows as this A8 operand
-      const FitqOp8 op{x, H * 2};
+      const FitqOp8 op{x8(c.r0), int(ld8())};
+      // P1412: the SwiGLU in the pair's GEMM (the fp32 halves not written; same bits) when the library takes the call
+      if (prefill_ && patch::on(patch::fitq_glu) &&
+          fitq_glu_n(cs, fk(), c.n, R0(c, b.FA, ffn_r_), ffn_r_, c.s, fws_, &op))
+        return;
       if (!fitq_linear_n(cs, 2, fk(), c.n, c.s, fws_, &op))
         qlog::fail("fitq", "L%d gate ‖ up: the A8 operand in X not taken (%d rows)", c.layer, c.n);
     } else if (!(prefill_ && fitq_linear_n(cs, 2, fk(), c.n, c.s, fws_))) {
@@ -486,7 +493,7 @@ void Engine::build_program_fitq() {
   dn.weights = [this, fw](int L, std::vector<L2Range>& v) { fw(W_.L[L].f.down, v); };
   ar(dn, b.bZ, 1);
   auto out = [&](bool last, int tap_i) {
-    std::vector<int> wr{b.bH, b.bX};
+    std::vector<int> wr{b.bH, last ? b.bXF : b.bX};  // (the last layer: the final norm's rows to XF)
     if (tap_i >= 0) wr.push_back(b.bTAP);
     POp o = op("ffn.out", {b.bZ, b.bH}, wr, Rows::kRep);
     o.sp = true;
@@ -498,13 +505,13 @@ void Engine::build_program_fitq() {
       bf16* tp = tap_i >= 0 ? b.TAP + size_t(tap_i) * H + size_t(c.r0) * kTapsW : nullptr;
       if (aq_ && !last)  // P4739: x as the next q ‖ k ‖ v ‖ gate's A8 operand in X's rows
         post_add_norm_a8(R0(c, b.Z, H), H, w.n_pff, R0(c, b.H, H), H, wn, tp, kTapsW, W_.L[c.layer + 1].f.q.sin,
-                         reinterpret_cast<uint8_t*>(R0(c, b.X, H)), H * 2, c.n, !prefill_, c.s, w.ab_pff, w.ab_s_pff);
+                         x8(c.r0), ld8(), c.n, !prefill_, c.s, w.ab_pff, w.ab_s_pff);
       else
-        post_add_norm(R0(c, b.Z, H), H, w.n_pff, R0(c, b.H, H), H, wn, R0(c, b.X, H), H, tp, kTapsW, c.n, !prefill_,
-                      c.s, w.ab_pff, w.ab_s_pff);
+        post_add_norm(R0(c, b.Z, H), H, w.n_pff, R0(c, b.H, H), H, wn, R0(c, last ? b.XF : b.X, H), H, tp, kTapsW,
+                      c.n, !prefill_, c.s, w.ab_pff, w.ab_s_pff);
       if (tapping(c)) {
         tap(tl(c, "h"), b.H, H * 2, {H}, 0, c.s);
-        if (last) tap("hN", b.X, H * 2, {H}, 0, c.s);
+        if (last) tap("hN", b.XF, H * 2, {H}, 0, c.s);
       }
     };
     return o;
@@ -551,8 +558,12 @@ void Engine::build_program_fitq() {
     eo.run = [=](const PCtx& c) {
       Bufs& b = *b_;
       if (tapping(c)) tap("embed_raw", b.E, H * 2, {H}, 0, c.s);
-      embed_out(R0(c, b.E, H), H, nv_ ? d_vmap_ + c.r0 : nullptr, b.E, H, R0(c, b.H, H), H, W_.L[0].n_in,
-                R0(c, b.X, H), H, c.n, !prefill_, c.s);
+      if (x8_)  // P4797: layer 0's q ‖ k ‖ v ‖ gate A8 operand in X's rows (glue embed_out_a8)
+        embed_out_a8(R0(c, b.E, H), H, nv_ ? d_vmap_ + c.r0 : nullptr, b.E, H, R0(c, b.H, H), H, W_.L[0].n_in,
+                     W_.L[0].f.q.sin, x8(c.r0), ld8(), c.n, !prefill_, c.s);
+      else
+        embed_out(R0(c, b.E, H), H, nv_ ? d_vmap_ + c.r0 : nullptr, b.E, H, R0(c, b.H, H), H, W_.L[0].n_in,
+                  R0(c, b.X, H), H, c.n, !prefill_, c.s);
       if (tapping(c)) tap("embed", b.H, H * 2, {H}, 0, c.s);
     };
     pre.push_back(eo);
@@ -571,11 +582,11 @@ void Engine::build_program_fitq() {
       };
       post.push_back(dc);
     }
-    POp hd = op("head", {b.bX}, {b.bHEAD}, Rows::kWhole);
+    POp hd = op("head", {b.bXF}, {b.bHEAD}, Rows::kWhole);
     hd.run = [=](const PCtx& c) {
       Bufs& b = *b_;
       float* lg = solo ? b.LOG : b.LOGP;
-      gather_rows(b.X, H * 2, d_lr_, R_, b.HR, H * 2, H * 2, c.s);
+      gather_rows(b.XF, H * 2, d_lr_, R_, b.HR, H * 2, H * 2, c.s);
       fitq_head(b.HR, H, R_, lg, c.s);
       logit_softcap(lg, R_, vocab_r_, c_.rank * vocab_r_, kVocab, c.s);  // (bf16 head value, fp32 × 0.196, softcap)
     };
