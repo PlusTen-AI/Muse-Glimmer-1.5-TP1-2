@@ -149,7 +149,9 @@ def draft_args(S):
         import settings  # (server/settings.py, stdlib only)
         S = settings.defaults(world=w)[0]
     slots = int(S["server"]["slots"])
-    rmax = dspark_cost.rmax_of(slots, DRAFTS)
+    dc = S.get("decode", {})  # (decode.copy_shared: a shared round's copies reach the logit rows — max(slots × (drafts
+    # + 1), copy_rows); the table's values for R ≤ slots × (drafts + 1) are the same either way)
+    rmax = dspark_cost.rmax_of(slots, DRAFTS, dc.get("copy_rows", 0) if dc.get("copy") and dc.get("copy_shared") else 0)
     vm, rm = ROUND_VERIFY_MS_W.get(w, ROUND_VERIFY_MS), ROUND_REST_MS_W.get(w, ROUND_REST_MS)
     if w in ROUND_VERIFY_MS_FITQ_W and weights_form(S)[0] == "fitq":  # (the FITQ form's own steps)
         vm, rm = ROUND_VERIFY_MS_FITQ_W[w], ROUND_REST_MS_FITQ_W[w]

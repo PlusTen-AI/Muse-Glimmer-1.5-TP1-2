@@ -34,6 +34,11 @@ struct DflLenSeq {
   int drafts = 0;
   int cap = 0;                // > 0: at most cap tokens this round
   bool prob = false;          // drawn drafts (temp > 0)
+  // a copy in a shared round (P168, decode.copy_shared — the binding's spec_round_copy): its drafts are copied tokens
+  // without q probabilities, verified whole (≤ cap − 1: one-hot drafts at any temperature); with a table its rows count
+  // in the round (each copied token as one expected token) and the others' rows are picked beside them; without one the
+  // others keep their own stopping rule
+  bool copy = false;
 };
 
 // the engine's cost model (MODEL: measured — step_prof of the verify + the draft at B sequences and R rows; nothing set:
@@ -51,13 +56,17 @@ inline std::vector<int> dfl_lengths(const std::vector<DflLenSeq>& q, const DflCo
                                     const float* thg = nullptr) {
   const int B = int(q.size()), W = c.rmax + 1;
   std::vector<int> n(B);
+  int R = B;
+  float E = float(B);  // every sequence emits a token (its first verify row's); a copy's rows whole
   for (int b = 0; b < B; b++) {
-    n[b] = std::max(0, std::min(q[b].drafts, kDflLenMax));
-    if (q[b].cap > 0 && !q[b].prob) n[b] = std::max(0, std::min(n[b], q[b].cap - 1));
+    n[b] = std::max(0, q[b].copy ? q[b].drafts : std::min(q[b].drafts, kDflLenMax));
+    if (q[b].cap > 0 && (q[b].copy || !q[b].prob)) n[b] = std::max(0, std::min(n[b], q[b].cap - 1));
+    if (q[b].copy) R += n[b], E += float(n[b]);
   }
-  if (!c.on() || !B || size_t(B) * W > c.ms.size() || B > c.rmax) {
+  if (!c.on() || !B || size_t(B) * W > c.ms.size() || R > c.rmax) {
     if (!th) return n;
     for (int b = 0; b < B; b++) {  // each sequence by its own stopping rule (draft 1 always)
+      if (q[b].copy) continue;
       const float* t = !q[b].prob && thg ? thg : th;
       int k = std::min(n[b], 1);
       float pr = 1.f;
@@ -71,8 +80,6 @@ inline std::vector<int> dfl_lengths(const std::vector<DflLenSeq>& q, const DflCo
     return n;
   }
   const float* ms = c.ms.data() + size_t(B - 1) * W;
-  int R = B;
-  float E = float(B);            // every sequence emits a token (its first verify row's)
   std::vector<float> p(B, 1.f);  // Π_{i ≤ k_b} qp_i of the drafts picked so far
   std::vector<int> k(B, 0), pick;
   float best = E / ms[R];
@@ -81,7 +88,7 @@ inline std::vector<int> dfl_lengths(const std::vector<DflLenSeq>& q, const DflCo
     int s = -1;
     float g = -1.f;
     for (int b = 0; b < B; b++)
-      if (k[b] < n[b]) {
+      if (!q[b].copy && k[b] < n[b]) {
         const float v = p[b] * c.rate[k[b] + 1];
         if (v > g) g = v, s = b;
       }
@@ -92,6 +99,8 @@ inline std::vector<int> dfl_lengths(const std::vector<DflLenSeq>& q, const DflCo
     best = E / ms[R], bm = pick.size();
   }
   std::vector<int> out(B, 0);
+  for (int b = 0; b < B; b++)
+    if (q[b].copy) out[b] = n[b];
   for (size_t i = 0; i < bm; i++) out[pick[i]]++;
   return out;
 }

@@ -80,7 +80,7 @@ cp serve.local.toml.example serve.local.toml   # the weights' folder; two Sparks
 ./stop.sh          # drains, stops the server running here (TP1 or TP2), reports that nothing is left behind
 ```
 
-**Engine: Plus 1.2.2** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.3** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -107,7 +107,7 @@ cp serve.local.toml.example serve.local.toml   # the weights' folder; two Sparks
   the pool gives up that room: it was about 25M / 11M tokens in 1.2.0.)
 - **1M context, agent-ready.** Prefix reuse across turns (even when the client drops the last reasoning), tool calls
   and reasoning parsed on the stream, `tool_choice` required / named forced, reasoning efforts mapped onto the
-  template's low / medium / high / xhigh, copy drafts of up to 64 tokens a round when a reply rewrites a file, OpenAI
+  template's low / medium / high / xhigh, copy drafts of up to 64 tokens a round when a reply rewrites a file (also beside other requests), OpenAI
   predicted outputs.
 - **One command.** `./start.sh` (two Sparks) or `./start-tp1.sh` (one) builds one Docker image, finds the cable when
   there are two and starts the server; `./stop.sh` stops whichever runs and leaves nothing behind. Nothing is

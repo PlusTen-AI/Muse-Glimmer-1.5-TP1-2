@@ -358,6 +358,8 @@ std::vector<int> Engine::spec_lengths(const std::vector<SpecSeq*>& q) const {
   for (size_t b = 0; b < q.size(); b++) {
     v[b].qp = q[b]->qp.data(), v[b].drafts = int(std::min(q[b]->drafts.size(), q[b]->qp.size()));
     v[b].cap = q[b]->cap, v[b].prob = q[b]->temp > 0.f;
+    if (q[b]->qp.empty() && !q[b]->drafts.empty())  // (spec_round_copy: copied tokens — the drafter's drafts carry qp)
+      v[b].copy = true, v[b].drafts = int(q[b]->drafts.size());
   }
   const bool th = patch::on(patch::spec_adapt) && spec, thg = th && patch::on(patch::spec_greedy);
   return dfl_lengths(v, cost_, th ? spec->rule.th : nullptr, thg ? spec->rule.thg : nullptr);

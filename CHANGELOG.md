@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.3 — 2026-12-28
+- decode: copy drafts in rounds of several requests too (`decode.copy_shared`, on; the engine call `spec_round_copy`): each request whose reply repeats its history verifies its copied tokens in the shared round in place of its DFlash-2 drafts, accepted by the same rule (greedy replies keep plain decoding's tokens, sampled ones its distribution); the verify lengths take a copy whole and count its rows in the round (`model/dfl_len.h`). Before, copies ran only while one request decoded
+- common: copy drafts in shared rounds (the engine call `spec_round_copy`); 12-bit prefill linear split forms (P779 / P780, Hy4.1 only) and a FITQ A8 prompt GEMM with the clamped squared ReLU in its store (`fitq_linear_relu2c`, Mistral 5 Flash only) — off by default, outputs unchanged
+- image `mg15-plus:a7eb1ec0` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.2 — 2026-12-28
 - `./start.sh download nvfp4` into a folder named after the default pack (`…-FITQ2-4.5bpw`) stops and names a folder of its own instead of filling it with Meta's NVFP4 checkpoint (common: a download variant from its own repository into the folder named after the default weights' repository stops — no other engine has such a variant); AGENTS: ~21 GB free for the weights
 - common: `./start.sh download`: a variant from its own repository into the folder named after the default weights' repository stops; bench_lite's decode items use a fixed prompt a task (decode numbers comparable across versions); FITQ unit tests at Mistral 5 Flash's shapes — outputs unchanged

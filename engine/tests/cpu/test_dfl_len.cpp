@@ -153,6 +153,25 @@ int main() {
     std::printf("dense table: 1 sequence verifies %d drafts; 16 sequences %d drafts in all (max %d a sequence)\n", k1,
                 sum, mx);
   }
+  {  // a copy in a shared round (spec_round_copy): copied tokens, no qp — whole (≤ cap − 1 at any temperature), its
+     // rows counted in the round; past the table's rows (or none) the others by their own rule
+    DflLenSeq cp{nullptr, 40, 0, false};
+    cp.copy = true;
+    DflLenSeq cs = cp;
+    cs.cap = 9, cs.prob = true;
+    const DflCost c = cost(20.f, 0.3f);
+    const auto k = dfl_lengths({seq(q1), cp}, c), k1 = dfl_lengths({seq(q1), seq(q1)}, c);
+    CHECK(k[1] == 40, "copy: every copied token (%d)", k[1]);
+    CHECK(k[0] <= k1[0] && 2 + k[0] + k[1] <= c.rmax, "copy rows in the round: %d (without %d)", k[0], k1[0]);
+    CHECK(dfl_lengths({seq(q1), cs}, c)[1] == 8, "sampled copy at cap 9: 8");
+    const auto kn = dfl_lengths({seq(q1), cp}, DflCost{}, th, thg), kr = dfl_lengths({seq(q1)}, DflCost{}, th, thg);
+    CHECK(kn[1] == 40 && kn[0] == kr[0], "no table: copy whole, the other by its rule (%d / %d, alone %d)", kn[1], kn[0],
+          kr[0]);
+    DflLenSeq cl = cp;
+    cl.drafts = 63;
+    const auto kl = dfl_lengths({seq(q1), cl}, c, th, thg);
+    CHECK(kl[1] == 63 && kl[0] == kr[0], "rows past the table: the rule (%d / %d)", kl[0], kl[1]);
+  }
   std::printf("%s (%d failed)\n", bad ? "FAILED" : "OK", bad);
   return bad != 0;
 }
