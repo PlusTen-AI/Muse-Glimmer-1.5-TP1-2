@@ -39,6 +39,12 @@ world = 2
 # checkpoint: ./start.sh download nvfp4 — server/model.py VARIANTS); the drafter: server/model.py EXTRA_FILES
 weights_repo = "karwin7664/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw"
 weights_revision = "1b552f0996a4e2ef6558c93dbfd0f96c497f4cdd"
+# the DFlash-2 drafter's two files (server/model.py EXTRA_FILES: fetched by ./start.sh download, mounted at
+# /dflash2/model.safetensors and /dflash2/config.json whatever their names here): "" = beside the checkpoint folder,
+# ../Muse-Glimmer-1.5-30B-NVFP4-assistant/; else a full path, the same on every node (each may sit in its own folder).
+# A missing file starts the server with patch dflash2 off (plain decoding); ./start.sh check names it
+dflash2 = ""
+dflash2_config = ""
 
 [server]
 # As Mistral 5 Nano: 16 requests at once at world 2, 8 at world 1 ([world.N.server] below) and a KV pool
@@ -90,6 +96,17 @@ prefill_shortest = 4
 decode_chunk = 4096
 decode_rounds = 1
 pool_full = "preempt"
+
+[prefix]
+# Idle conversations' prefixes on each node's disk, restored instead of prefilled (common serve.toml explains it). On:
+# the 12-28 TP2 check (engine/tests/disk_check.py, A–B) — a 131,071-token point saved in 0.32 s (0.50 GB a rank) and
+# restored in 0.09 s against a 42.5 s prefill, its bytes below the point = the source's = a cold read's on both ranks,
+# the same greedy tokens after it; one rank's damaged part → both read from 0; four slots each saved and restored the same,
+# three decoding beside a restore 64.5 → 66.1 ms a round.
+# (its save / restore times with the earlier 16 × 8 MiB buffers and a 256 MiB RAM tier; the 12-28 arms on DSV4.1 / Flash
+# measured the 8 × 2 MiB buffers within 0.1 s of them.) Fixed cost: 16 MiB of pinned host memory, out of the KV pool;
+# an idle conversation stays in the pool (resident_gib), then the OS page cache, then disk.
+enabled = true
 
 [decode]
 # 2 … 64: server/model.py VERIFY_ROWS (the engine's kMaxSeqRows; a DFlash-2 round verifies ≤ 16 of them). A copy round's

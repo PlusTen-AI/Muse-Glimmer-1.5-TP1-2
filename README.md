@@ -31,7 +31,8 @@ but its quality falls short of the original, so the FITQ2 4.5 pack is the one to
      1.2.1: engine 1.2.1 (2026-12-28; TP2 on one pair, TP1 on one Spark); 1.2.0 the same day, the same machines. Earlier
      versions' numbers (Meta's NVFP4 checkpoint) are in the git history of this file. A new version adds a table and keeps
      the earlier ones. -->
-**Engine 1.2.1** (faster prompt reading; decode unchanged — the same decode path, bit for bit, so its numbers are 1.2.0's)
+**Engine 1.2.1** (faster prompt reading; decode unchanged — the same decode path, bit for bit, so its numbers are 1.2.0's;
+1.2.4's tree rounds (P813) are not in them)
 
 | Decode tok/s (8K context · effort max · T 1.0 · 2,048 tokens) | TP2 · 1 agent | TP2 · 4 at once (total) | TP1 · 1 agent | TP1 · 4 at once (total) |
 | :--- | ---: | ---: | ---: | ---: |
@@ -72,15 +73,16 @@ KV pool ≈ 25M tokens on two Sparks, ≈ 11M on one.
 </details>
 
 ```sh
-git clone https://github.com/PlusTen-AI/Muse-Glimmer-1.5-TP1-2.git && cd Muse-Glimmer-1.5-TP1-2
-cp serve.local.toml.example serve.local.toml   # the weights' folder; two Sparks: the worker and its CX7 address too
+git clone https://github.com/PlusTen-AI/Muse-Glimmer-1.5-TP1-2.git \
+  && cd Muse-Glimmer-1.5-TP1-2
+cp serve.local.toml.example serve.local.toml   # weights; two Sparks: worker, CX7 address
 ./start.sh check   # everything start needs, one line each; nothing is changed
-./start.sh         # two Sparks (TP2): builds the image, finds the cable, starts both, waits for /health
+./start.sh         # two Sparks (TP2): builds the image, finds the cable, starts both
 ./start-tp1.sh     # one Spark (TP1): the same commands, the whole model on this node
-./stop.sh          # drains, stops the server running here (TP1 or TP2), reports that nothing is left behind
+./stop.sh          # drains, stops the server running here, reports nothing left behind
 ```
 
-**Engine: Plus 1.2.3** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.4** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -90,8 +92,8 @@ cp serve.local.toml.example serve.local.toml   # the weights' folder; two Sparks
   replying and the pack's own 8-bit activations while reading a prompt; everything else is Meta's arithmetic.
 - **Meta's own numerics everywhere else.** The attention, norms, KV cache, logits and the DFlash-2 drafter round where
   Meta's own inference engine, muse-inference, rounds on its NVFP4 path for SM120 (RTX PRO 6000, RTX 5090 — the
-  tensor-core family GB10 shares). Meta's NVFP4 checkpoint runs exactly that way end to end. Speculative decoding
-  never changes the output: greedy requests get plain decoding's tokens, sampled ones the same distribution.
+  tensor-core family GB10 shares). Meta's NVFP4 checkpoint runs exactly that way end to end. Speculative decoding (the
+  drafter's chain, plus side branches the target verifies in the same step) never changes the output: greedy requests get plain decoding's tokens, sampled ones the same distribution.
   Deterministic and batch-invariant: the same token gets the same bits, whatever else is running.
 - **Official serving, as is.** The model's own chat template token for token, the Muse reasoning and tool parsers
   with tool arguments typed by their schema as Meta's server types them, Meta's DFlash-2 drafter (up to its 15 drafts
@@ -105,8 +107,9 @@ cp serve.local.toml.example serve.local.toml   # the weights' folder; two Sparks
   once — and about 7.5M on one — 8 at once — each up to the full 1M context. (Since 1.2.1 the prompt path keeps every
   layer's decoded int8 weights resident — 11.7 GiB a node on two Sparks, 23.4 GiB on one — for faster prompt reading;
   the pool gives up that room: it was about 25M / 11M tokens in 1.2.0.)
-- **1M context, agent-ready.** Prefix reuse across turns (even when the client drops the last reasoning), tool calls
-  and reasoning parsed on the stream, `tool_choice` required / named forced, reasoning efforts mapped onto the
+- **1M context, agent-ready.** Prefix reuse across turns (even when the client drops the last reasoning; idle
+  conversations' prefixes also kept on NVMe across restarts), the Responses API (Codex CLI, Agents SDK), JSON-schema
+  output, tool calls and reasoning parsed on the stream, `tool_choice` required / named forced, reasoning efforts mapped onto the
   template's low / medium / high / xhigh, copy drafts of up to 64 tokens a round when a reply rewrites a file (also beside other requests), OpenAI
   predicted outputs.
 - **One command.** `./start.sh` (two Sparks) or `./start-tp1.sh` (one) builds one Docker image, finds the cable when
@@ -210,7 +213,8 @@ read alone (16K: the median of three).
   nothing is installed on the hosts); with two, **key-based ssh** from the head to the worker.
 - **The whole machine**: no other GPU process — TP2 with its 68 GiB pool leaves about 20 GiB available on the
   head and 22 GiB on the worker (the head holds the vision tower); TP1 with its 48 GiB pool about 19 GiB (with less
-  room the pool is smaller); the weights and the drafter (19.9 GB) and ~25 GB for the image on each disk.
+  room the pool is smaller); the weights and the drafter (19.9 GB) and ~25 GB for the image on each disk, and up to 64 GiB for the prefix cache
+  (`prefix.disk_gib`, with 20 GiB free beside it).
 
 ## Settings
 
@@ -224,20 +228,56 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 | `cluster.worker_addr` | the host of `worker` | The worker's address on the CX7 cable |
 | `cluster.weights_on` | `both` | `head`: the weights on the head only, the worker reads its half over the cable |
 | `paths.weights` | **required** | The weights' folder — the FITQ2 4.5 pack or Meta's NVFP4 (TP2: the same path on both); the drafter beside it |
+| `paths.dflash2`, `paths.dflash2_config` | beside the weights | The DFlash-2 drafter's `model.safetensors` and `config.json` elsewhere (full paths, the same on both) |
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port; with a key, `/v1/*` needs `Authorization: Bearer <key>` |
 | `server.slots` | `16` (TP1 `8`) | Requests served at the same time |
+| `server.responses_store_mib`, `server.responses_store_seconds` | `64`, `3600` | Memory (MiB, taken at start before the KV pool) and lifetime (s) of stored `/v1/responses`; raise them when long agent runs chain with `previous_response_id` and old ids come back 404 (`0` MiB: nothing stored) |
 | `server.context` | `1048576` | Tokens a request at most (the model's limit) |
 | `server.kv_pool_gib` | `81` (TP1 `72`) | The shared KV pool, GiB a node, at most — the start keeps ~20 GiB free, so with the FITQ2 4.5 pack (its prompt path's resident int8 weights: 11.7 GiB a node, TP1 23.4) it measured 67.7 GiB ≈ 21M tokens (TP1 48.2 GiB ≈ 7.5M); `0` = all the room |
 | `model.kv_dtype` | `fp8` | The KV cache: `fp8` (the global layers e4m3, the window layers bf16), `nvfp4` (Meta's form: the global layers NVFP4 — about 1.8× the tokens in the pool) or `bf16` (every layer bf16: twice the bytes a token, half the tokens) |
 | `model.ablit` | `""` | `"on"`: OpenUncensored's refusal edit at run time (README "Weights") |
+| `prefix.enabled` | `true` | Idle conversations' reusable prefixes kept on each node's disk and restored instead of prefilled when that is faster (`false`: nothing saved or restored; the files already there stay) |
+| `prefix.dir` | `<work>/prefix` | The folder, the same full path on every node — set it to use another disk |
+| `prefix.disk_gib` | `64` | Disk a node gives them at most (least recently used out); lower it when the disk is short of room — below this + 20 GiB free the start turns saving off |
+| `prefix.resident_gib` | `-1` (no limit) | KV pool memory idle conversations keep (no memory beyond the pool); lower it when many requests come at once (more pool room, more restores; `0` = an idle conversation goes to disk at once) |
 | `decode.draft` | `true` | Speculative decoding with the DFlash-2 drafter (`false`: plain decoding, the drafter not loaded) |
+
+Prefixes on disk (`prefix.*`): the conversations' KV is written to each node's own disk (folders `0700`, files `0600`)
+and stays across restarts until the cap pushes it out or you delete `<dir>`; prompts with images or video are not
+saved (read as before); a node's part that is missing, damaged or from another version (weights, engine, patches,
+KV layout) sends every node to a normal prefill. Running requests stay in memory only; an idle conversation stays in the
+KV pool, then in the OS page cache, then on disk. On, it takes 16 MiB of pinned host memory a node out of the KV pool
+(the pool that much smaller; the memory kept free and the floors stay).
 
 `./start.sh --ablit` (`./start-tp1.sh --ablit`) serves the [uncensored variant](#weights): the same as `[model] ablit
 = "on"`, and the start fetches the 7 MB edit file into the weights' `ablit/` when it is missing. `--set` still wins.
 
 API: `/v1/chat/completions` (streaming, thinking, tools, images, video), `/v1/completions` (prompt log-probabilities:
 `echo` + `logprobs`, `prompt_logprobs`, up to 20 a position), `/v1/models`, `/tokenize`, `/detokenize`, `/version`,
-`/health`, `/metrics` (vLLM's names). Design and checks: [docs/design.md](docs/design.md),
+`/health`, `/metrics` (vLLM's names).
+`/v1/responses` is OpenAI's Responses API on the same chat path — what Codex CLI and the OpenAI Agents SDK send (text,
+images, function / namespace / custom tools and their results, streamed events; `reasoning.effort` is
+`reasoning_effort`, `text.format` is `response_format`). Hosted tools (`web_search`, `mcp`, `code_interpreter`, …) are
+dropped as vLLM drops them: this server runs no tool, the client runs its own. With `store` (default true) a response
+stays in the head's memory for `GET /v1/responses/{id}` and `previous_response_id`, apart for each API key, until a
+restart (`server.responses_store_mib`, `server.responses_store_seconds`). `background: true` answers at once with status
+`queued` and runs the turn after the reply: `GET /v1/responses/{id}` polls it, `POST /v1/responses/{id}/cancel` stops it
+(it needs `store` and no `stream`; 64 at once, 16 an API key, `429` beyond). `truncation: "auto"` is a 400 (a prompt
+past the context is refused). A stream sends `: ping` after 25 s without an event.
+Tool calls stream as the model writes them (chat `tool_calls` deltas, `/v1/responses` `function_call_arguments.delta`):
+the call's id and name as soon as its name is whole, then its arguments in pieces as they decode — the first call of a
+tool message live, the rest with the reply's parse — and the pieces join to the final arguments byte for byte.
+`logit_bias` (vLLM's: added to the logits before the penalties — the speculative rounds' target rows too, so the
+drafts' acceptance keeps the biased distribution) and the reply's log-probabilities (chat `logprobs` / `top_logprobs`,
+`/v1/completions` `logprobs` — with `echo` too —, up to 20 a token; the model's logits before any sampling change,
+vLLM's `raw_logprobs`); `/v1/responses` takes `logit_bias` as sent and `include: ["message.output_text.logprobs"]`
+with `top_logprobs`.
+`response_format` (`json_object` / `json_schema`; `/v1/responses` `text.format`) holds the answer to the schema by a
+grammar (xgrammar, vLLM's structured-output backend): with thinking on, the reasoning messages stay free and the grammar
+starts at the answer's own message header. Beside `tools`, `tool_choice` `auto` puts the schema's grammar in the place
+of the calls (TensorFold's rule); with `required` or a named function it is a 400. vLLM's `stop_token_ids` and
+`min_tokens` are served too.
+Design and checks: [docs/design.md](docs/design.md),
 the model's math: [docs/model.md](docs/model.md).
 
 ## Credits
@@ -254,6 +294,8 @@ muse-inference (`57869f06`, ExecuTorch `examples/models/muse-glimmer` @ `3c0b0e2
 (`server/media.py`) the same pull requests, muse-inference's LANCZOS resize and transformers' `muse_glimmer`
 (`6829bfa6`). The model's arithmetic follows Meta's muse-inference SM120 NVFP4 build (Apache-2.0; its ExecuTorch export
 BSD-style), used as the reference only. Other sources are listed in [NOTICE](NOTICE).
+Responses API: based on the design and tests of
+[PR #2](https://github.com/PlusTen-AI/Deepseek-V4.1-1214-TP2/pull/2) by oneES1.
 
 ## License
 

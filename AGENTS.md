@@ -40,7 +40,10 @@ and the API key if one was set.
    the same path must be creatable on the worker), and whether to download now.
 3. Optional: a port other than 8888, an API key, fewer requests at once (16 on two machines, 8 on one), a smaller KV
    pool, or another KV cache form (`[model] kv_dtype`: `"nvfp4"` — Meta's engine's form, about 1.8× the tokens in the
-   pool — or `"bf16"`, every layer bf16, about half the tokens).
+   pool — or `"bf16"`, every layer bf16, about half the tokens). The prefix cache is on: idle conversations' KV is
+   saved on each machine's disk (up to 64 GiB a machine, in `<paths.work>/prefix`; `prefix.disk_gib`, `prefix.dir`)
+   and stays across restarts. Say so, and set `prefix.enabled = false` if the person does not want conversations kept
+   on disk.
 
 ## 1. Prerequisites (on the head; with two machines the worker's are checked by step 4)
 
@@ -49,7 +52,8 @@ nvidia-smi --query-gpu=name --format=csv,noheader     # NVIDIA GB10
 docker info --format '{{.ServerVersion}}'             # works without sudo
 command -v nvidia-ctk                                  # the NVIDIA Container Toolkit
 python3 -c 'import sys; print(sys.version)'            # 3.11 or newer (both machines)
-ssh -o BatchMode=yes <worker> true && echo ok          # two machines only: key login, no password prompt
+# two machines only: key login, no password prompt
+ssh -o BatchMode=yes <worker> true && echo ok
 ```
 
 Any failure here: stop and report it. These are host setup and belong to the person.
@@ -60,7 +64,8 @@ One machine: skip this step. The two machines must be joined by a ConnectX-7 cab
 RDMA network interfaces and their addresses:
 
 ```sh
-ssh <worker> 'for n in /sys/class/infiniband/*/device/net/*; do i=${n##*/}; echo "$i $(ip -4 -br addr show dev $i | awk "{print \$3}")"; done'
+ssh <worker> 'for n in /sys/class/infiniband/*/device/net/*; do
+  i=${n##*/}; echo "$i $(ip -4 -br addr show dev $i | awk "{print \$3}")"; done'
 ```
 
 Pick the worker address that shares a subnet with one of the head's own CX7 addresses (same command on the head), and
@@ -70,7 +75,8 @@ stop: addressing the cable is a host change for the person.
 ## 3. Clone and configure (on the head)
 
 ```sh
-git clone https://github.com/PlusTen-AI/Muse-Glimmer-1.5-TP1-2.git && cd Muse-Glimmer-1.5-TP1-2
+git clone https://github.com/PlusTen-AI/Muse-Glimmer-1.5-TP1-2.git \
+  && cd Muse-Glimmer-1.5-TP1-2
 cp serve.local.toml.example serve.local.toml
 ```
 
@@ -79,7 +85,8 @@ below then runs as `./start-tp1.sh` in place of `./start.sh` (`./stop.sh` stays 
 
 ```toml
 [paths]
-weights = "/data/models/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw"   # the weights' folder (the drafter's folder beside it)
+# the weights' folder (the drafter's folder beside it)
+weights = "/data/models/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw"
 ```
 
 `./start-tp1.sh` is `./start.sh` at `cluster.world = 1`, which does not read the worker settings, so a two-machine file
@@ -91,21 +98,27 @@ serves TP1 as it is. (Or put `world = 1` under `[cluster]` in `serve.local.toml`
 [cluster]
 worker = "user@worker-host"        # as ssh reaches it from the head
 worker_addr = ["10.0.0.2"]         # the worker's CX7 address from step 2
-# weights_on = "head"              # only when the worker has no copy (default "both": the same path on each machine)
+# only when the worker has no copy (default "both": the same path on each machine)
+# weights_on = "head"
 
 [paths]
-weights = "/data/models/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw"   # the weights' folder (the same path on both machines)
+# the weights' folder (the same path on both machines)
+weights = "/data/models/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw"
 ```
 
 Weights or drafter missing: look first, then download (`HF_TOKEN` is used if set). It fetches the FITQ2 4.5 pack at its
-pinned commit into `paths.weights` and the drafter at its pinned commit into the folder beside it, checked by sha256
+pinned commit into `paths.weights` and the drafter at its pinned commit into the folder beside it (or to
+`paths.dflash2` / `paths.dflash2_config` when set), checked by sha256
 (two machines: on both; with `weights_on = "head"`: the checkpoint on the head, its small files and the drafter on the
 worker too); what is already in place is kept.
 
 ```sh
-./start.sh download --dry-run   # nothing fetched or changed: what each node has and what would be fetched
-./start.sh download             # into each machine's folder (one machine: ./start-tp1.sh download)
-./start.sh download nvfp4       # instead: Meta's NVFP4 checkpoint (set paths.weights to its own folder first —
+# nothing fetched or changed: what each node has and what would be fetched
+./start.sh download --dry-run
+# into each machine's folder (one machine: ./start-tp1.sh download)
+./start.sh download
+# instead: Meta's NVFP4 checkpoint (set paths.weights to its own folder first —
+./start.sh download nvfp4
                                 #   into the FITQ2 pack's folder name it stops)
 ```
 
@@ -136,6 +149,7 @@ means:
 | `ports <node>` | 8888 or the cluster ports are taken: set `[server] port` (or `[cluster] nccl_port` / `link_port` / `weights_port`) in `serve.local.toml` |
 | `weights` | missing, or not the same files on both machines (with `weights_on = "head"`: the weight files on the head, the small files on the worker): `./start.sh download` puts them in place |
 | `drafter` (yellow) | the DFlash-2 drafter missing on a machine: the server would decode plainly (`patches.dflash2` off); `./start.sh download` fetches it |
+| `prefix` | yellow `… below cap + 20 GiB: the start turns saving off`: a machine's free disk (with the saved files) is under `prefix.disk_gib` + 20 GiB — free room, lower `prefix.disk_gib` or put `prefix.dir` on another disk (a full path, the same on every machine); red: `prefix.dir` is not a full path |
 | `server` / `idle CPU` | the server is already running (a note); an idle server busy on CPU: report it |
 
 A good `weights` line: `<paths.weights> · index … · config … · 6 shards · 17 GiB · same on both` (NVFP4: 5 shards · 16 GiB) (with
@@ -145,14 +159,17 @@ A good `weights` line: `<paths.weights> · index … · config … · 6 shards �
 ## 5. Start
 
 ```sh
-nohup ./start.sh > start.log 2>&1 &      # first start: image build + copy to the worker + engine build
-# one machine: nohup ./start-tp1.sh > start.log 2>&1 &   (first start: image build + engine build)
+# first start: image build + copy to the worker + engine build
+nohup ./start.sh > start.log 2>&1 &
+# one machine (first start: image build + engine build):
+# nohup ./start-tp1.sh > start.log 2>&1 &
 tail -f start.log
 ```
 
 It ends with `[start] ready · N s · http://<head>:8888/v1` (the first start includes the image build, with two
 machines its copy to the worker, and the engine's build; a later start about a minute). Two machines, before it:
-`[kv pool] rank0 · … · 67.7 GiB · ≈ 21.2M tokens …` and `[serve] … · 16 slots · KV pool 67.7 GiB · ≤ 1,048,576 tokens a
+`[kv pool] rank0 · … · 67.7 GiB · ≈ 21.2M tokens …`, `[prefix] on · <dir> · cap 64 GiB a node · …` (`[prefix] saving
+off: …` = the disk is short: report it) and `[serve] … · 16 slots · KV pool 67.7 GiB · ≤ 1,048,576 tokens a
 request · chunk 8192 · 15 drafts a round …` (as measured on two DGX Sparks; a pool well below that: report it). One machine:
 `[start] link · world 1: one node, no link`, `[comm] rank0 · TP1 · one GPU — no NCCL, no transport …`, then
 `[kv pool] rank0 · … · 48.2 GiB · ≈ 7.5M tokens · MemAvailable now …` and `[serve] … · 8 slots · KV pool 48.2 GiB · ≤
@@ -165,8 +182,11 @@ request · chunk 8192 · 15 drafts a round …` (as measured on two DGX Sparks; 
 ```sh
 curl -s http://127.0.0.1:8888/health                  # {"status": "ok", ...}
 curl -s http://127.0.0.1:8888/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model": "meta-models/Muse-Glimmer-1.5", "messages": [{"role": "user", "content": "What is the capital of France? Answer in one sentence."}]}'
-python3 checks/server_check.py http://127.0.0.1:8888/v1 --only smoke     # every line ok, exit code 0
+  -d '{"model": "meta-models/Muse-Glimmer-1.5", "messages": [
+       {"role": "user", "content":
+        "What is the capital of France? Answer in one sentence."}]}'
+# every line ok, exit code 0
+python3 checks/server_check.py http://127.0.0.1:8888/v1 --only smoke
 ```
 
 With an API key, add `-H "Authorization: Bearer $KEY"` (and `--key` to `server_check.py`).
@@ -183,8 +203,11 @@ Tell the person:
   as `low` — Meta's server has no off); `minimal` / `low` → the
   template's low, `medium` → medium, `high` → high, `xhigh` / `max` → xhigh (also when not sent). The reasoning comes
   back as `reasoning_content`.
-- Tools (OpenAI `tools` / `tool_calls`; `tool_choice` `required` and a named function are forced), images
-  (`image_url` parts) and video (`video_url` parts).
+- Tools (OpenAI `tools` / `tool_calls`, arguments streamed as the model writes them; `tool_choice` `required` and a
+  named function are forced), images (`image_url` parts) and video (`video_url` parts), JSON output
+  (`response_format`), the Responses API (`/v1/responses`, for Codex CLI and the Agents SDK).
+- Idle conversations' prefixes are saved on each machine's disk (up to 64 GiB) and restored instead of prefilled when
+  that is faster; they stay across restarts (`prefix.enabled = false`: none).
 - The FITQ2 4.5 pack's linears run at 16-bit activations while replying and 8-bit activations while reading a prompt
   (the pack's own form); Meta's NVFP4 checkpoint runs as Meta's engine runs it. The KV cache is FP8 by default (global layers e4m3 with unit scale, window layers
   bf16); `[model] kv_dtype = "nvfp4"` is Meta's engine's form (global layers NVFP4, about 1.8× the tokens in the pool),

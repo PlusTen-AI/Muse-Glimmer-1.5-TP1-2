@@ -168,6 +168,15 @@ struct AttnRows {
   int pmax = -1;              // host: the step's largest position (−1: not given — the long-context form); decode-kind
                               // G layers take P2928 / P2929 / P2930 when attn_dec_long(pmax, kvh, fmt) — a step graph
                               // keys on it
+  // P813 spec_tree (decode-kind only; null: every call as before): a tree verify step (model.cc). pos is each row's
+  // logical position (its sequence's p0 + its depth: the RoPE table's and the mask's), the sequences are the tree's
+  // chains (rows each the child of the row before; a chain's first position p0 + depth of its first row — its rows
+  // below that are rows of its sequence's first chain, at their own positions), wpos[r] the cache position row r is
+  // written at (its index position p0 + i: unique). Prep then writes every row's K / V both to the cache at wpos and to
+  // kvw (row r), and the core reads each chain's keys from its first position on from kvw (rows r0 + j − p0: the chain
+  // itself, in logical order — a chain verified alone reads the same bytes in the same tiles) and the cache below it;
+  // no P2900 early tile loads (the cache rows below a chain's first position may be this step's)
+  const int* wpos = nullptr;
 };
 
 // the long-context decode form of the G layers (P2928 / P2929 / P2930) for a step whose largest position is pmax (−1:
@@ -217,7 +226,8 @@ void attn_rope(const AttnRows& rows, const float* inv_freq, float2* cs, AttnKind
 
 // The prep, one launch: per row the q / k norms (+ RoPE on S layers from cs; cs unused on G layers), q → qo
 // [M][qcols] bf16 (ldqo; may be in.q: in place), the row's K / V (kv.fmt's form; S layers bf16):
-//   kAttnDec      → the cache (G: pages; S: the ring) — each sequence ≤ kAttnSpecRows rows
+//   kAttnDec      → the cache (G: pages; S: the ring) — each sequence ≤ kAttnSpecRows rows; P813 (rows.wpos): the
+//                 cache at wpos[r] and kvw [M][row bytes] (the same bytes)
 //   kAttnPrefill  G: → the pages; S: → kvw [M][row bytes] (the chunk's own rows, read by attn_core; the ring is written
 //                 by attn_ring_store after the core: a long chunk's rows would overwrite ring rows its first rows read);
 //                 with P4792 no q (the core preps it)
@@ -235,7 +245,8 @@ size_t attn_ws_bytes(int M, int kvh);
 int attn_dec_warps(int est);
 
 // The core: q = the prep's qo (P4792 on a prompt step: the projection's q, which prep left as it was); g = the gate rows
-// (the projection's, bf16); kvw the prefill-kind S rows (null otherwise); y [M][qcols] bf16 (ldy); cs the step's
+// (the projection's, bf16); kvw the prefill-kind S rows, a P813 tree step's rows (rows.wpos: prep's kvw), null
+// otherwise; y [M][qcols] bf16 (ldy); cs the step's
 // rotary table (attn_rope; read by a prompt step's S layers with P4792, else unused).
 //   kAttnDec      chunk partials → ws, then the fold (a second launch, PDL) writes y
 //   kAttnPrefill  y directly (P2911: the library's turns kernel; P4738 / P4790: pf_g2.cuh)
@@ -246,5 +257,12 @@ void attn_core(const AttnRows& rows, const bf16* q, long ldq, const bf16* g, lon
 // Prefill-kind S layers, after attn_core: rows of position > (the sequence's last) − 2048 from kvw → the ring.
 // (A prefill in lanes: prep → core → ring_store per lane, lanes in position order.)
 void attn_ring_store(const AttnRows& rows, const AttnW& w, const AttnKv& kv, const uint8_t* kvw, cudaStream_t s);
+
+// P813 spec_tree's commit (model.cc tree_commit): moves [n][3] = (slot, from, to) positions (device), in order — every
+// layer's cache row (layers: device [nl] views, a layer's ring set = S, else G pages; rows of attn_row_bytes(kvh, fmt))
+// at `from` copied to `to`. A move's `from` may be a later move's `to` (a kept side row lands where an earlier one
+// was): the moves run in order (each thread its 16-byte pieces of every move in turn); no move reads an earlier one's
+// `to` (a path's kept rows: from = p0 + path[j] ≥ p0 + j = to, increasing).
+void attn_kv_move(const AttnKv* layers, int nl, int kvh, const int* moves, int n, cudaStream_t s);
 
 }  // namespace PLUS_NS

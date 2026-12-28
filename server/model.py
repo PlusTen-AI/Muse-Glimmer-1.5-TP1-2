@@ -519,3 +519,7 @@ THINK_OFF = ()
 REUSE_SHORT = 1
 # thinking off: the prompt opens the answer (` to=user<|message|>`): the reply is its text + <|eot|>
 ANSWER_FRAME = 0
+
+# [prefix] (server/diskcache.py): the prefill rate a restore from disk is weighed against before the server measured its
+# own (a cold prompt's tok/s, TP2 128K, README)
+PREFIX_PREFILL_TPS = 3032

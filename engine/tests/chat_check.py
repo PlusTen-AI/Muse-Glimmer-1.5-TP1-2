@@ -24,6 +24,11 @@
      switch off; tool_choice none (the tools not rendered, the reply parsed without them).
   D. the system prompt's date by the node's local time (serve.model.toml server.host_tz, control.posix_tz) and the
      picture resize (PIL LANCZOS, uint8).
+  E. live tool-call streaming (stream= on, Mia's 0048): part B's replies and a long write with closers inside its
+     value, a parameter twice, a cut second call, a name not offered — the same parse as not streamed, each call's
+     pieces joined = its arguments byte for byte. --part E runs it alone (no transformers), --part A-D the rest.
+  R. response_format's grammar (xgrammar): the answer's body (from its header's <|message|>) is the schema's JSON.
+     --part R runs it alone.
 Runs from the tree or an export (proto/ of both server dirs; C: the common tools/ and engine/tests/ too)."""
 import argparse
 import json
@@ -384,6 +389,61 @@ def part_b(c):
         f"tool body as content: {r[1][:40]!r}")
 
 
+# ---- E. live tool-call streaming ----------------------------------------------------------------------------------
+def part_e(c):
+    """E. live tool-call streaming (stream= on, Mia's 0048, proto/stream.LiveCalls; common server/toolcheck.py): every
+    part B reply and the ones below, streamed id by id and three ids at a time — the same parse as not streamed, each
+    call's pieces joined = its arguments byte for byte, no text between a call's header and its last piece"""
+    print("E. live tool-call streaming")
+    import toolcheck
+    W = {"type": "function", "function": {"name": "write_file", "parameters": {"type": "object", "properties": {
+        "path": {"type": "string"}, "content": {"type": "string"}, "mode": {"type": "integer"}}}}}
+    big = "".join(f'line {i}: "q" \\ <b>{chr(0x4e00 + i % 50)}</b> </atem:parameter> x \t\n' for i in range(600))
+
+    def call(name, ps):
+        return (f" to={name}<|message|><atem:function_calls>\n<atem:invoke name=\"{name}\">\n"
+                + "".join(f'<atem:parameter name="{k}">{v}</atem:parameter>\n' for k, v in ps)
+                + "</atem:invoke>\n</atem:function_calls>")
+    extra = [
+        (f"long write ({len(big)} characters, closers inside)", " to=self<|message|>Write it.<|eom|><|start|>assistant"
+         + call("write_file", [("path", "a/b.md"), ("content", big), ("mode", "644")]) + "<|eot|>", 1, None),
+        ("value ends in a closer-like tail", call("write_file", [("path", "a</atem:parameter>"),
+                                                                 ("content", "x </atem:parameter>\n")]) + "<|eot|>",
+         1, None),
+        ("a parameter twice: no calls", call("write_file", [("path", "a"), ("path", "b")]) + "<|eot|>", 1, None),
+        ("a call then a cut one: no calls", call("write_file", [("path", "a")]) + "<|eom|><|start|>assistant"
+         + call("write_file", [("path", "b")])[:-40], 2, "length"),
+        ("a name not offered", call("nope", [("x", "1")]) + "<|eot|>", 0, None),
+    ]
+    runs = [(n, t, th, tl, None, None) for n, t, th, tl, _ in REPLIES] + [
+        (n, t, True, TOOLS + [W], live, fin) for n, t, live, fin in extra]
+    for name, text, thinking, tools, live, fin in runs:
+        ids = reply_ids(c, text)
+        for step in (1, 3):
+            bad, st = toolcheck.stream_check(M.Parser, c, ids, thinking, tools, step, fin or "stop")
+            ok = not bad and (live is None or st["live"] == live)
+            say(ok, f"stream {name} (step {step})", f"{st}" + ("" if ok else f" · {bad[:2]}"))
+        if name.startswith("long"):
+            say(st["pieces"] > 100, "stream long write: live pieces", f"{st['pieces']}")
+    ids = reply_ids(c, REPLIES[2][1])
+    bad, st = toolcheck.stream_check(M.Parser, c, ids, True, TOOLS, max_calls=1)
+    say(not bad and st["live"] == 0, "stream one call (parallel_tool_calls false): whole", f"{st}")
+
+
+def part_r(c):
+    """R. response_format's grammar on the real vocabulary (common toolcheck.rf_check, xgrammar): the answer's body —
+    with thinking from the <|message|> of the answer's header (Chat.json_after; the reasoning free) — the schema's JSON
+    and the end token taken, other text refused"""
+    print("R. response_format's grammar")
+    import toolcheck
+    cases = [("the JSON", reply_ids(c, '{"a": 5}<|eot|>'), True),
+             ("JSON without the required key", reply_ids(c, '{"b": 5}<|eot|>'), False),
+             ("text", reply_ids(c, "Hello<|eot|>"), False)]
+    say(c.json_after == (c.message, True), "response_format: the answer opens at <|message|>, outside the thinking")
+    for name, ok in toolcheck.rf_check(c, len(c.grammar_vocab()[0]), cases):
+        say(ok, f"response_format: {name}")
+
+
 # ---- C. tool_choice forcing + the scheduler's header mode, through the HTTP front ----------------------------------
 ARGS = {"get_weather": {"city": "Paris", "days": 3}, "run_shell": {"cmd": "ls -la"}, "lookup": {"key": "k1"}}
 REASONING = ("The user asks about the weather in Paris for the next few days. I should look at what tools I have, "
@@ -687,15 +747,21 @@ def part_d(c):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
+    ap.add_argument("--part", choices=("E", "R", "A-D"), help="E or R alone (no transformers needed), or A–D")
     a = ap.parse_args()
-    from transformers import AutoTokenizer
     c = M.Chat(a.model, True)
-    tk = AutoTokenizer.from_pretrained(a.model)
-    part_a(c, tk)
-    part_reuse(c)
-    part_b(c)
-    part_c(c)
-    part_d(c)
+    if a.part in (None, "A-D"):
+        from transformers import AutoTokenizer
+        tk = AutoTokenizer.from_pretrained(a.model)
+        part_a(c, tk)
+        part_reuse(c)
+        part_b(c)
+        part_c(c)
+        part_d(c)
+    if a.part in (None, "E"):
+        part_e(c)
+    if a.part in (None, "R"):
+        part_r(c)
     n = len(checks)
     print(f"{sum(checks)}/{n} passed")
     return 0 if all(checks) else 1

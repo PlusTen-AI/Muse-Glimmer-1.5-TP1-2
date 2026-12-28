@@ -13,6 +13,10 @@
 // P2931 gives the G layers' decode-kind chunks at kvh 1 (TP2's rank) the library's halves (core.cuh kDecSplit: each
 // chunk two halves merged — the policy GlimGqa<1, true>), a 1-sequence step of ≤ 8 rows on the decode turns kernel's
 // cluster form (dec_turns.cuh CL 2: a chunk's halves on a cluster's two CTAs) — glspeed4 12-23.
+// P813 spec_tree (AttnRows::wpos, g54-tree-glim 12-28): a tree verify step's rows — prep writes each row to the cache
+// at its index position and to kvw, the core reads every chain's own rows from kvw through the library's kvw form (core_k
+// and the decode turns kernel: keys from a sequence's first position on at kvw row r0 + j − p0, as a prompt chunk's S
+// rows) — the same tiles, chunks and bytes as that chain verified alone; no P2900 early loads on those steps.
 #include "kernels/attn/attn.h"
 
 #include <algorithm>
@@ -120,26 +124,31 @@ __global__ void __launch_bounds__(256) prep_k(AttnRows R, AttnIn in, AttnKv kv, 
   const bool nv = kv.fmt == kAttnKvNvfp4, f8 = kv.fmt == kAttnKvFp8;  // (G layers only: check_kv)
   const int RB = attn_row_bytes(KVH, kv.fmt);
   const float2* csr = full ? nullptr : cs + (long)r * kAttnFreqs;
-  // dest: 0 = the cache (ring or pages), 1 = kvw (prefill-kind S)
-  uint8_t* row = dest ? kvw + (long)r * RB : kv_row(kv, !full, R.slot[r], pos, RB);
+  // dest: 0 = the cache (ring or pages), 1 = kvw (prefill-kind S), 2 = both (P813: the cache at R.wpos[r], kvw row r)
+  uint8_t* row = dest == 1 ? kvw + (long)r * RB : kv_row(kv, !full, R.slot[r], dest == 2 ? R.wpos[r] : pos, RB);
+  uint8_t* row2 = dest == 2 ? kvw + (long)r * RB : nullptr;
+  // the row's bytes at byte offset o (and at row2's: P813)
+  auto put = [&](int o, auto v) {
+    *reinterpret_cast<decltype(v)*>(row + o) = v;
+    if (row2) *reinterpret_cast<decltype(v)*>(row2 + o) = v;
+  };
   // NVFP4 (the library's record): head h's codes at h·64 (K) / (KVH + h)·64 (V), this lane's 2 bytes at 2·lane; its
   // block scale bytes at 2·KVH·64 + 16·h (K 0 … 7 ‖ V 8 … 15), written by the block's first lane
-  uint8_t* sc = row + 2 * KVH * 64;
+  const int sc = 2 * KVH * 64;
   if (warp < KVH) {  // k head `warp`: the rounded bf16 k (fp8: its e4m3, unit scale, saturating; nvfp4: its NVFP4,
                      // muse's block order)
     float x[4];
     ld4(in.k + r * in.ldk + warp * kHd + 4 * lane, x);
     norm_rope(x, csr, lane, false);
     if (f8) {
-      *reinterpret_cast<uint32_t*>(row + warp * kHd + 4 * lane) = fp8x4(x[0], x[1], x[2], x[3]);
+      put(warp * kHd + 4 * lane, fp8x4(x[0], x[1], x[2], x[3]));
     } else if (nv) {
       uint32_t sb;
       const uint32_t c = nv4_pack<kKHalves>(x, lane, sb);
-      *reinterpret_cast<uint16_t*>(row + warp * 64 + 2 * lane) = uint16_t(c);
-      if (lane < 16 && !(lane & 1)) sc[16 * warp + (lane >> 1)] = uint8_t(sb);  // block (lane & 15) >> 1
+      put(warp * 64 + 2 * lane, uint16_t(c));
+      if (lane < 16 && !(lane & 1)) put(sc + 16 * warp + (lane >> 1), uint8_t(sb));  // block (lane & 15) >> 1
     } else {
-      *reinterpret_cast<uint2*>(row + (warp * kHd + 4 * lane) * 2) =
-          make_uint2(pack_bf16x2(x[0], x[1]), pack_bf16x2(x[2], x[3]));
+      put((warp * kHd + 4 * lane) * 2, make_uint2(pack_bf16x2(x[0], x[1]), pack_bf16x2(x[2], x[3])));
     }
   } else if (warp < 2 * KVH) {  // v head `warp − KVH`: the projection's bf16 v (fp8: its e4m3; nvfp4: its NVFP4)
     const int h = warp - KVH;
@@ -147,16 +156,16 @@ __global__ void __launch_bounds__(256) prep_k(AttnRows R, AttnIn in, AttnKv kv, 
     if (f8) {
       float x[4];
       ld4(src, x);
-      *reinterpret_cast<uint32_t*>(row + KVC + h * kHd + 4 * lane) = fp8x4(x[0], x[1], x[2], x[3]);
+      put(KVC + h * kHd + 4 * lane, fp8x4(x[0], x[1], x[2], x[3]));
     } else if (nv) {
       float x[4];
       ld4(src, x);
       uint32_t sb;
       const uint32_t c = nv4_pack<false>(x, lane, sb);
-      *reinterpret_cast<uint16_t*>(row + (KVH + h) * 64 + 2 * lane) = uint16_t(c);
-      if (!(lane & 3)) sc[16 * h + 8 + (lane >> 2)] = uint8_t(sb);  // block lane >> 2
+      put((KVH + h) * 64 + 2 * lane, uint16_t(c));
+      if (!(lane & 3)) put(sc + 16 * h + 8 + (lane >> 2), uint8_t(sb));  // block lane >> 2
     } else {
-      *reinterpret_cast<uint2*>(row + (KVC + h * kHd + 4 * lane) * 2) = *reinterpret_cast<const uint2*>(src);
+      put((KVC + h * kHd + 4 * lane) * 2, *reinterpret_cast<const uint2*>(src));
     }
   }
   if (!doq) return;  // P4792: the prompt core normalizes q itself (pf_g2.cuh, Pol::q_norm)
@@ -184,6 +193,20 @@ __global__ void __launch_bounds__(256) ring_store_k(AttnRows R, AttnKv kv, const
   const uint8_t* src = kvw + (long)r * RB;
   for (int i = 16 * lane; i < RB; i += 512)  // RB 512 (kvh 1) or 1024 (kvh 2)
     *reinterpret_cast<uint4*>(dst + i) = *reinterpret_cast<const uint4*>(src + i);
+}
+
+// ---- P813 tree commit: cache rows moved within their slots, every layer (one CTA a layer) -----------------------------
+__global__ void __launch_bounds__(64) kv_move_k(const AttnKv* L, int kvh, const int* mv, int n) {
+  const AttnKv& kv = L[blockIdx.x];
+  const bool local = kv.ring != nullptr;
+  const int RB = attn_row_bytes(kvh, kv.fmt);
+  for (int i = 0; i < n; i++) {  // (in order: a later move may overwrite an earlier one's source — same thread, same bytes)
+    const int sl = mv[3 * i], from = mv[3 * i + 1], to = mv[3 * i + 2];
+    const uint8_t* a = kv_row(kv, local, sl, from, RB);
+    uint8_t* b = kv_row(kv, local, sl, to, RB);
+    for (int o = 16 * threadIdx.x; o < RB; o += 16 * blockDim.x)
+      *reinterpret_cast<uint4*>(b + o) = *reinterpret_cast<const uint4*>(a + o);
+  }
 }
 
 // ---- core: the GQA library's skeleton (kernels/gqa/core.cuh) with Glimmer's policy ----------------------------------
@@ -399,7 +422,8 @@ template <class Pol, int KVH, int KF>
 void dec_kvh(const AttnRows& rows, CoreArgs& a, bool full, cudaStream_t s) {
   constexpr int QH = attn_qheads(KVH);
   const int M = rows.M, B = rows.B;
-  const bool pdl = p380::on(M), pre = pdl && patch::on(patch::attn_dec_pre);
+  // (P813 tree rows: no P2900 early tile loads — a side chain's keys below its first position are this step's rows)
+  const bool pdl = p380::on(M), pre = pdl && patch::on(patch::attn_dec_pre) && !rows.wpos;
   // P2910 attn_dec_tile: the row tile from the step's rows a sequence (⌈M / B⌉, or rows.est when B is padded) — a row
   // is 16 (token, head) rows = one warp: ≤ 4 → 4 warps, 5 → 5, more → 8 (1 CTA an SM); S layers keep 4
   int nw = full ? attn_dec_warps(rows.est > 0 ? rows.est : (M + B - 1) / B) : 4;
@@ -485,8 +509,9 @@ void attn_prep(const AttnRows& rows, const AttnIn& in, const AttnW& w, const Att
                long ldqo, uint8_t* kvw, AttnKind kind, cudaStream_t s) {
   if (rows.M <= 0) return;
   check_kv(w.kvh, kv.fmt, w.full);
-  const int dest = kind == kAttnPrefill && !w.full ? 1 : 0;
-  if (dest && !kvw) qlog::fail("attn", "prefill-kind S prep needs kvw");
+  if (rows.wpos && kind != kAttnDec) qlog::fail("attn", "P813 tree rows (wpos) on a prefill-kind step");
+  const int dest = kind == kAttnPrefill && !w.full ? 1 : rows.wpos ? 2 : 0;  // (2: P813, the cache and kvw)
+  if (dest && !kvw) qlog::fail("attn", dest == 2 ? "P813 tree prep needs kvw" : "prefill-kind S prep needs kvw");
   if (!w.full && !cs) qlog::fail("attn", "S prep needs the step's rotary table");
   const bool pdl = kind == kAttnDec && p380::on(rows.M);
   const int doq = kind == kAttnPrefill && pf_qn_on(w.full) ? 0 : 1;  // P4792: the prompt core preps q
@@ -527,7 +552,10 @@ void attn_core(const AttnRows& rows, const bf16* q, long ldq, const bf16* g, lon
     qlog::fail("attn", "prefill-kind S core with P4792 needs the step's rotary table");
   CoreArgs a;
   a.R = rows, a.cs = w.full ? nullptr : cs, a.q = q, a.g = g, a.ldq = ldq, a.ldg = ldg, a.ldy = ldy;
-  a.kv = kv, a.kvw = kind == kAttnPrefill && !w.full ? kvw : nullptr, a.local = !w.full, a.y = y;
+  // kvw: a prompt step's S rows; P813 tree rows (decode-kind, rows.wpos): every row (prep's copy) — each chain's keys
+  // from its first position on
+  if (rows.wpos && (kind != kAttnDec || !kvw)) qlog::fail("attn", "P813 tree rows: decode-kind with kvw");
+  a.kv = kv, a.kvw = (kind == kAttnPrefill && !w.full) || rows.wpos ? kvw : nullptr, a.local = !w.full, a.y = y;
   a.po = static_cast<float*>(ws);
   a.pml = a.po ? a.po + size_t(kAttnMaxCh) * M * attn_qheads(w.kvh) * kAttnHd : nullptr;
   a.px = a.pml ? a.pml + size_t(kAttnMaxCh) * M * attn_qheads(w.kvh) * 2 : nullptr;  // (16-B aligned: 24·16·130·4·M B)
@@ -550,6 +578,13 @@ void attn_ring_store(const AttnRows& rows, const AttnW& w, const AttnKv& kv, con
   check_kv(w.kvh, kv.fmt, false);  // (S layers)
   if (w.kvh == 1) ring_store_k<1><<<(rows.M + 7) / 8, 256, 0, s>>>(rows, kv, kvw);
   else ring_store_k<2><<<(rows.M + 7) / 8, 256, 0, s>>>(rows, kv, kvw);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void attn_kv_move(const AttnKv* layers, int nl, int kvh, const int* moves, int n, cudaStream_t s) {
+  if (n <= 0 || nl <= 0) return;
+  if (kvh != 1 && kvh != 2) qlog::fail("attn", "kv move: kvh %d", kvh);
+  kv_move_k<<<nl, 64, 0, s>>>(layers, kvh, moves, n);
   CUDA_CHECK(cudaGetLastError());
 }
 

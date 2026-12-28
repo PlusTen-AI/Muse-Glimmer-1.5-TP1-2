@@ -32,8 +32,8 @@ worker_addr = ["10.0.0.2"]
 # (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) goes in the folder beside it,
 # ../Muse-Glimmer-1.5-30B-NVFP4-assistant (./start.sh download fetches it there too).
 weights = "/data/models/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw"
-# dflash2 = "/elsewhere/model.safetensors"           # the drafter's files elsewhere (default: the folder beside it)
-# dflash2_config = "/elsewhere/config.json"
+# dflash2 = "/elsewhere/model.safetensors"           # the drafter's files elsewhere (default: the folder beside it);
+# dflash2_config = "/elsewhere/config.json"          # full paths, the same on both nodes, each file in any folder
 
 # ---- Often changed: uncomment what you need (the values shown are the defaults) ----
 
@@ -52,6 +52,15 @@ weights = "/data/models/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw"
 # [model]
 # kv_dtype = "fp8"                  # the global layers' KV cache: "fp8" (e4m3, unit scale), "nvfp4" (muse-inference's
 #                                   # NVFP4 KV, 0.56× the bytes a token) or "bf16" (2×); window layers and drafter bf16
+
+# [prefix]
+# enabled = true                    # idle conversations' prefixes kept on each node's disk and restored instead of
+#                                   # prefilled (false: nothing saved or restored; the files already there stay)
+# dir = ""                          # "" = <work>/prefix; a full path (the same on every node) to put them on another disk
+# disk_gib = 64.0                   # disk a node gives them at most (least recently used out); lower it when the disk is
+#                                   # short of room (below this + 20 GiB free the start turns saving off)
+# resident_gib = -1.0               # KV pool memory idle conversations keep (-1 = no limit); lower it when memory is tight
+#                                   # or many requests come at once: more pool room, more restores (0 = to disk at once)
 
 # [decode]
 # draft = true                      # speculative decoding with the DFlash-2 drafter (false = plain decoding, not loaded)

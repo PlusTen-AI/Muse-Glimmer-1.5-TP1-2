@@ -67,12 +67,17 @@ struct Engine::View {
 };
 Engine::View Engine::view(const PCtx& c) const {
   if (c.lane >= 0) return View{c.r0, c.n, d_lss_ + 2 * c.lane, 1};
+  if (tree_) return View{c.r0, c.n, d_ass_, bpad_};  // P813: the tree's chains (model.cc step), padded to M
   return View{c.r0, c.n, d_ss_, B_};
 }
 AttnRows Engine::attn_rows(const View& v) const {
   AttnRows r;
   r.pos = d_pos_ + v.r0, r.slot = d_rslot_ + v.r0, r.seq = v.seq, r.M = v.n, r.B = v.B, r.est = 0;
   r.pmax = pmax_;  // the step's largest position (the step graph keys on attn_dec_long of it)
+  if (tree_) {  // P813: each row's cache position; P2910's tile from the step's rows a sequence (as its chain round's)
+    r.wpos = d_wpos_ + v.r0;
+    r.est = (M_ + B_ - 1) / B_;
+  }
   return r;
 }
 AttnKv Engine::attn_kv(int l) const {
@@ -323,6 +328,7 @@ void Engine::build_program() {
     if (!solo) {
       hd.coll.kind = PColl::kCustom, hd.coll.reads = {b.bHEAD}, hd.coll.writes = {b.bHEAD};
       hd.coll.custom = [this](const PCtx& c, PComm& pc, bool async) {
+        if (vpart_) return -1;  // P812: the round's accept reads this rank's part (target() part)
         Bufs& b = *b_;
         const long hw = long(vocab_r_) * 4;
         const AgPiece pp{b.LOGP, b.LOG, hw, 2 * hw, 0, hw, int(hw)};
@@ -594,6 +600,7 @@ void Engine::build_program_fitq() {
     if (!solo) {
       hd.coll.kind = PColl::kCustom, hd.coll.reads = {b.bHEAD}, hd.coll.writes = {b.bHEAD};
       hd.coll.custom = [this](const PCtx& c, PComm& pc, bool async) {
+        if (vpart_) return -1;  // P812: the round's accept reads this rank's part (target() part)
         Bufs& b = *b_;
         const long hw = long(vocab_r_) * 4;
         const AgPiece pp{b.LOGP, b.LOG, hw, 2 * hw, 0, hw, int(hw)};

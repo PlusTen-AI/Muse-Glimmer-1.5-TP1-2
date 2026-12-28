@@ -47,6 +47,7 @@
 #include "kernels/glue/glue.h"
 #include "kernels/linear/linear.h"
 #include "kernels/lp/lp.h"
+#include "kernels/lp/tok_lp.h"
 #include "model/dfl_len.h"
 #include "model/dflash.h"
 #include "model/load.h"
@@ -62,6 +63,16 @@ constexpr int kMaxSeqRows = kAttnSpecRows;
 static_assert(kMaxSeqRows == 64 && kDflBlock <= kMaxSeqRows && kAttnRing >= kAttnWindow + kMaxSeqRows,
               "server/model.py VERIFY_ROWS names this value (64)");
 constexpr int kGraphRows = 256;    // decode-path steps (P201 graphs, P530 concurrent rows; 128 with P4730 off)
+// P813 spec_tree: a sequence's round verifies side rows only below this position. A tree step reads the KV of each of
+// its chains (attn.h AttnRows::wpos) — the G layers' rows once a chain; the round-cost table (draft_init, measured at
+// 8K) holds one read a sequence. From here a chain's G rows (13 · position · row bytes: TP1 512, TP2 256 B fp8) pass ~1 %
+// of a round's ms [estimate: bytes at 273 GB/s against the 8K rounds, TP1 ~95, TP2 ~50 ms] — the table no longer
+// prices a side row, so the rounds stay chains there
+constexpr long kTreeMaxPos = 32768;
+// P813: a side node's value factor in the rows rule (core/tree.h TreeRowSeq::side_scale): the measured acceptance of
+// DFlash-2 side rows over their conf (0.35–0.39 on Glimmer's prose / code lattices, g54-tree 12-28 replay)
+constexpr float kTreeSideScale = 0.37f;
+constexpr int kTreeSide = 48;      // side candidates a sequence the drafter ranks (core/drafter.h Switches::tree)
 constexpr int kRowSlack = 64;      // activation rows past max_rows (P261 Lanes::odd_last: the last rank's part of an odd
                                    // last lane runs past the step)
 constexpr int kMaxLanes = 8;
@@ -104,13 +115,21 @@ class Engine {
   // verify; each sequence ≤ kAttnSpecRows rows). Logit rows: every row (all_logits), else `rows` (step rows, any order)
   // if not empty, else the last row of each sequence. Returns device fp32 [R][kVocab] on every rank (valid until the
   // next step). verify: a decode-kind step whose rows commit() may cut (histories only).
+  // tree (P813 spec_tree, a verify only; null: positions consecutive): the round's tree rows (core/spec.h
+  // SpecTarget::tree_verify) — pos[r] = p0 + depth, each row's K / V at p0 + (r − seq_start[b]); commit with
+  // tree_commit
   const float* step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                     const std::vector<int>& seq_start, bool all_logits, const std::vector<int>& rows, bool prefill,
-                    bool verify = false);
+                    bool verify = false, const SpecTree* tree = nullptr);
   int logit_rows_last() const { return R_; }
   const float* step_logits() const { return LOG_; }
   // the last decode-kind step: keep[b] of its rows of sequence b (≥ 1)
   void commit(const std::vector<int>& slots, const std::vector<int>& keep);
+  // P813: the last tree verify's kept rows — path[b] (rows of sequence b, increasing, path[b][0] = 0, keep[b] of them):
+  // row path[b][j] → position p0 + j (every layer's K / V moved where path[b][j] ≠ j, the drafter's context rows of
+  // the kept rows), the histories
+  void tree_commit(const std::vector<int>& slots, const std::vector<int>& keep,
+                   const std::vector<std::vector<int>>& path);
   void reset(int slot);
   long history(int slot) const { return hist_.at(slot); }
   void set_history(int slot, long n);  // tests: back to n positions (rows past n are rewritten by the next steps)
@@ -120,8 +139,8 @@ class Engine {
   bool drafter() const { return dfl_ != nullptr; }
   int drafts() const { return dfl_ ? dfl_->d.drafts() : 0; }
   Dflash2* dflash() { return dfl_.get(); }
-  void set_cost(const DflCost& c) { cost_ = c; }  // draft_init's round-cost table (empty: per-sequence rule)
-  dsk::Switches sw() const;                       // P751 / P3108 / P3110 / P3109 / P684 / P809
+  void set_cost(const DflCost& c);  // draft_init's round-cost table (empty: per-sequence rule)
+  dsk::Switches sw() const;         // P751 / P3108 / P3110 / P3109 / P684 / P809 / P813
   Spec* spec = nullptr;  // the binding's round loop
 
   // P146 prefix checkpoints (core/cache.h: the rings are ring kinds — their rows below q copied)
@@ -142,6 +161,8 @@ class Engine {
   }
   long ckpt_restore(int slot, int id);
   long ckpt_share(int dst, int id);
+  // [prefix] (tests/bind/disk_bind.h): a reset slot whose caches a disk load filled up to q — its history, as ckpt_share
+  void disk_placed(int dst, long q);
   void ckpt_drop(int id) { cache_->ckpt_drop(id); }
   long ckpt_pos(int id) const { return cache_->ckpt_pos(id); }
   int ckpt_slot(int id) const { return cache_->ckpt_slot(id); }
@@ -181,6 +202,11 @@ class Engine {
   // last step's rows row0 … under the head, as the step's head op runs it (every prompt step computes every row's
   // final-norm row: no prompt_lp_next)
   LpOut prompt_lp(int row0, const std::vector<int>& targets, int top);
+  // *opt* logit_bias / tok_lp / tok_lp_out (docs/iface.md §1.2; kernels/lp/tok_lp.h, model/lp.cc): the slots' bias
+  // entries and kept raw rows on every step's logit rows (step(), after the head and its gather — P812's verify parts
+  // when it kept them), the drawn tokens' records over the kept rows of the last step (a collective)
+  TokLp& tok_lp();
+  LpOut tok_lp_rows(const std::vector<int>& rows, const std::vector<int>& targets, int top);
   std::string plan_info(bool full) const { return info_ + (full ? "\n" + desc_ : std::string()); }
   std::string table() const { return prog_.table(); }
 
@@ -229,9 +255,21 @@ class Engine {
   size_t buf_bytes_ = 0;
   float* LOG_ = nullptr;
   std::unique_ptr<Lp> lp_;  // prompt_lp's pass (made by warm() before the pool is sized, else at its first call)
+  std::unique_ptr<TokLp> tl_;  // logit_bias / tok_lp (made at the first call: nothing on the device until a slot asks)
   // the drafter
   std::unique_ptr<Dflash2> dfl_;
   DflCost cost_;
+  TreeCost tcost_;  // P813: cost_'s table for core/tree.h tree_rows — R past a B's measured 16·B rows: +inf
+  // P813 tree verify steps (step(…, tree)): the attention's view — the step's sequences as chains (d_ass_ [Ba_ + 1]
+  // row starts, padded with empty chains to bpad_ — a function of M: the graph keys on M, not the chains), each row's
+  // cache position d_wpos_ [M]; tree_commit's inputs (tin_: the kept rows' tap rows, the cache moves) and every layer's
+  // cache view (d_kvl_ [52] AttnKv: kernels/attn attn_kv_move)
+  bool tree_ = false;
+  int ba_ = 0, bpad_ = 0;
+  int *d_wpos_ = nullptr, *d_ass_ = nullptr;
+  std::vector<int> vss_;  // the last decode-kind step's sequences' first rows (tree_commit's tap rows)
+  StepInputs tin_;
+  AttnKv* d_kvl_ = nullptr;
   // the step's device inputs (StepInputs blocks)
   int *d_ids_ = nullptr, *d_pos_ = nullptr, *d_rslot_ = nullptr, *d_ss_ = nullptr, *d_lr_ = nullptr, *d_lss_ = nullptr;
   dsk::CtxRow* d_meta_ = nullptr;      // the drafter's context rows of the step (the ctx op)
@@ -244,6 +282,7 @@ class Engine {
   int M_ = 0, B_ = 0, R_ = 0;
   int pmax_ = 0;  // the step's largest position (attention's long-context decode form: attn_dec_long)
   bool prefill_ = false, verify_ = false;
+  bool vpart_ = false;  // P812 dist_sample: this verify keeps its head rows' vocabulary part (no gather; graph key)
   // P4734 proj_mx8's rows (mx8pf.h): a prompt step's projections take the MXFP8 copies from this many rows (P4736
   // proj_mx8_small: kMx8PfSmallRows, else kMx8PfMinRows; P4734 off: never)
   int mx8_rows() const;

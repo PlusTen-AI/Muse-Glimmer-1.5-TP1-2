@@ -182,6 +182,12 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     glob_tbl_ = dmalloc<const uint8_t*>(t.size());
     CUDA_CHECK(cudaMemcpy(glob_tbl_, t.data(), t.size() * sizeof(void*), cudaMemcpyHostToDevice));
   }
+  {  // P813 tree_commit's moves: every layer's cache view (the views are fixed from here, as the drafter's rings)
+    std::vector<AttnKv> v(kLayers);
+    for (int l = 0; l < kLayers; l++) v[l] = attn_kv(l);
+    d_kvl_ = dmalloc<AttnKv>(kLayers);
+    CUDA_CHECK(cudaMemcpy(d_kvl_, v.data(), v.size() * sizeof(AttnKv), cudaMemcpyHostToDevice));
+  }
   if (dfl_) {
     dsk::Cache v[kDflLayers];
     for (int l = 0; l < kDflLayers; l++) {
@@ -226,10 +232,11 @@ Engine::~Engine() {
   cache_.reset();
   pool_.reset();
   si_.destroy();
+  tin_.destroy();
   free_model(W_);
   gemm_ws_free(gws_);
   for (void* p : {(void*)emb_g_, (void*)inv_freq_, (void*)glob_tbl_, (void*)d_vrows_, (void*)d_vmap_,
-                  (void*)d_tap_rows_, (void*)fws_})
+                  (void*)d_tap_rows_, (void*)fws_, (void*)d_kvl_})
     if (p) cudaFree(p);
   if (b_) {
     Bufs& b = *b_;
@@ -270,12 +277,18 @@ void Engine::alloc_buffers() {
   if (c_.world > 1) mk(b.LOGP, LR * vocab_r_);  // (world 1: the head writes LOG itself)
   mk(b.LOG, LR * kVocab);
   LOG_ = b.LOG;
-  // the step's inputs: the decode-size arrays first (a graph step copies one prefix), then the prefill-size ones
+  // the step's inputs: the decode-size arrays first (a graph step copies one prefix: ids, pos, slots, starts, logit
+  // rows, context rows, P813's cache positions and chain starts), then the prefill-size ones
   const size_t S = c_.slots, D = std::min<size_t>(kGraphRows, R), CR = sizeof(dsk::CtxRow);
-  si_.init({D * 4, D * 4, D * 4, (S + 1) * 4, LR * 4, D * CR, R * 4, R * 4, R * 4, kMaxLanes * 2 * 4, R * CR});
+  si_.init({D * 4, D * 4, D * 4, (S + 1) * 4, LR * 4, D * CR, D * 4, (D + 1) * 4, R * 4, R * 4, R * 4,
+            kMaxLanes * 2 * 4, R * CR});
   d_ss_ = reinterpret_cast<int*>(si_.at(3));
   d_lr_ = reinterpret_cast<int*>(si_.at(4));
-  d_lss_ = reinterpret_cast<int*>(si_.at(9));
+  d_wpos_ = reinterpret_cast<int*>(si_.at(6));
+  d_ass_ = reinterpret_cast<int*>(si_.at(7));
+  d_lss_ = reinterpret_cast<int*>(si_.at(11));
+  // P813 tree_commit's inputs: the kept rows' tap rows [D], the cache moves [D][3]
+  tin_.init({D * 4, D * 12});
   qlog::info("model", "rank %d · step buffers %.2f GiB (%zu rows, %zu logit rows)", c_.rank,
              buf_bytes_ / double(1 << 30), R, LR);
 }
@@ -347,12 +360,56 @@ dsk::Switches Engine::sw() const {
   w.agree = patch::on(patch::draft_agree) && c_.world > 1, w.ctx_pin = patch::on(patch::dsp_ctx_pin);
   w.lengths = patch::on(patch::spec_adapt);  // (the round's verify rows: model/dfl_len.h — every draft kept here)
   w.greedy = patch::on(patch::spec_greedy), w.adapt = false;
+  // P813: side candidates from the call's lattice (core/tree.h tree_side) — with the lengths hook only (its tree_rows
+  // picks the rows)
+  w.tree = patch::on(patch::spec_tree) && w.lengths ? kTreeSide : 0;
   return w;
+}
+
+void Engine::set_cost(const DflCost& c) {
+  cost_ = c;
+  // P813's table: draft_init's, with no rows past what a chain round of B sequences can verify (16 · B: the measured
+  // widths — past them the table is its last segment extended, and the verify's cost steps there, e.g. TP1 FITQ B 4
+  // 16 → 20 rows +22.7 ms, are not in it)
+  tcost_ = TreeCost{};
+  if (!c.on()) return;
+  tcost_.rmax = c.rmax, tcost_.ms = c.ms;
+  const int W = c.rmax + 1, nb = int(c.ms.size()) / W;
+  for (int B = 1; B <= nb; B++)
+    for (int R = B * kDflBlock + 1; R < W; R++) tcost_.ms[size_t(B - 1) * W + R] = INFINITY;
+}
+
+// P813's side rows of a sequence: the layout's chains (rows each the child of the row before) must each start below a
+// row of the sequence's first chain — a chain's keys below its first position are read at their positions
+// (AttnRows::wpos), which only the first chain's rows hold. A side node whose row starts a chain under a parent outside
+// the first chain (a side node's second side child) is dropped with its subtree (rare: best-first values of a side
+// node's second child are small); the rest is its own layout's tree. The walk rows (kw: the drafts after the spine,
+// nodes k + 1 … k + kw ≤ |drafts|) extend the first chain: never dropped here.
+static void tree_chains_ok(const SpecSeq& q, int k, int kw, std::vector<int>& use) {
+  const int K = int(q.drafts.size());  // (tree_layout's nodes: side candidate i is node K + 1 + i)
+  for (int it = 0; it < kTreeRows && !use.empty(); it++) {
+    const TreeLayout L = tree_layout(q.last, q.drafts, k, q.side, use, kw);
+    int f = 1;  // the first chain's rows
+    while (f < L.rows() && L.par[f] == f - 1) f++;
+    int bad = -1;
+    for (int r = f; r < L.rows() && bad < 0; r++)
+      if (L.par[r] != r - 1 && L.par[r] >= f) bad = L.node[r] - K - 1;
+    // the side rows the layout kept (it drops a node whose parent is not kept), the bad one out (walk rows: not side)
+    std::vector<int> nu;
+    for (int r = k + 1; r < L.rows(); r++)
+      if (L.node[r] > K && L.node[r] - K - 1 != bad) nu.push_back(L.node[r] - K - 1);
+    std::sort(nu.begin(), nu.end());
+    const bool done = bad < 0 && nu.size() == use.size();
+    use = nu;
+    if (done) return;
+  }
 }
 
 // the verify rows of each sequence of a round (SpecTarget::lengths; model/dfl_len.h): host fp32 on the drafts' q
 // probabilities, which every rank holds alike (P3110 draft_agree: rank 0's), and draft_init's table — the same lengths
-// on every rank
+// on every rank. P813: the spine stays the chain rule's; core/tree.h tree_rows (TreeRowSeq::spine_fixed) adds side rows
+// (the drafter's side candidates — every rank's the same: rank 0's lattice under draft_agree) and walk rows (the drafts
+// after the spine) while each raises the round's tokens per ms → q->side_use, q->spine_walk
 std::vector<int> Engine::spec_lengths(const std::vector<SpecSeq*>& q) const {
   std::vector<DflLenSeq> v(q.size());
   for (size_t b = 0; b < q.size(); b++) {
@@ -362,7 +419,38 @@ std::vector<int> Engine::spec_lengths(const std::vector<SpecSeq*>& q) const {
       v[b].copy = true, v[b].drafts = int(q[b]->drafts.size());
   }
   const bool th = patch::on(patch::spec_adapt) && spec, thg = th && patch::on(patch::spec_greedy);
-  return dfl_lengths(v, cost_, th ? spec->rule.th : nullptr, thg ? spec->rule.thg : nullptr);
+  const std::vector<int> n = dfl_lengths(v, cost_, th ? spec->rule.th : nullptr, thg ? spec->rule.thg : nullptr);
+  for (SpecSeq* s : q) s->side_use.clear(), s->spine_walk = 0;
+  // P813 with the table: a round the table holds (its B) without a P168 copy (a shared round's copies may pass 16 rows
+  // a sequence: past the tree's table); else the chain rule alone, as without the patch
+  bool copies = false;
+  for (const SpecSeq* s : q) copies |= s->qp.empty() && !s->drafts.empty();
+  if (!(patch::on(patch::spec_tree) && patch::on(patch::spec_adapt) && tcost_.on() && spec && !copies &&
+        q.size() * size_t(tcost_.rmax + 1) <= tcost_.ms.size() && long(q.size()) <= tcost_.rmax))
+    return n;
+  std::vector<TreeRowSeq> t(q.size());
+  std::vector<char> on(q.size(), 0);
+  for (size_t b = 0; b < q.size(); b++) {
+    SpecSeq& s = *q[b];
+    TreeRowSeq& r = t[b];
+    r.qp = s.qp.data(), r.rate = cost_.rate, r.cap = s.cap, r.prob = s.temp > 0.f, r.side_scale = kTreeSideScale;
+    r.spine_fixed = n[b];
+    // tree rows: a drafted sequence's own drafts (whole: the side nodes' spine parents index them) and side candidates,
+    // below kTreeMaxPos, its drafts verified by this round (core/spec: the source kept, drawn at this temperature),
+    // without penalties or P808 masks (core/spec: those verify their chain)
+    const Spec::QDraw& w = spec->qd.at(size_t(s.slot));
+    on[b] = s.qp.size() == s.drafts.size() && s.drafts.size() <= size_t(kDflLenMax) && s.src_ok &&
+            !(w.prob && !(w.t == s.temp)) && s.pos + kMaxSeqRows < kTreeMaxPos && !s.penal() && !spec->gm_on(s.slot);
+    r.drafts = on[b] ? int(s.drafts.size()) : n[b];  // (not a tree: its chain only — no walk rows past it)
+    r.side = on[b] && !s.side.tok.empty() ? &s.side : nullptr;
+  }
+  const std::vector<TreeRowPick> pk = tree_rows(t, tcost_);
+  for (size_t b = 0; b < q.size(); b++) {
+    if (!on[b]) continue;
+    q[b]->spine_walk = pk[b].walk, q[b]->side_use = pk[b].side;
+    if (!q[b]->side_use.empty()) tree_chains_ok(*q[b], n[b], pk[b].walk, q[b]->side_use);
+  }
+  return n;
 }
 
 // ---- the step ---------------------------------------------------------------------------------------------------
@@ -372,16 +460,20 @@ int Engine::mx8_rows() const {
 
 const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                           const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows, bool prefill,
-                          bool verify) {
+                          bool verify, const SpecTree* tree) {
   const int B = int(slot.size()), M = int(ids.size()), S = c_.slots;
   if (B < 1 || B > S || int(ss.size()) != B + 1 || ss[0] != 0 || ss[B] != M || int(pos.size()) != M)
     qlog::fail("step", "%d sequences, %d rows, %zu starts, %zu positions", B, M, ss.size(), pos.size());
   if (M > c_.max_rows || (!prefill && M > dec_rows_) || (verify && prefill))
     qlog::fail("step", "%d rows (%s%s; decode-kind ≤ %d)", M, prefill ? "prefill" : "decode", verify ? ", verify" : "",
                dec_rows_);
+  const int D = std::min<int>(kGraphRows, c_.max_rows + kRowSlack);  // (the decode-size input arrays' rows)
+  if (tree && (!verify || M > D || int(tree->par.size()) != M || int(tree->depth.size()) != M))
+    qlog::fail("step", "tree verify: %d rows (≤ %d), verify %d, %zu parents, %zu depths", M, D, verify,
+               tree->par.size(), tree->depth.size());
   std::vector<char> seen(S, 0);
   std::vector<long> end(B);
-  std::vector<int> rslot(M);
+  std::vector<int> rslot(M), wpos, ass;
   for (int b = 0; b < B; b++) {
     const int sl = slot[b], n = ss[b + 1] - ss[b];
     if (sl < 0 || sl >= S || seen[sl] || n < 1 || (!prefill && n > kAttnSpecRows))
@@ -390,11 +482,36 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     const int p0 = pos[ss[b]];
     if (p0 != hist_[sl]) qlog::fail("step", "slot %d: first position %d, history %ld", sl, p0, hist_[sl]);
     for (int j = 0; j < n; j++) {
-      if (pos[ss[b] + j] != p0 + j) qlog::fail("step", "slot %d: positions not consecutive", sl);
-      rslot[ss[b] + j] = sl;
+      // (P813: a row at its depth's position, its parent an earlier row of its sequence one shallower)
+      const int r = ss[b] + j, pr = tree ? tree->par[r] : r - 1;
+      const bool ok = !tree ? pos[r] == p0 + j
+                            : pos[r] == p0 + tree->depth[r] && (j ? pr >= ss[b] && pr < r &&
+                                                                     tree->depth[r] == tree->depth[pr] + 1
+                                                                  : tree->depth[r] == 0 && pr < 0);
+      if (!ok) qlog::fail("step", "slot %d: positions not %s", sl, tree ? "the rows' depths" : "consecutive");
+      rslot[r] = sl;
     }
     if (p0 + n > c_.ctx) qlog::fail("step", "slot %d: position %d past the context %ld", sl, p0 + n - 1, c_.ctx);
-    end[b] = p0 + n;
+    end[b] = p0 + n;  // (P813: each row's K / V at its index position — rows ss[b] … at p0 …, as a chain's)
+    if (tree) {  // the attention's chains: a row starts one unless its parent is the row before it; every later chain
+                 // under a row of the first one (attn.h AttnRows::wpos — spec_lengths' tree_chains_ok)
+      int f = 1;
+      while (f < n && tree->par[ss[b] + f] == ss[b] + f - 1) f++;
+      ass.push_back(ss[b]);
+      for (int j = 0; j < n; j++) wpos.push_back(p0 + j);
+      for (int j = f; j < n; j++) {
+        const int pr = tree->par[ss[b] + j];
+        if (pr == ss[b] + j - 1) continue;
+        if (pr >= ss[b] + f) qlog::fail("step", "slot %d: tree row %d under row %d outside the first chain", sl, j,
+                                        pr - ss[b]);
+        ass.push_back(ss[b] + j);
+      }
+    }
+  }
+  tree_ = tree != nullptr;
+  if (tree_) {  // padded with empty chains to M: the attention's launches hold M only (the graph's key)
+    ba_ = int(ass.size()), bpad_ = M;
+    ass.resize(size_t(bpad_) + 1, M);
   }
   for (int r : vrows_)  // vision: given rows in prompt steps, rows of this step
     if (!prefill || r < 0 || r >= M) qlog::fail("step", "given embedding row %d (M %d, prefill %d)", r, M, prefill);
@@ -411,6 +528,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   if (int(lr.size()) > c_.logit_rows) qlog::fail("step", "%zu logit rows > %d", lr.size(), c_.logit_rows);
   cache_->reserve(slot, end, s_);  // (KvFull before anything changed)
   M_ = M, B_ = B, R_ = int(lr.size()), prefill_ = prefill, verify_ = verify;
+  vpart_ = verify && spec && spec->part_only;  // P812: the round's accept from the parts (target() part)
   // P4795 off at run time with the whole-model cache made at load (a test's off arm): a prompt step starts from an empty
   // cache — every linear decoded once a step, as the two-layer cache does (stream order keeps earlier readers safe)
   if (dc_all_ && prefill && !patch::on(patch::fitq_dc_all)) fitq_dcache_clear();
@@ -424,12 +542,14 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
         patch::on(patch::fitq_a8in);
   x8_ = aq_ && patch::on(patch::fitq_x8);  // (P4797)
   if (W_.fitq) prog_.set_row(b_->bX, ld8());
-  pmax_ = int(*std::max_element(end.begin(), end.end()) - 1);
+  // (P813: the largest logical position — the attention's; the rows' index positions only place K / V)
+  pmax_ = tree_ ? *std::max_element(pos.begin(), pos.end()) : int(*std::max_element(end.begin(), end.end()) - 1);
   // the drafter's context rows: a decode-kind step's every row (one piece); a prefill-kind step's last ring_rows()
-  // rows of each sequence (a piece each)
+  // rows of each sequence (a piece each); none in a P813 tree step (side rows share positions: tree_commit writes the
+  // kept rows')
   std::vector<dsk::CtxRow> meta;
   segs_.clear();
-  if (dfl_) {
+  if (dfl_ && !tree_) {
     const int tail = dfl_->d.ring_rows();
     std::vector<int> sp, ssl;
     for (int b = 0; b < B; b++) {
@@ -445,11 +565,11 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     meta = dsk::Drafter::ctx_meta(sp, ssl);
   }
   // inputs: the decode-size row arrays for M ≤ kGraphRows, else the prefill-size ones
-  const bool small = M <= std::min<int>(kGraphRows, c_.max_rows + kRowSlack);
-  d_ids_ = reinterpret_cast<int*>(si_.at(small ? 0 : 6));
-  d_pos_ = reinterpret_cast<int*>(si_.at(small ? 1 : 7));
-  d_rslot_ = reinterpret_cast<int*>(si_.at(small ? 2 : 8));
-  d_meta_ = reinterpret_cast<dsk::CtxRow*>(si_.at(small ? 5 : 10));
+  const bool small = M <= D;
+  d_ids_ = reinterpret_cast<int*>(si_.at(small ? 0 : 8));
+  d_pos_ = reinterpret_cast<int*>(si_.at(small ? 1 : 9));
+  d_rslot_ = reinterpret_cast<int*>(si_.at(small ? 2 : 10));
+  d_meta_ = reinterpret_cast<dsk::CtxRow*>(si_.at(small ? 5 : 12));
   // the scheduling: decode path (graph parts, prefetch), prefill lanes (world 2), else the eager table
   enum { kEager, kDec, kLanes } mode = kEager;
   PMode pm;
@@ -486,9 +606,11 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
                                {d_ss_, ss.data(), size_t(B + 1) * 4},
                                {d_lr_, lr.data(), lr.size() * 4},
                                {d_meta_, meta.data(), meta.size() * sizeof(dsk::CtxRow)},
+                               {d_wpos_, wpos.data(), wpos.size() * 4},
+                               {d_ass_, ass.data(), ass.size() * 4},
                                {d_lss_, lss.data(), lss.size() * 4}};
   const bool graph = mode == kDec && patch::on(patch::step_graph);
-  if (graph) si_.send_pinned(up, 6, size_t(si_.at(6) - si_.base()), s_);
+  if (graph) si_.send_pinned(up, 8, size_t(si_.at(8) - si_.base()), s_);
   else si_.send(up, int(sizeof up / sizeof up[0]), s_);
   if (nv_) {  // vision: the given rows, and per step row its row of E (itself) or −1
     std::vector<int> vm(M, -1);
@@ -503,22 +625,28 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     // (+ attention's long-context bit: the G layers' decode form follows the step's largest position — glim-u2; and
     // P2931's halves from kAttnSplitPos — glspeed4)
     prog_.run(P, &graphs_, {long(prefill), M, B, R_, long(attn_dec_long(pmax_, kvh_, c_.kv_fmt)),
-                            long(attn_dec_split(pmax_, kvh_))},
+                            long(attn_dec_split(pmax_, kvh_)), long(vpart_), long(tree_)},
               patch::on(patch::graph_cache) ? size_t(c_.graph_cap) : size_t(32));
   } else {
     prog_.exec(P);
   }
+  if (tl_ && !tl_->idle()) {  // *opt* logit_bias / tok_lp (kernels/lp/tok_lp.h): before anything draws from the rows
+    std::vector<int> rs(lr.size());  // (logit row r: step row lr[r] — a P813 tree verify's rows too, in their order)
+    for (size_t r = 0; r < lr.size(); r++) rs[r] = rslot[size_t(lr[r])];
+    const bool part = vpart_ && c_.world > 1;  // (P812: LOGP's part rows; else LOG's full rows, the parts gathered)
+    tl_->tail(part ? b_->LOGP : b_->LOG, part ? vocab_r_ : kVocab, R_, rs.data(), part, s_);
+  }
   if (nv_) CUDA_CHECK(cudaStreamSynchronize(s_));  // (the host vectors of the vision rows)
   const auto cnt = prog_.count(P);
   char bf[256];
-  std::snprintf(bf, sizeof bf, "M %d · %s · %d parts · %d runs · %d collectives (%d async)", M,
+  std::snprintf(bf, sizeof bf, "M %d · %s · %d parts · %d runs · %d collectives (%d async)%s", M,
                 mode == kDec ? (graph ? "decode path, graph" : "decode path") : mode == kLanes ? "lanes" : "eager",
-                cnt.parts, cnt.runs, cnt.colls, cnt.async);
+                cnt.parts, cnt.runs, cnt.colls, cnt.async, tree_ ? " · tree" : "");
   info_ = bf;
   if (std::getenv(PLUS_ENV("PLAN_DESC"))) desc_ = prog_.describe(P);
   nv_ = 0, vemb_ = nullptr, vrows_.clear();
-  if (verify) {  // commit() keeps a prefix of each sequence's rows (histories only)
-    vslots_ = slot, vp0_.assign(B, 0), vn_.assign(B, 0);
+  if (verify) {  // commit() keeps a prefix of each sequence's rows (histories only); tree_commit its path
+    vslots_ = slot, vp0_.assign(B, 0), vn_.assign(B, 0), vss_.assign(ss.begin(), ss.end() - 1);
     for (int b = 0; b < B; b++) vp0_[b] = pos[ss[b]], vn_[b] = ss[b + 1] - ss[b];
   } else {
     for (int b = 0; b < B; b++) hist_[slot[b]] = end[b];
@@ -537,12 +665,53 @@ void Engine::commit(const std::vector<int>& slots, const std::vector<int>& keep)
   }
 }
 
+// P813: the tree step wrote row i of a sequence at position p0 + i and no drafter context rows. The kept path's row
+// path[j] (depth j: its K / V rotated at p0 + j) → position p0 + j in every layer's cache (attn_kv_move, in path order),
+// then the drafter's context rows of the kept rows from their taps (gathered past the step's rows in TAP: one ctx call,
+// each row the bits a decode-kind step's ctx op gives it — core/drafter.cc ctx_dev's row-wise kernels)
+void Engine::tree_commit(const std::vector<int>& slots, const std::vector<int>& keep,
+                         const std::vector<std::vector<int>>& path) {
+  if (slots.size() != keep.size() || path.size() != slots.size())
+    qlog::fail("commit", "tree: %zu slots, %zu counts, %zu paths", slots.size(), keep.size(), path.size());
+  std::vector<int> taps, mv, sp, ssl;
+  for (size_t i = 0; i < slots.size(); i++) {
+    const auto it = std::find(vslots_.begin(), vslots_.end(), slots[i]);
+    if (it == vslots_.end()) qlog::fail("commit", "slot %d was not in the last verify", slots[i]);
+    const size_t b = size_t(it - vslots_.begin());
+    const std::vector<int>& pt = path[i];
+    if (keep[i] < 1 || keep[i] > vn_[b] || int(pt.size()) != keep[i] || pt[0] != 0)
+      qlog::fail("commit", "slot %d keeps %d of %d rows (path of %zu)", slots[i], keep[i], vn_[b], pt.size());
+    const int p0 = vp0_[b];
+    for (int j = 0; j < keep[i]; j++) {
+      if (j && (pt[j] <= pt[j - 1] || pt[j] >= vn_[b])) qlog::fail("commit", "slot %d: path row %d", slots[i], pt[j]);
+      if (pt[j] != j) mv.insert(mv.end(), {slots[i], p0 + pt[j], p0 + j});
+      taps.push_back(vss_[b] + pt[j]), sp.push_back(p0 + j), ssl.push_back(slots[i]);
+    }
+    hist_[slots[i]] = p0 + keep[i];
+  }
+  const int nm = int(mv.size() / 3), K = int(taps.size());
+  const int D = std::min<int>(kGraphRows, c_.max_rows + kRowSlack);
+  if (K > D || (dfl_ && M_ + K > c_.max_rows + kRowSlack))
+    qlog::fail("commit", "tree: %d kept rows (≤ %d, TAP rows %d + %d)", K, D, M_, K);
+  int* d_taps = reinterpret_cast<int*>(tin_.at(0));
+  int* d_mv = reinterpret_cast<int*>(tin_.at(1));
+  const StepInputs::Up up[] = {{d_taps, taps.data(), taps.size() * 4}, {d_mv, mv.data(), mv.size() * 4}};
+  tin_.send_pinned(up, 2, size_t(tin_.at(1) - tin_.base()) + mv.size() * 4, s_);
+  attn_kv_move(d_kvl_, kLayers, kvh_, d_mv, nm, s_);
+  if (dfl_) {
+    bf16* g = b_->TAP + size_t(M_) * kTapsW;  // (TAP's rows past the step's: free until the next step)
+    gather_rows(b_->TAP, long(kTapsW) * 2, d_taps, K, g, long(kTapsW) * 2, kTapsW * 2, s_);
+    dfl_->d.ctx(g, sp, ssl, s_, sw());
+  }
+}
+
 void Engine::reset(int slot) {
   if (slot < 0 || slot >= c_.slots) qlog::fail("reset", "slot %d", slot);
   CUDA_CHECK(cudaStreamSynchronize(s_));
   cache_->reset(slot, s_);
   hist_[slot] = 0;
   vslots_.clear();
+  if (tl_) tl_->clear(slot);  // (logit_bias / tok_lp: reset clears them)
   CUDA_CHECK(cudaStreamSynchronize(s_));
 }
 
@@ -566,6 +735,30 @@ SpecTarget Engine::target() {
   if (dfl_) {
     t.draft = [this](const std::vector<SpecSeq*>& q) { dfl_->d.draft(q, spec, c_.ctx, s_, sw()); };
     t.lengths = [this](const std::vector<SpecSeq*>& q) { return spec_lengths(q); };
+    // P813 (whatever the patch now: the drafter fills SpecSeq::side only while it is on — sw() — so a round without
+    // side rows calls verify / commit as before)
+    t.tree_verify = [this](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& sl,
+                           const std::vector<int>& ss, const SpecTree& tr) {
+      return step(ids, pos, sl, ss, true, {}, false, true, &tr);
+    };
+    t.tree_commit = [this](const std::vector<SpecSeq*>& q, const std::vector<int>&, const std::vector<int>&,
+                           const std::vector<int>& keep, const std::vector<std::vector<int>>& path) {
+      std::vector<int> sl(q.size());
+      for (size_t b = 0; b < q.size(); b++) sl[b] = q[b]->slot;
+      tree_commit(sl, keep, path);
+    };
+  }
+  if (patch::on(patch::dist_sample) && c_.world > 1) {  // P812: the accept from this rank's part (the head's LOGP)
+    t.part = [this]() { return SpecTarget::Part{b_->LOGP, vocab_r_, c_.rank * vocab_r_, vocab_r_}; };
+    t.full = [this]() -> const float* {
+      const long hw = long(vocab_r_) * 4;
+      const AgPiece pp{b_->LOGP, b_->LOG, hw, 2 * hw, 0, hw, int(hw)};
+      comm_->all_gather_rows(&pp, 1, R_, s_);
+      return b_->LOG;
+    };
+    t.xchg = [this](const void* a, void* b, size_t n) {
+      comm_->all_gather_f32(static_cast<const float*>(a), static_cast<float*>(b), n / 4, s_);
+    };
   }
   return t;
 }
@@ -576,6 +769,10 @@ long Engine::ckpt_restore(int slot, int id) {
   hist_[slot] = q;
   vslots_.clear();
   return q;
+}
+void Engine::disk_placed(int dst, long q) {
+  if (dst < 0 || dst >= c_.slots || hist_.at(dst)) qlog::fail("prefix", "placed: slot %d holds %ld positions", dst, long(hist_.at(dst)));
+  hist_[dst] = q;
 }
 long Engine::ckpt_share(int dst, int id) {
   const int src = cache_->ckpt_slot(id);

@@ -3,7 +3,9 @@
 // kv_dtype bf16 —, 1 fp8 and 3 nvfp4 — G layers). Caches: G = a page pool [pages, page_rows, row] + a page table
 // [slots, np] (int64 device addresses); S = a ring [slots, kAttnRing, row] (rows as uint8); row = attn_row_bytes(kvh,
 // fmt): 512·kvh (bf16), 256·kvh (e4m3) or 144·kvh (the NVFP4 record) bytes.
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
+#include <cstring>
 #include <torch/extension.h>
 
 #include "kernels/attn/attn.h"
@@ -27,11 +29,16 @@ float* F(const torch::Tensor& t) { return has(t) ? t.data_ptr<float>() : nullptr
 
 int g_pmax = -1;
 torch::Tensor g_cs;  // the rotary table core() passes (P4792's S layers; set by core_cs(), empty: null)  // the rows' pmax (attn_dec_long; −1: not given — the long-context form), set by pmax()
+torch::Tensor g_wpos;  // P813: every call's rows' cache positions (AttnRows::wpos; set by wpos(), empty: null)
 E::AttnRows rows_of(const torch::Tensor& pos, const torch::Tensor& slot, const torch::Tensor& seq, int est = 0) {
   TORCH_CHECK(pos.dtype() == torch::kInt32 && slot.dtype() == torch::kInt32 && seq.dtype() == torch::kInt32);
   E::AttnRows r;
   r.pos = pos.data_ptr<int>(), r.slot = slot.data_ptr<int>(), r.seq = seq.data_ptr<int>();
   r.M = int(pos.numel()), r.B = int(seq.numel()) - 1, r.est = est, r.pmax = g_pmax;
+  if (has(g_wpos)) {
+    TORCH_CHECK(g_wpos.dtype() == torch::kInt32 && g_wpos.numel() == pos.numel(), "wpos: int32 [M]");
+    r.wpos = g_wpos.data_ptr<int>();
+  }
   return r;
 }
 E::AttnKv kv_of(const torch::Tensor& table, int page_rows, const torch::Tensor& ring, int kvh, int fmt) {
@@ -106,6 +113,21 @@ void dec_cl(int cl) { E::g_attn_dec_cl = cl; }
 int cl_max(int fmt) { return E::attn_dec_cl_max(fmt); }
 void pmax(int p) { g_pmax = p; }
 void core_cs(torch::Tensor cs) { g_cs = cs; }
+void wpos(torch::Tensor w) { g_wpos = w; }
+// P813 tree_commit's moves: moves [n, 3] int32 (slot, from, to) over the given layer views (G: a page table; S: a ring)
+void kv_move(std::vector<torch::Tensor> tables, int page_rows, std::vector<torch::Tensor> rings, int kvh, int fmt,
+             torch::Tensor moves) {
+  std::vector<E::AttnKv> v;
+  for (auto& t : tables) v.push_back(kv_of(t, page_rows, {}, kvh, fmt));
+  for (auto& r : rings) v.push_back(kv_of({}, 0, r, kvh, 0));
+  auto d = torch::empty({int64_t(v.size() * sizeof(E::AttnKv))}, torch::TensorOptions().dtype(torch::kUInt8));
+  std::memcpy(d.data_ptr(), v.data(), v.size() * sizeof(E::AttnKv));
+  auto dd = d.to(torch::kCUDA);
+  TORCH_CHECK(moves.dtype() == torch::kInt32 && moves.is_cuda());
+  E::attn_kv_move(reinterpret_cast<const E::AttnKv*>(dd.data_ptr()), int(v.size()), kvh, moves.data_ptr<int>(),
+                  int(moves.numel() / 3), st());
+  C10_CUDA_CHECK(cudaStreamSynchronize(st()));
+}
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -122,6 +144,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("cl_max", &cl_max);
   m.def("pmax", &pmax);
   m.def("core_cs", &core_cs);
+  m.def("wpos", &wpos);
+  m.def("kv_move", &kv_move);
   m.attr("DEC_LONG_BF16_W2") = E::kAttnDecLongBf16W2;
   m.attr("RING") = E::kAttnRing;
   m.attr("MAXCH") = E::kAttnMaxCh;

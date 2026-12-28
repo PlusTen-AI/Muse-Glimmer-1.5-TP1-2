@@ -17,6 +17,12 @@ RUN pip install --no-deps fastapi==0.115.6 starlette==0.41.3 uvicorn==0.32.1 && 
 # with PIL LANCZOS — and opencv-python-headless 5.0.0.93 with its own FFmpeg) so the same file gives the same pixels
 RUN pip install --no-deps pillow==13.0.0 opencv-python-headless==5.0.0.93 && \
     python -c "import PIL, cv2; assert PIL.__version__ == '13.0.0' and cv2.__version__.startswith('5.0.0'), (PIL.__version__, cv2.__version__)"
+# P808 / response_format (server/grammar.py): xgrammar, vLLM's structured-output backend — pinned as DeepSeek-V4.1's
+# image, no dependency resolution: torch, numpy, pydantic, typing_extensions and apache-tvm-ffi come with the base
+# image; transformers only because xgrammar imports its tokenizer classes, at 5.17.0 — the newest release whose
+# huggingface-hub / tokenizers ranges the base image's (1.24 / 0.23.1) meet, so no base package changes
+RUN pip install --no-deps xgrammar==0.2.9 transformers==5.17.0 && \
+    python -c "import xgrammar, transformers; xgrammar.GrammarCompiler(xgrammar.TokenizerInfo([b'a', b'b'])); print('xgrammar ok')"
 # no NGC banner in docker logs: plain entrypoint
 ENTRYPOINT []
 WORKDIR /work/src

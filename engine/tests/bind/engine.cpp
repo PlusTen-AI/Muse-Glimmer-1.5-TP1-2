@@ -34,6 +34,7 @@
 #include "kernels/sample/sample.h"
 #include "model/model.h"
 #include "model/patches.h"
+#include "disk_bind.h"
 #include "iface_bind.h"
 #include "lp_bind.h"
 #include "spec_bind.h"
@@ -51,8 +52,16 @@ spb::Pens g_pen;
 spb::Samp g_s;
 const float* g_last_verify = nullptr;
 int g_last_verify_rows = 0;
+// P813: the last verify was a tree step — spec_logits gives its kept rows (each sequence's path, in round order: the
+// rows of the emitted positions, as a chain round's first rows are)
+bool g_last_tree = false;
+std::vector<int> g_tree_ss, g_tree_kept;
 int g_ndraft = 0;  // drafts a round (0: no drafter)
 torch::Tensor rows_out(const float* lg, int R) { return spb::rows_out(lg, R, kVocab, g_e->stream()); }
+// *opt* logit_bias / tok_lp / tok_lp_out (docs/iface.md §1.2; lp_bind.h, kernels/lp/tok_lp.h): each draw call's
+// records of the tokens it drew for the asking slots (the engine's kept raw rows of the last step)
+lpb::Glp g_glp;
+LpOut glp_rec(const std::vector<int>& rows, const std::vector<int>& t, int top) { return g_e->tok_lp_rows(rows, t, top); }
 
 bool off_word(const std::string& v) { return v.empty() || v == "off" || v == "False" || v == "false" || v == "0"; }
 template <class T, class F>
@@ -115,9 +124,11 @@ py::dict init(const py::dict& cfg) {
   f["kv_dtype"] = kd;
   return f;
 }
+void slot_reset(int s) { g_sq.erase(s), g_first.erase(s), g_e->reset(s), g_glp.drop(s); }
 void engine_close() {
+  dkb::shutdown();  // ([prefix]: its threads and pinned buffers before the engine)
   if (g_e) cudaStreamSynchronize(g_e->stream());
-  g_sq.clear(), g_first.clear();
+  g_sq.clear(), g_first.clear(), g_glp = lpb::Glp{};
   g_spec.reset();
   g_s.free_all(), g_pen.free_all();
   g_e.reset();
@@ -150,7 +161,13 @@ std::vector<int> run(int kind, const std::vector<int>& ids, const std::vector<in
   cudaStream_t s = g_e->stream();
   float* lg = const_cast<float*>(g_e->step(ids, pos, slot, ss, false, {}, pf_kind(kind), false));
   const bool pen = g_s.put(g_pen, slot, temp, top_k, top_p, min_p, seed, ctr, rep, freq, pres, s);
-  return g_s.draw(lg, B, kVocab, pen, s);
+  std::vector<int> t = g_s.draw(lg, B, kVocab, pen, s);
+  if (g_glp.on()) {  // (*opt* tok_lp: sequence b's token from logit row b)
+    std::vector<std::vector<int>> lr(static_cast<size_t>(B)), tk(static_cast<size_t>(B));
+    for (int b = 0; b < B; b++) lr[size_t(b)] = {b}, tk[size_t(b)] = {t[size_t(b)]};
+    g_glp.after(glp_rec, slot, lr, tk);
+  }
+  return t;
 }
 void pen_begin(int slot, const std::vector<int>& prompt) { g_pen.begin(slot, prompt, g_e->stream()); }
 void pen_add(int slot, const std::vector<int>& toks) { g_pen.add(slot, toks, g_e->stream()); }
@@ -168,9 +185,26 @@ void draft_make() {
   g_tg.verify = [verify](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& sl,
                          const std::vector<int>& ss, bool copy) {
     const float* lg = verify(ids, pos, sl, ss, copy);
-    g_last_verify = lg, g_last_verify_rows = int(ids.size());
+    g_last_verify = lg, g_last_verify_rows = int(ids.size()), g_last_tree = false;
     return lg;
   };
+  if (g_tg.tree_verify) {  // P813 (the engine's hooks: model.cc target())
+    auto tv = g_tg.tree_verify;
+    g_tg.tree_verify = [tv](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& sl,
+                            const std::vector<int>& ss, const SpecTree& tr) {
+      const float* lg = tv(ids, pos, sl, ss, tr);
+      g_last_verify = lg, g_last_verify_rows = int(ids.size()), g_last_tree = true, g_tree_ss = ss;
+      return lg;
+    };
+    auto tc = g_tg.tree_commit;
+    g_tg.tree_commit = [tc](const std::vector<SpecSeq*>& q, const std::vector<int>& p0, const std::vector<int>& n,
+                            const std::vector<int>& keep, const std::vector<std::vector<int>>& path) {
+      g_tree_kept.clear();
+      for (size_t b = 0; b < q.size() && b + 1 < g_tree_ss.size(); b++)
+        for (int r : path[b]) g_tree_kept.push_back(g_tree_ss[b] + r);
+      tc(q, p0, n, keep, path);
+    };
+  }
 }
 std::vector<SpecSeq*> seqs_of(const std::vector<int>& slots) { return spb::seqs_of(g_sq, slots); }
 // the first token from the last step's logit row lrow (its position = the slot's history), then the first drafts at
@@ -186,6 +220,7 @@ int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double 
   if (lrow < 0 || lrow >= g_e->logit_rows_last()) qlog::fail("spec", "logit row %d of %d", lrow, g_e->logit_rows_last());
   float* row = const_cast<float*>(g_e->step_logits()) + size_t(lrow) * kVocab;
   const int tok = g_spec->first(r, row);
+  g_glp.after(glp_rec, {slot}, {{lrow}}, {{tok}});  // (*opt* tok_lp: the first token's record)
   r.src_ok = true;
   if (draft && g_e->drafter()) g_tg.draft({&r});
   else if (g_e->drafter()) g_first.insert(slot);
@@ -200,7 +235,9 @@ void spec_draft(const std::vector<int>& slots) {
 std::vector<std::vector<int>> spec_round(const std::vector<int>& slots, bool draft_next, const std::vector<int>& caps) {
   draft_make();
   auto v = spb::round_seqs(g_sq, slots, caps, spb::kCapsSet);
-  return g_spec->round(g_tg, v, draft_next, false, 0.f);
+  auto out = g_spec->round(g_tg, v, draft_next, false, 0.f);
+  g_glp.round(glp_rec, *g_spec, v, out);  // (*opt* tok_lp: each emitted token's verify row)
+  return out;
 }
 // *opt* decode.copy_shared (P168 copy drafts in shared rounds; docs/iface.md — ERNIE / Qwen3.8's form): spec_round with
 // copies[i] (not empty) verified in place of sequence i's drafts — under the round's accept as a one-token draft (a
@@ -236,7 +273,8 @@ std::map<std::string, double> spec_stats(bool reset) {
   if (reset) g_spec->stats = SpecStats{};
   return {{"ms_verify", s.ms_verify}, {"ms_accept", s.ms_accept}, {"ms_commit", s.ms_commit}, {"ms_draft", s.ms_draft},
           {"rounds", double(s.rounds)}, {"seqs", double(s.seqs)}, {"rows", double(s.rows)},
-          {"verified", double(s.verified)}, {"accepted", double(s.accepted)}, {"emitted", double(s.emitted)}};
+          {"verified", double(s.verified)}, {"accepted", double(s.accepted)}, {"emitted", double(s.emitted)},
+          {"tree_seqs", double(s.tree_seqs)}, {"side_rows", double(s.side_rows)}, {"side_kept", double(s.side_kept)}};
 }
 // iface 1 draft_init(kind, args) → facts: kind must be the drafter init made. args (server/model.py draft_args, the
 // same on every rank): round_cost (ms of a round by B sequences and R verify rows, flattened [B][rmax + 1]) + rmax +
@@ -499,7 +537,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("rep"), py::arg("freq"), py::arg("pres"), nogil());
   m.def("pen_begin", &pen_begin, nogil());
   m.def("pen_add", &pen_add, nogil());
-  m.def("reset", [](int s) { g_sq.erase(s), g_first.erase(s), g_e->reset(s); }, nogil());
+  m.def("reset", &slot_reset, nogil());
   m.def("history", [](int s) { return g_e->history(s); });
   m.def("set_history", [](int s, long n) { g_e->set_history(s, n); }, nogil());
   m.def("draft_init", &draft_init, py::arg("kind"), py::arg("args"));
@@ -510,9 +548,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         nogil());
   m.def("spec_round_copy", &spec_round_copy, py::arg("slots"), py::arg("draft_next"), py::arg("caps"),
         py::arg("copies"), nogil());  // *opt* decode.copy_shared
-  m.def("spec_logits", []() { return rows_out(g_last_verify, g_last_verify_rows); }, nogil());
+  m.def("spec_logits", []() {
+    torch::Tensor t = rows_out(g_last_verify, g_last_verify_rows);
+    if (!g_last_tree) return t;  // (P813: the kept rows first, then the rest — a chain round's order)
+    std::vector<int64_t> ix(g_tree_kept.begin(), g_tree_kept.end());
+    std::vector<char> in(size_t(g_last_verify_rows), 0);
+    for (int r : g_tree_kept) in[size_t(r)] = 1;
+    for (int r = 0; r < g_last_verify_rows; r++)
+      if (!in[size_t(r)]) ix.push_back(r);
+    return t.index_select(0, torch::tensor(ix, torch::TensorOptions().dtype(torch::kInt64)).to(t.device()));
+  }, nogil());
   m.def("spec_stats", &spec_stats, py::arg("reset") = true);
   m.def("spec_verified", []() { return g_spec ? g_spec->verified : std::vector<int>{}; });
+  // iface *opt* spec_mask (P808 tool_grammar / response_format, server/grammar.py): the slot's next draw only among
+  // the ids whose bit is set (rows of ⌈vocab / 32⌉ little-endian uint32 words; b"" clears) — core/spec gm_set
+  m.def("spec_mask", [](int s, const py::bytes& mask) {
+    const std::string v = mask;
+    if (!g_spec) qlog::fail("spec_mask", "the rounds' Spec is not made yet");
+    py::gil_scoped_release nogil;
+    g_spec->gm_set(s, v.data(), v.size());
+  }, py::arg("slot"), py::arg("mask"));
   m.def("spec_drafts", [](int s) { return g_sq.at(s).drafts; });
   m.def("spec_conf", [](int s) { return g_sq.at(s).conf; });  // (DFlash-2 has no confidence head: empty)
   m.def("spec_rule", [](const std::vector<double>& th, int fixed, int solo) {
@@ -535,12 +590,24 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     draft_make();
     auto v = seqs_of({slot});
     v[0]->cap = cap;
-    return g_spec->copy(g_tg, *v[0], copy, follow, draft_next);
+    auto out = g_spec->copy(g_tg, *v[0], copy, follow, draft_next);
+    g_glp.round(glp_rec, *g_spec, v, {out});
+    return out;
   }, py::arg("slot"), py::arg("copy"), py::arg("cap") = 0, py::arg("follow") = -1, py::arg("draft_next") = true, nogil());
   m.def("spec_pos", [](int s) { return g_sq.at(s).pos; });
   m.def("draft_at", &draft_at, py::arg("slot"), py::arg("last"), py::arg("pos"), py::arg("n") = 0, nogil());
   // *opt* prompt_lp(row0, targets, top) → (lp, rank, ids, lps): prompt log-probabilities (model/lp.cc)
   PLUS_NS::lpb::def(m, [](int row0, const std::vector<int>& t, int top) { return g_e->prompt_lp(row0, t, top); });
+  // *opt* logit_bias(slot, ids, vals) M · tok_lp(slot, top) M (−1 off) · tok_lp_out(slot) P → (lp, rank, ids, lps)
+  PLUS_NS::lpb::def_tok(m, g_glp, []() -> TokLp& { return g_e->tok_lp(); });
+  // *opt* [prefix] disk_* (tests/bind/disk_bind.h): the caches' bytes on disk; a load's slot as ckpt_share leaves it
+  PLUS_NS::dkb::def(m, [] {
+    return PLUS_NS::dkb::caches_src(g_e->caches(), g_e->comm(), g_e->stream(), g_e->rank(), g_e->world(),
+                                    [](int d, long q, const std::vector<int>&) {
+                                      g_sq.erase(d), g_first.erase(d);
+                                      g_e->disk_placed(d, q);
+                                    }, &slot_reset);
+  });
   m.def("ckpt_on", []() { return g_e->ckpt_on(); });
   m.def("ckpt_init", [](int n) { g_e->ckpt_init(n); }, nogil());
   m.def("ckpt_save", [](int s, int id) { return g_e->ckpt_save(s, id); }, nogil());

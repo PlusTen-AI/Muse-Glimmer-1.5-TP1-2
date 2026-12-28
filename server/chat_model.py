@@ -86,7 +86,13 @@ visible text before it, nothing visible after (rule 2 — at finish "length" mus
 detect_and_parse: IncompleteToolOutputError → calls = []); a block muse-inference does not read (text or a tag between
 parameters, atem text between invocations, a nested wrapper, a parameter twice, an invocation without a name it reads)
 → no calls at all and that tool message's text as written in content (and any later tool message's), finish "stop"
-(rule 3). So the calls are held to the reply's end (streamed: each call one delta, at the end). Not taken from
+(rule 3). So the calls are held to the reply's end (not streamed, or one call: each call one delta, at the end;
+streamed with tools, a tool message's first call goes out as it decodes — Mia's DeepSeek-V4.1 0048, as TensorFold
+streams these atem calls, common proto/stream.LiveCalls: its header once its <atem:invoke name="…"> is whole and names
+an offered tool, each parameter's key, a value the typing keeps as written — a plain string schema, no null, nothing
+its text is checked against — as JSON-escaped pieces while it decodes (a </atem:parameter> waits until what follows
+says whether it ends the value), any other when it closes, the closing brace when the message ends and parses, the
+call itself at the reply's end; a message or reply the rules above refuse: no more pieces, a warning). Not taken from
 muse-inference: its validation of the whole arguments against the schema (a refusal; jsonschema is not in the image —
 the arguments are the conversion by the whole schema, its first try)."""
 import json
@@ -131,8 +137,8 @@ TEMPLATE_EFFORTS = ("low", "medium", "high", "xhigh")
 # (proto/render.py reads the names above from this module when it is imported: after them)
 from proto import render as hr  # noqa: E402
 from proto import toolstd  # noqa: E402
-from proto.stream import Detok, add_call, qlog  # noqa: E402
-from proto.tokens import SpanTokenizer  # noqa: E402
+from proto.stream import Detok, LiveCalls, Pairs, add_call, call_id, qlog  # noqa: E402
+from proto.tokens import SpanTokenizer, byte_level_vocab  # noqa: E402
 
 
 class TemplateError(ValueError):
@@ -287,6 +293,9 @@ class Chat:
         self.think_open = (self.start, *hs, self.message)
         self.think_answer = (self.start, *hu, self.message)
         self.think_end, self.think_other = self.eom, ()
+        # response_format with thinking (common grammar.After): the answer's body opens at the <|message|> of a header
+        # that left the reasoning (the scheduler's header mode: not thinking then) — the reasoning itself is free
+        self.json_after = (self.message, True)
         self.call = self.call_end = None  # a call message ends with <|eom|> like the reasoning: no one-token stop
         with open(os.path.join(model_dir, "generation_config.json")) as f:
             gc = json.load(f)
@@ -299,6 +308,15 @@ class Chat:
             tc = json.load(f)
         # Hugging Face passes the tokenizer's special tokens to the template (apply_chat_template)
         self.special = {k: _special(tc[k]) for k in ("bos_token", "eos_token", "pad_token") if tc.get(k)}
+
+
+    def grammar_vocab(self):
+        """response_format / P808 (common grammar.py): xgrammar's raw vocabulary — the byte-level BPE pieces' bytes,
+        every added token (the four framing tokens …) bytes no text has (proto/tokens.byte_level_vocab) — and the end
+        ids"""
+        if getattr(self, "_gvocab", None) is None:
+            self._gvocab = byte_level_vocab(self.model_dir)
+        return self._gvocab, sorted(self.eos)
 
     def template_vars(self, thinking, level):
         return dict(self.special, **template_vars(thinking, level))
@@ -758,6 +776,143 @@ class ToolArgs:
         return parsed
 
 
+_P_CLOSE = "</atem:parameter>"
+_I_CLOSE = "</atem:invoke>"
+_VARIES = ("enum", "const", "minLength", "maxLength", "not", "if", "then", "else", "anyOf", "oneOf", "$ref",
+           "pattern")
+
+
+def _fixed_string(schema):
+    """every string passes this property schema whatever its text (ToolArgs._valid's keywords that read the text
+    absent, its type a string's): its value is the text as written — streamable before it closes"""
+    if isinstance(schema, bool):
+        return schema
+    if not isinstance(schema, dict) or any(k in schema for k in _VARIES):
+        return False
+    t = schema.get("type")
+    if t is not None and not (t == "string" or isinstance(t, list) and "string" in t):
+        return False
+    return all(_fixed_string(c) for c in (schema.get("allOf") if isinstance(schema.get("allOf"), list) else ()))
+
+
+class _Live:
+    """A tool message's first call as it decodes (the module doc; Parser feeds it the body's text as it grows): read
+    in the template's form — blanks, <atem:function_calls>, blanks, <atem:invoke name="…">, parameters with only blanks
+    between them, </atem:invoke>; anything else (a bare invoke, text between parameters, a parameter twice, a name not
+    offered, a tag over 4096 characters) stops the pieces and the parse at the message's end decides."""
+    WINDOW = 4096
+
+    def __init__(self, live, index, names, schemas):
+        self.live, self.index, self.names, self.schemas = live, index, names, schemas
+        self.pairs, self.stage, self.pos, self.keys = Pairs(live, index), "lead", 0, set()
+        self.name = self.key = None
+        self.string, self.vat, self.scan = False, 0, 0
+
+    def _blank(self, body):
+        """the blanks from pos: → the first other character's place (len(body): none yet)"""
+        i = self.pos
+        while i < len(body) and body[i].isspace():
+            i += 1
+        return i
+
+    def feed(self, ev, body):
+        while self.stage not in ("off", "end"):
+            st = self.stage
+            if st == "value":
+                if self._value(ev, body):
+                    continue
+                return
+            i = self._blank(body)
+            rest = body[i:i + self.WINDOW]
+            if not rest:
+                return
+            if st in ("lead", "inv"):  # <atem:function_calls>, then <atem:invoke
+                want = _FUNCTION_CALLS_OPEN if st == "lead" else _INVOKE_OPEN
+                if not rest.startswith(want):
+                    if not want.startswith(rest):
+                        self.stage = "off"
+                    return
+                self.pos, self.stage = (i + len(want), "inv") if st == "lead" else (i, "name")
+            elif st == "name":
+                m = _ATEM_OPEN_RE.match(rest)
+                if m is None or m.group(1) != "invoke":
+                    if ">" in rest or len(rest) == self.WINDOW:
+                        self.stage = "off"
+                    return
+                name = m.group(2)
+                if name not in self.names:
+                    hits = [k for k in self.names if wire_tool_name(k) == name]
+                    name = hits[0] if len(hits) == 1 else None
+                if name is None:
+                    self.stage = "off"  # (a name not offered: the call is dropped, rule 1)
+                    return
+                self.name = name
+                self.live.head(ev, self.index, name)
+                self.pos, self.stage = i + m.end(), "params"
+            elif st == "params":
+                if rest.startswith(_I_CLOSE):
+                    self.stage = "end"
+                    return
+                m = _ATEM_OPEN_RE.match(rest)
+                if m is None:  # (a tag still being written waits; anything else is not the parse's form)
+                    part = _I_CLOSE.startswith(rest) or "<atem:parameter".startswith(rest) or (
+                        rest.startswith("<atem:parameter") and ">" not in rest and len(rest) < self.WINDOW)
+                    if not part:
+                        self.stage = "off"
+                    return
+                key = m.group(2)
+                if m.group(1) != "parameter" or key in self.keys:
+                    self.stage = "off"  # (an invoke inside one, a parameter twice: malformed)
+                    return
+                self.keys.add(key)
+                ta = self.schemas[self.name]
+                ta.left = ta.BUDGET
+                try:
+                    p = ta._property(ta.root, key)
+                    self.string = ta._declares(p, "string") and not ta._declares(p, "null") and _fixed_string(p)
+                except (_Spent, RecursionError):
+                    self.string = False
+                self.key = key
+                self.pairs.key(ev, key, self.string)
+                self.pos = self.vat = self.scan = i + m.end()
+                self.stage = "value"
+
+    def _value(self, ev, body):
+        """a value up to its </atem:parameter> (the first one blanks, then <atem:parameter or </atem:invoke> follow)
+        → True when it closed"""
+        while True:
+            k = body.find(_P_CLOSE, self.scan)
+            if k < 0:
+                self.scan = max(self.pos, len(body) - len(_P_CLOSE) + 1)
+                end = len(body) - next((n for n in range(min(len(_P_CLOSE) - 1, len(body)), 0, -1)
+                                        if body.endswith(_P_CLOSE[:n])), 0)
+                break
+            j = k + len(_P_CLOSE)
+            while j < len(body) and body[j].isspace():
+                j += 1
+            after = body[j:j + 15]
+            if after.startswith("<atem:parameter") or after.startswith(_I_CLOSE):
+                self._close(ev, body, k)
+                self.pos, self.stage = k + len(_P_CLOSE), "params"
+                return True
+            if not after or "<atem:parameter".startswith(after) or _I_CLOSE.startswith(after):
+                end = k  # (it may still end the value: the text from it waits)
+                break
+            self.scan = k + 1  # (value text)
+        if self.string and end > self.vat:
+            self.pairs.text(ev, body[self.vat:end])
+            self.vat = end
+        return False
+
+    def _close(self, ev, body, k):
+        if self.string:
+            self.pairs.text(ev, body[self.vat:k])
+            self.pairs.close(ev)
+        else:
+            ta = self.schemas[self.name]
+            self.pairs.value(ev, json.dumps(ta.coerce(self.key, body[self.pos:k]), ensure_ascii=False))
+
+
 def could_start_header(text):
     """SGLang muse_glimmer_format.could_start_header on a header's text (no <|message|> in it: that is a token here):
     whether it can still grow into ` to=NAME`"""
@@ -783,8 +938,11 @@ class Parser:
     tool_choice "none", Chat.none_drops_tools); suppress: calls dropped (vLLM's tool_choice "none"); max_calls:
     parallel_tool_calls false / named → the first call only."""
 
-    def __init__(self, chat, thinking, tools=None, suppress=False, max_calls=None):
+    def __init__(self, chat, thinking, tools=None, suppress=False, max_calls=None, stream=False):
         self.c, self.tools, self.suppress = chat, (tools or None), bool(tools) and suppress
+        # a streamed reply's calls as they decode (_Live): its tools offered, not suppressed, more than one call allowed
+        self.live = LiveCalls(stream and self.tools is not None and not self.suppress and max_calls is None)
+        self.lv = None
         self.names = {t["function"]["name"] for t in self.tools} if self.tools else set()
         # a tool without parameters takes muse-inference's empty schema {} (its values typed by the same rules)
         self.schemas = {t["function"]["name"]: ToolArgs(p if isinstance(p := t["function"].get("parameters"), dict)
@@ -826,6 +984,8 @@ class Parser:
     def _open(self, rcpt, ev=None):
         self.state, self.kind, self.pend = "body", self._kind(rcpt), ""
         self.tbody = ""  # a tool body's whole text (parsed when it ends)
+        self.lv = _Live(self.live, self.ncall, self.names, self.schemas) if (
+            self.live.on and self.kind == "tool" and not self.cut and not self.broken) else None
         self.cwait = "" if self.kind == "content" and self.saw_content else None
         if self.kind == "reasoning":
             if self.saw_reasoning and ev is not None:
@@ -847,6 +1007,8 @@ class Parser:
             self._emit(ev, self.kind, txt)
         elif self.kind == "tool":
             self.tbody += txt
+            if self.lv is not None:  # (the message's first call as it decodes)
+                self.lv.feed(ev, self.tbody)
 
     def _visible(self, ev, txt):
         """a tool body's text as a visible message (CONTENT_SEP before a later one, a blank one adds nothing)"""
@@ -869,19 +1031,28 @@ class Parser:
             if qlog:
                 qlog.warn("parse", "malformed tool call (muse-inference does not read it): no calls, its text "
                                    "returned as content")
+            self.live.drop("a tool message the parse refuses")
             self.broken = True
             self._visible(ev, body)
             return
         self._visible(ev, text.strip())
         if status == "incomplete":
+            self.live.drop("a call block left open")
             self.cut = True
             return
-        for name, raw, args in calls:
+        for j, (name, raw, args) in enumerate(calls):
             if not toolstd.declared(raw if name is None else name, self.names):
                 continue
             if self.suppress or (self.max_calls is not None and self.ncall >= self.max_calls):
                 continue
-            add_call(self.out, self.ncall, name, args)
+            if j == 0 and self.live.streamed(self.ncall):  # (its header and pieces went out: the rest now, the call
+                # with the others at the reply's end)
+                call = {"id": call_id(), "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+                self.live.finish(ev, self.ncall, call["function"]["arguments"])
+                self.live.done(self.out, self.ncall, call)
+            else:
+                add_call(self.out, self.ncall, name, args)
             self.ncall += 1
 
     def _text(self, ev, txt):
@@ -897,7 +1068,7 @@ class Parser:
         self._deliver(ev, self.pend)
         if self.kind == "tool" and not self.cut:
             self._tool_body(ev, self.tbody)
-        self.pend, self.tbody, self.kind = "", "", None
+        self.pend, self.tbody, self.kind, self.lv = "", "", None, None
 
     # -- tokens
     def feed(self, ids, final=False):
@@ -943,6 +1114,7 @@ class Parser:
                 self._emit(ev, "content", self.c.decode(self.hdr, False))
             self.state, self.hdr = "head", []
             if self.cut or self.broken:  # no calls (rule 2: the closed ones dropped too; rule 3)
+                self.live.drop("the reply's calls dropped")
                 if qlog and self.cut:
                     qlog.warn("parse", "tool call " + ("cut by max_tokens" if final == "length" else
                                                        "left open at its message's end") +

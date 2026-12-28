@@ -56,7 +56,15 @@ first pass when --fmt names one form):
    kvh 1 layer ms (L2 flushed, median of 7) per form and the step's 13 G + 39 S vs the 103 TF floor
   tools/agent.sh s2c --gpu python3 engine/tests/test_attn.py
       (--build: compile only; --no-time; --kvh 1|2: one world; --fmt fp8|nvfp4|bf16: the G layers' form; --u2; --pf-g2;
-      --split; --pf-x)"""
+      --split; --pf-x; --tree)
+10. --tree (g54-tree-glim 12-28): only P813's tree rows (AttnRows::wpos) — a tree verify step's rows as model.cc lays them
+   out (a sequence's rows in core/tree.h tree_layout's pre-order, the attention's sequences its chains padded with
+   empty ones to M, each row at its depth's position and written at its index position, est = the step's rows a slot)
+   against each chain's path verified alone as a plain chain through the default path: y bitwise (4 / 8 warps forced:
+   core_k and the decode turns kernel; P2931's halves at kvh 1 from 23,040), the chain's kvw rows == the path chain's
+   cache rows, prep's cache rows at the index positions == its kvw rows, attn_kv_move's commit of a kept path (also one
+   whose moves overlap) == those rows at p0 + j — at 300 / 3000 (S across the window) / 30000 (G chunks of 20 units),
+   both worlds, every G form + S once"""
 import argparse
 import math
 import os
@@ -90,6 +98,8 @@ ap.add_argument("--pf-x", action="store_true", help="mg15-attnpf (P4790 / P4791 
                 "chunk @0 kvh 1 ms")
 ap.add_argument("--split", action="store_true", help="glspeed4 (P2931): only the G layers' decode-kind halves — fp64 "
                 "vs P2931 off, every form bitwise, alone == inside, kvh 2 on == off; then the G layer's ms off vs on")
+ap.add_argument("--tree", action="store_true", help="g54-tree-glim (P813): only the tree verify rows (AttnRows::wpos) "
+                "vs each chain verified alone, bitwise; attn_kv_move")
 a = ap.parse_args()
 m = ext.load("attn", ["src/kernels/attn/attn.cu", "src/model/patches.cc"], log=a.log)
 if a.build:
@@ -1235,6 +1245,127 @@ def test_split(kvh, fmt):
 CTXN = 0
 
 
+# ---------------------------------------------------------------------------------------------------- 10. --tree
+def t32(v):
+    return torch.tensor(v, dtype=I32, device=dev)
+
+
+def test_tree(kvh, fmt):
+    QC, KC = 2048 * kvh, 128 * kvh
+    W = 2 * QC + 2 * KC
+    # tree 1 (slot 0, 14 rows, pre-order): spine 0 … 6; 7 B under 6 (the first chain goes on), 8 B1 under 7, 9 E under 7
+    # (a chain under the first chain's row 7), 10 A under 2, 11 A1 under 10, 12 C under the root, 13 C1 under 12 — and
+    # slot 1 beside it, a plain chain of 5 rows; it commits the path 0, 1, 2, 10, 11. Tree 2 (slot 0 alone, 6 rows):
+    # spine 0, 1; 2 under 1; 3 under the root, 4 under 3, 5 under 4 — its path 0, 3, 4, 5 commits with the moves
+    # 3 → 1, 4 → 2, 5 → 3 (move 1 reads position 3, move 3 writes it)
+    trees = [([-1, 0, 1, 2, 3, 4, 5, 6, 7, 7, 2, 10, 0, 12], [0, 1, 2, 10, 11], 5),
+             ([-1, 0, 1, 0, 3, 4], [0, 3, 4, 5], 0)]
+    for p0 in (300, 3000, 30000):
+        CTX, p0b = p0 + 64, p0 + 17
+        for full in kinds(fmt):
+            lfm = lf(full, fmt)
+            RBy = rb(kvh, lfm)
+            tag = f"tree {FN[lfm]} kvh{kvh} {'G' if full else 'S'} @{p0}"
+            fc = Full(2, CTX + 17, kvh, lfm) if full else None
+            ring = None if full else torch.zeros(2, RING, rb(kvh, BF16), dtype=U8, device=dev)
+            for sl, q0 in ((0, p0), (1, p0b)):  # the committed rows (S: the window's, as earlier steps left the ring)
+                rows = gen_kv(sl, CTX + 17, kvh, lfm)[2]
+                if full:
+                    fc.write(sl, rows[:q0])
+                else:
+                    ring_fill(ring, sl, rows, q0 - RING, q0)
+            tab, rg = (fc.table, E) if full else (E, ring)
+
+            def cache_rows(sl, pos):
+                pos = torch.as_tensor(pos, device=dev)
+                return fc.read(sl, pos) if full else ring[sl, pos % RING]
+
+            def split(b):
+                return b[:, :QC], b[:, QC:QC + KC], b[:, QC + KC:QC + 2 * KC], b[:, QC + 2 * KC:]
+
+            def chain(sl, buf, q0):  # the default path: one plain chain at q0 → y, its cache rows
+                n = buf.shape[0]
+                pos, slot, seq = rows_of([(sl, q0, n)])
+                cs = torch.empty(n, 64, 2, device=dev)
+                m.rope(pos, slot, seq, INVF_D, cs, 0)
+                b = buf.clone()
+                q, k, v, g = split(b)
+                m.pmax(q0 + n - 1)  # (the engine's: the step's largest position)
+                m.prep(pos, slot, seq, q, k, v, full, kvh, lfm, tab, PR, rg, E if full else cs, q, E, 0)
+                y = torch.full((n, QC), float("nan"), dtype=BF, device=dev)
+                m.core(pos, slot, seq, 0, q, g, full, kvh, lfm, tab, PR, rg, E, ws_for(n, kvh), y, 0)
+                torch.cuda.synchronize()
+                return y, cache_rows(sl, list(range(q0, q0 + n)))
+
+            for par, path, nb in trees:
+                n0 = len(par)
+                dep = []
+                for r, pr in enumerate(par):
+                    dep.append(0 if pr < 0 else dep[pr] + 1)
+                M, ns = n0 + nb, 2 if nb else 1
+                gen = torch.Generator(device=dev).manual_seed(77 + 1000 * n0 + p0 + kvh)
+                buf = (2 * torch.randn(M, W, device=dev, generator=gen)).to(BF)
+                pos = [p0 + d for d in dep] + [p0b + j for j in range(nb)]
+                wp = [p0 + i for i in range(n0)] + [p0b + j for j in range(nb)]
+                slot = [0] * n0 + [1] * nb
+                starts = [r for r in range(n0) if par[r] != r - 1] + ([n0] if nb else [])
+                seq = starts + [M] * (M + 1 - len(starts))  # (padded with empty chains to M, as model.cc)
+                pos_t, slot_t, seq_t, wp_t = t32(pos), t32(slot), t32(seq), t32(wp)
+                cs = torch.empty(M, 64, 2, device=dev)
+                m.rope(pos_t, slot_t, seq_t, INVF_D, cs, 0)
+                kvw = torch.zeros(M, rb(kvh, BF16), dtype=U8, device=dev)
+                ys = {}
+                for nw in (4, 8):
+                    b = buf.clone()
+                    q, k, v, g = split(b)
+                    m.pmax(max(pos))
+                    m.wpos(wp_t)
+                    m.prep(pos_t, slot_t, seq_t, q, k, v, full, kvh, lfm, tab, PR, rg, E if full else cs, q, kvw, 0)
+                    m.dec_nw(nw)
+                    y = torch.full((M, QC), float("nan"), dtype=BF, device=dev)
+                    m.core(pos_t, slot_t, seq_t, -(-M // ns), q, g, full, kvh, lfm, tab, PR, rg, kvw, ws_for(M, kvh), y, 0)
+                    m.dec_nw(0)
+                    m.wpos(E)
+                    torch.cuda.synchronize()
+                    ys[nw] = y
+                tt = f"{tag} {n0}+{nb} rows"
+                kvw = kvw.view(-1)[:M * RBy].view(M, RBy)  # (prep's and the core's rows: the layer form's bytes apart)
+                ck = torch.cat([cache_rows(0, wp[:n0])] + ([cache_rows(1, wp[n0:])] if nb else []))
+                check(tt + " prep", torch.equal(ck, kvw), "the cache rows at the rows' index positions == "
+                      "their kvw rows")
+                mv = [x for j, r in enumerate(path) if r != j for x in (0, p0 + r, p0 + j)]
+                m.kv_move([fc.table] if full else [], PR, [] if full else [ring], kvh, lfm, t32(mv))
+                got = cache_rows(0, [p0 + j for j in range(len(path))])
+                check(tt + " commit", torch.equal(got, kvw[path]), f"path {path}: {len(mv) // 3} moves, positions "
+                      f"p0 … p0 + {len(path) - 1} hold the path's rows")
+                bounds = starts + [M]
+                bad, ndone = [], 0
+                for ci in range(len(starts)):
+                    a0, e0 = bounds[ci], bounds[ci + 1]
+                    if a0 >= n0:  # slot 1's plain chain
+                        yr, cr = chain(1, buf[n0:], p0b)
+                        lo = 0
+                    else:  # the path to the chain's last row, as one chain
+                        anc, r = [], e0 - 1
+                        while r >= 0:
+                            anc.append(r)
+                            r = par[r]
+                        anc.reverse()
+                        yr, cr = chain(0, buf[anc], p0)
+                        lo = dep[a0]
+                    n = e0 - a0
+                    okb = torch.equal(kvw[a0:e0], cr[lo:lo + n])
+                    oky = all(same_bits(ys[nw][a0:e0], yr[lo:lo + n]) for nw in ys)
+                    if not (okb and oky):
+                        bad.append(f"rows {a0}–{e0 - 1}{'' if oky else ' y'}{'' if okb else ' K/V'}")
+                    ndone += 1
+                check(tt + " == chains", not bad, f"{ndone} chains: each chain's y (4 / 8 warps) and K / V == its path "
+                      f"verified alone" + (": " + ", ".join(bad) if bad else ""))
+            m.pmax(-1)
+            del fc, ring
+            torch.cuda.empty_cache()
+
+
 def time_split(kvh, fmt):
     if kvh != 1:
         return
@@ -1273,6 +1404,12 @@ def time_split(kvh, fmt):
     torch.cuda.empty_cache()
 
 
+if a.tree:
+    for fmt in FMTS:
+        for kvh in KVHS:
+            test_tree(kvh, fmt)
+    say("attn", "all ok" if not fails else f"FAILED: {', '.join(fails)}")
+    sys.exit(1 if fails else 0)
 if a.split:
     for kvh in KVHS:
         for fmt in FMTS:
