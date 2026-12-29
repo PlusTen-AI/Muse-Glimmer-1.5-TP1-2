@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.6 — 2026-12-30
+- common: Flash: experts beside the mixer, round-3 decode work, short-prompt first-token fixes, P3241 draft factor fetched from the drafter repo; common: A8 decode family and persistent workers (off by default)
+- image `mg15-plus:e94aa3fa` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.5 — unreleased (branch mg15-spd, 2026-12-29)
 - decode, TP1: the FFN's 19968-wide gate / up on the dk family (P1420 `fitq_dkw`, common `FitqModel::dkw`: P1411's gemm_wc in two column pieces of the TP2 rank's width at ≤ 40 rows) instead of the decode kernel and, past 16 rows, the prompt GEMM — ffn.gu at 16 rows 46.1 → 36.3 ms a verify, at 20 … 40 rows about half; TP1 round median (8K, after the thinking, serving sampling) B 1 prose 102.4 → 90.7 ms, B 4 prose 132.2 → 98.3 ms (with the lines below; all of them off in the same run as the base) — same bits
 - decode: gate ‖ up as one rot_n then gemm_wc launches back to back (P1421 `fitq_wseq`) with the SwiGLU in the up's epilogue (P1422 `fitq_gluw`: no swiglu_f32 launch) — −1.0 … −1.3 ms a round (TP2 B 1 / B 4, TP1 B 1) — same bits
