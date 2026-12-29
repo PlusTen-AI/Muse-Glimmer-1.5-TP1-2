@@ -121,6 +121,8 @@ void Dflash2::load(const Init& in, const dsk::Hooks& hooks, cudaStream_t s) {
   // P3340 dfl_whole_m: every linear at its call's whole M (block rows 16 · B, context rows) — one weight read a call,
   // the same bits as the 64-row passes
   di.whole_m = patch::on(patch::dfl_whole_m);
+  // P3350 dfl_conv4: the convs' bf16 kernel_projection (222 MB a pass on every rank) as a 4-bit draft copy (62 MB)
+  di.conv_w4 = patch::on(patch::dfl_conv4);
   d.load(di, dsk::st_source(in.file), hooks, s);
 }
 

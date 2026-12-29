@@ -421,6 +421,10 @@ void Engine::build_program_fitq() {
     const int kv = glob ? b.bGLOB : b.bRING;
     POp o = op("attn.core", {b.bQKVG, b.bCS, kv}, {b.bQKVG, b.bY, kv}, Rows::kHeads);
     o.causal = true;
+    // P4890 l2pf_solo: world 1 has no collectives (P350's prefetch points) — the core (latency-bound, little DRAM) is
+    // one: attn.o's and the FFN's weights requested into the L2 under it (window 0). Read where the step's plan is made
+    // (model.cc: PMode::l2pf at world 1 = this patch with P350 — a world-1 plan has no other prefetch point)
+    if (solo) o.pf_at = 0;
     o.run = [=](const PCtx& c) {
       Bufs& b = *b_;
       const View v = view(c);
@@ -484,7 +488,9 @@ void Engine::build_program_fitq() {
         return;
       if (!fitq_linear_n(cs, 2, fk(), c.n, c.s, fws_, &op))
         qlog::fail("fitq", "L%d gate ‖ up: the A8 operand in X not taken (%d rows)", c.layer, c.n);
-    } else if (!(prefill_ && fitq_linear_n(cs, 2, fk(), c.n, c.s, fws_))) {
+    } else if (!prefill_ && fitq_glu_n(cs, fk(), c.n, R0(c, b.FA, ffn_r_), ffn_r_, c.s, fws_)) {
+      return;  // P1422 fitq_gluw: the SwiGLU in the up's epilogue (the gate's fp32 halves in FG; same bits)
+    } else if (!fitq_linear_n(cs, 2, fk(), c.n, c.s, fws_)) {  // (decode kinds: taken under P1421 fitq_wseq only)
       fitq_linear(f.gate, fk(), x, c.n, H, g, c.s, fws_, ffn_r_);
       fitq_linear(f.up, fk(), x, c.n, H, u, c.s, fws_, ffn_r_);
     }

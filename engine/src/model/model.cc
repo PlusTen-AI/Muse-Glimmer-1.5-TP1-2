@@ -579,7 +579,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     const int gr = patch::on(patch::conc_rows256) ? kGraphRows : 128;  // (P4730)
     if (decode_path(M, !prefill, 64, patch::on(patch::conc_rows), std::min(c_.logit_rows, gr)) && M <= gr) {
       mode = kDec;
-      pm.l2pf = patch::on(patch::l2pf);
+      pm.l2pf = patch::on(patch::l2pf) && (c_.world > 1 || patch::on(patch::l2pf_solo));  // (P4890: world 1's points)
       if (pm.l2pf) prog_.l2().configure(std::getenv(PLUS_ENV("L2PF")));  // "attn,ffn MiB[,delay µs[,GB/s]]"
       if (patch::on(patch::graph_split)) pm.cuts = prog_.auto_cuts(2, 3.0);
     } else if (c_.world > 1 && prefill && B == 1 && M >= 2048 && patch::on(patch::pf_lanes)) {
@@ -624,8 +624,11 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   if (graph) {
     // (+ attention's long-context bit: the G layers' decode form follows the step's largest position — glim-u2; and
     // P2931's halves from kAttnSplitPos — glspeed4)
+    // (+ the FITQ kernel switches a process may flip — P1420 / P1421 / P1422: a variant's own graphs)
+    const long fq = long(patch::on(patch::fitq_dkw)) | long(patch::on(patch::fitq_wseq)) << 1 |
+                    long(patch::on(patch::fitq_gluw)) << 2;
     prog_.run(P, &graphs_, {long(prefill), M, B, R_, long(attn_dec_long(pmax_, kvh_, c_.kv_fmt)),
-                            long(attn_dec_split(pmax_, kvh_)), long(vpart_), long(tree_)},
+                            long(attn_dec_split(pmax_, kvh_)), long(vpart_), long(tree_), fq},
               patch::on(patch::graph_cache) ? size_t(c_.graph_cap) : size_t(32));
   } else {
     prog_.exec(P);
