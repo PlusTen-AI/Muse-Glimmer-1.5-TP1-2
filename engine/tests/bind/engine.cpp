@@ -173,13 +173,20 @@ void pen_begin(int slot, const std::vector<int>& prompt) { g_pen.begin(slot, pro
 void pen_add(int slot, const std::vector<int>& toks) { g_pen.add(slot, toks, g_e->stream()); }
 
 // ---- speculative rounds (core/spec + the model's target) --------------------------------------------------------
+void make_tg();
 void draft_make() {
   if (g_spec) return;
   const EngineCfg& c = g_e->cfg();
   g_spec = std::make_unique<Spec>(c.slots, c.logit_rows, std::max(1, g_ndraft), kVocab, g_e->stream(), c.world);
+  g_spec->agree = patch::on(patch::spec_agree);  // P816: rank 0's verify counts / drafts on every rank
   if (g_ndraft) g_spec->qs_alloc();  // drawn drafts' q rows (PROB_DRAFTS) at start: no growth while serving
   g_spec->rule.fixed = std::max(1, g_ndraft);
   g_e->spec = g_spec.get();
+  make_tg();
+}
+// the round's target with the binding's hooks (draft_make; again when a test switches P812 dist_sample, which the
+// engine's target() reads: its part / full / xchg hooks)
+void make_tg() {
   g_tg = g_e->target();
   auto verify = g_tg.verify;
   g_tg.verify = [verify](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& sl,
@@ -619,6 +626,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   }, nogil());
   m.def("ckpt_share", [](int d, int id) { g_sq.erase(d), g_first.erase(d); return g_e->ckpt_share(d, id); }, nogil());
   m.def("ckpt_drop", [](int id) { g_e->ckpt_drop(id); }, nogil());
+  // *opt* server.checkpoint_resend (model.h last_save / last_load): the state after a prompt's LAST step and its logit
+  // row; restored → L with logit row 0 for spec_begin (the slot's round state starts over, as ckpt_restore)
+  m.def("last_save", [](int s, int id) { return g_e->last_save(s, id); }, nogil());
+  m.def("last_load", [](int s, int id) {
+    const long q = g_e->last_load(s, id);
+    if (q >= 0) g_sq.erase(s), g_first.erase(s);
+    return q;
+  }, nogil());
+  m.def("last_logits", []() { return rows_out(g_e->step_logits(), g_e->logit_rows_last()); }, nogil());  // (tests)
   m.def("ckpt_pos", [](int id) { return g_e->ckpt_pos(id); });
   m.def("ckpt_slot", [](int id) { return g_e->ckpt_slot(id); });
   m.def("ckpt_need", [](long q) { return g_e->ckpt_need(q); });
@@ -633,7 +649,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("info", [](bool full) { return g_e->plan_info(full); }, py::arg("full") = false);
   m.def("table", []() { return g_e->table(); });
   m.def("weight_bytes", []() { return g_e->weight_bytes(); });
-  m.def("patch", [](const std::string& n, bool on) { patch::set(n, on); });
+  m.def("patch", [](const std::string& n, bool on) {
+    patch::set(n, on);
+    if (g_spec && n == "dist_sample") make_tg();  // (P812: read by the engine's target())
+  });
   // FNV-1a 64 of the last step's final-norm rows [rows][6656] bf16 (the same bits print the same)
   m.def("hidden_hash", [](int rows) {
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -654,6 +673,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   // (the binding's part: torch's cached blocks — the logit rows' tensors)
   m.def("mem_reclaim", []() { return g_e->mem_reclaim([] { c10::cuda::CUDACachingAllocator::emptyCache(); }); },
         nogil());
+  // P3352's factor at the first start (server/lrbuild.py): the draft states' dump on / off, its rows, the factor attached
+  // on every rank or none (a collective)
+  m.def("draft_gdump", [](const std::string& prefix, int cap) { g_e->draft_gdump(prefix, cap); }, nogil());
+  m.def("draft_gdump_rows", []() { return g_e->draft_gdump_rows(); }, nogil());
+  m.def("draft_lr", [](const std::string& dir, long tag) { return g_e->draft_lr(dir, tag); }, nogil());
   // the server's call (server/main.py): kv_pool_init(memory_free_gib, kv_pool_gib, warm) — warm: the serving shapes'
   // eager runs and graph captures first (their memory before the pool takes the room left), then the pool and the
   // post-load check

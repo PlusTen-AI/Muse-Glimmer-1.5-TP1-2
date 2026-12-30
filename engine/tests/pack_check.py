@@ -17,7 +17,13 @@ Six prompts (doc_long's tokens rotated per prompt and repeated to the length) in
 After each reading ONE decode step of all six slots (each its first token at its length: every cache row a prompt wrote
 is read). Compared bitwise, per prompt: the last row's logits, the first token, the 15 greedy drafts (the drafter's
 context rows from the prompt's taps), the decode step's logits. Exit 1 on any difference (rank 0).
+--resend (server.checkpoint_resend, the binding's last_save / last_load; in place of the reading above): three prompts
+(50, 700 and 4,800 rows — the last past the S layers' and the drafter's ring windows) each read alone, last_save right
+after its LAST step, spec_begin, two greedy spec rounds (the slot past its prompt: rings and the drafter's rows written
+there), last_load → the logit row, first token, 15 drafts and the next decode step's logits = the cold read's (reset,
+read, spec_begin, decode), bitwise.
   tools/tp2.sh pack python3 engine/tests/pack_check.py --model /models --table <table> [--prompts <json with doc_long>]
+  [--resend]
 """
 import argparse
 import os
@@ -39,6 +45,7 @@ ap.add_argument("--prompts", default=os.path.join(HERE, "gate_prompts.json"), he
 ap.add_argument("--rank", type=int, default=0)
 ap.add_argument("--head-ip", default=os.environ.get(names.env("HEAD_IP"), ""))
 ap.add_argument("--port", type=int, default=29613)
+ap.add_argument("--resend", action="store_true", help="server.checkpoint_resend's check only (last_save / last_load)")
 a = ap.parse_args()
 a.world, a.links = ext.run_world()
 if a.world > 1 and not a.head_ip:
@@ -48,6 +55,8 @@ if a.world != 2 and a.table == ap.get_default("table"):
 R0 = a.rank == 0
 CH, DCH = 8192, 4096  # server.chunk, server.decode_chunk
 LENS = {"a": 700, "b": 2600, "c": 4800, "d": 3000, "e": 4000, "f": 11000}
+if a.resend:
+    LENS = {"s": 50, "a": 700, "c": 4800}
 NAMES = list(LENS)
 SLOT = {n: i for i, n in enumerate(NAMES)}
 
@@ -63,11 +72,14 @@ for i, n in enumerate(NAMES):
     r = (997 * (i + 1)) % len(d)
     rot = d[r:] + d[:r]
     P[n] = (rot * (LENS[n] // len(rot) + 1))[:LENS[n]]
-CTX = max(LENS.values()) + 64
+CTX = max(LENS.values()) + 64 + (128 if a.resend else 0)  # (--resend: two spec rounds past the prompt)
 E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
-E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, len(NAMES), CTX, CH, 64, world=a.world,
-                    links=a.links))
+E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, len(NAMES), CTX, CH, 64, pool=a.resend,
+                    world=a.world, links=a.links))
 ext.after_init(E, M)
+if a.resend:  # (P146's buffers come out of the KV pool, as the server's)
+    E.kv_pool_init(6.0, 4.0, False)
+    E.ckpt_init(4)
 if not M.DRAFTS:
     raise SystemExit("pack_check: the model drafts (server/model.py DRAFTS)")
 
@@ -114,17 +126,22 @@ def decode(first):
     return {n: lg[i] for i, n in enumerate(NAMES)}
 
 
+def alone_read(n):
+    """n read as the server reads it alone (fills of CH rows; d, e cut at P146's planned point) → its last-row logits"""
+    L = LENS[n]
+    cut = L - 1024 if n in ("d", "e") else (L - 1) // CH * CH
+    for s in range(0, cut, CH):
+        fill([(n, s, min(s + CH, cut))])
+    return last([(n, cut, L)])[0]
+
+
 def reading(kind):
     for n in NAMES:
         E.reset(SLOT[n])
     lg, fd = {}, {}
     if kind == "alone":
         for n in NAMES:
-            L = LENS[n]
-            cut = L - 1024 if n in ("d", "e") else (L - 1) // CH * CH
-            for s in range(0, cut, CH):
-                fill([(n, s, min(s + CH, cut))])
-            lg[n] = last([(n, cut, L)])[0]
+            lg[n] = alone_read(n)
             fd.update(begin([n], True))
     else:
         fill([("c", 0, DCH)])
@@ -148,6 +165,37 @@ def same(x, y):
     return x.shape == y.shape and torch.equal(x.contiguous().view(torch.int32), y.contiguous().view(torch.int32))
 
 
+def decode1(n, tok):
+    """one decode step of n's slot alone, tok at its prompt's length → its logits row (cpu)"""
+    return E.step(iface.DECODE, [tok], [LENS[n]], [SLOT[n]], [0, 1], True, []).cpu()[0]
+
+
+if a.resend:  # server.checkpoint_resend: the cold read with last_save after its LAST step, a reply, then last_load
+    rbad = []
+    for k, n in enumerate(NAMES):
+        sl = SLOT[n]
+        E.reset(sl)
+        lg0 = alone_read(n)
+        saved = E.last_save(sl, k)
+        t0, d0 = begin([n], True)[n]
+        moved = [len(E.spec_round([sl])[0]) for _ in range(2)]  # (the reply moves the slot past L: tokens a round)
+        q = E.last_load(sl, k)
+        lg1 = E.last_logits().cpu()[0]
+        t1, d1 = begin([n], True)[n]
+        dec1 = decode1(n, t1)
+        E.reset(sl)  # the cold read's next decode step, again (reset, read, begin, decode)
+        alone_read(n)
+        begin([n], True)
+        dec0 = decode1(n, t0)
+        ok = [saved, q == LENS[n], same(lg0, lg1), t0 == t1, d0 == d1, same(dec0, dec1)]
+        if not all(ok):
+            rbad.append(n)
+        say(f"[resend] {n} ({LENS[n]} rows): last_save {saved} · reply rounds {moved} · last_load {q} · logit row "
+            f"{'same' if ok[2] else 'DIFFERENT'} · first token {t0}{'' if ok[3] else ' vs ' + str(t1)} · {len(d0)} drafts "
+            f"{'same' if ok[4] else 'DIFFERENT'} · next decode-step logits {'same' if ok[5] else 'DIFFERENT'}")
+    say(f"[resend] world {a.world} · {'ALL IDENTICAL (resend = cold read, bitwise)' if not rbad else 'DIFFERENT: ' + ','.join(rbad)}")
+    E.close()
+    sys.exit(1 if rbad and R0 else 0)
 ref = reading("alone")
 pk = reading("packed")
 bad = []

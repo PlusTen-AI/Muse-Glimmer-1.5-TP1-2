@@ -2,6 +2,14 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.7 — 2026-12-30
+- decode: tree attention (P2993), distributed sampling (P812: rounds −0.5…−1.9 ms), a refreshed round-cost table for TP2 and TP1.
+- prompts: FITQ A8 prompt GEMM (P1427): an 8K chunk TP2 1,860 → 1,840 ms, TP1 3,611 → 3,480 ms, bitwise.
+- TP2: the ranks agree on each round's verify rows and drafts (common P816 spec_agree, on): a round where the two ranks' draft lengths differed could stop both ranks; replies unchanged when they agree.
+- common: the server clears a request's per-slot settings (logit_bias, log-probs, masks) before the client sees its end.
+- first token: the same prompt sent again (a retry, a regenerated reply, a client's warm-up) restores the state its LAST step left at the prompt's end with that step's logit row (common `server.checkpoint_resend`, on here; the binding's `last_save` / `last_load`, model.h) — no target step for the prompt's last row; the same first token, drafts and next step (`engine/tests/pack_check.py --resend`, TP2 bitwise at 50 / 700 / 4,800 rows). sparkDash decode bench first token x1 165 → 88 ms (TP2; TP1 127)
+- first token: no gather wait on an idle server (`server.prefill_gather_idle_ms` 40 → 0, Mistral 5 Flash's 12-29 rule): a lone request is read at once — a cold 179-token prompt 166 → 127 ms to its read's end, a follow-up turn on a 4.6K-token conversation 349 → 273 ms first token; a cold pair of the same prompt arriving together is no longer packed: 352 / 351 → 194 / 387 ms (sparkDash x2), x4 369 → 325 ms mean
+
 ## 1.2.6 — 2026-12-30
 - common: Flash: experts beside the mixer, round-3 decode work, short-prompt first-token fixes, P3241 draft factor fetched from the drafter repo; common: A8 decode family and persistent workers (off by default)
 - image `mg15-plus:e94aa3fa` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

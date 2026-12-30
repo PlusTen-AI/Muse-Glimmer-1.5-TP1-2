@@ -84,7 +84,7 @@ cp serve.local.toml.example serve.local.toml   # weights; two Sparks: worker, CX
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.2.6** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.7** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -195,6 +195,9 @@ The FITQ2 4.5 pack changes the weights and their linears' activations (bold); th
   use it is your own responsibility.
 
 ## Performance
+
+Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
+Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
 
 <!-- NUMBERS (continued): server/bench_lite.py --std, the same runs as the decode table at the top (1.2.0's; decode unchanged in 1.2.1). -->
 The tables at the top: `server/bench_lite.py --std` on one pair (TP2) and on one Spark (TP1), served defaults, the

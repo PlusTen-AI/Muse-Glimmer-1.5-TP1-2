@@ -337,11 +337,9 @@ void Engine::draft_load() {
     embed_gather(tok, B, e, out, kHidden, true, s);
     if (c_.world > 1) pc_->all_reduce(out, size_t(B) * kHidden, false, s, false);
   };
-  hk.head = [this](const bf16* h, int M, float* out, cudaStream_t s) {
-    if (W_.fitq) fitq_head(h, kHidden, M, out, s);  // (the FITQ form: the pack's head, A16)
-    else lin_forward_f32(W_.head, h, out, M, s);
-  };
+  hk.head = [this](const bf16* h, int M, float* out, cudaStream_t s) { draft_head(h, M, out, s); };
   dfl_->load(in, hk, s_);
+  lr_attach_env();  // P3352's test hook (model/lrhead.cc); the server's factor comes later (draft_lr)
   CUDA_CHECK(cudaStreamSynchronize(s_));
   {  // its file was read whole (dsk::st_source, 1.9 GB): its pages out of the page cache, as weights_done does for the
      // shards — cached pages past the low watermark cost MemAvailable, which sizes the KV pool (P125)
@@ -528,6 +526,8 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   if (int(lr.size()) > c_.logit_rows) qlog::fail("step", "%zu logit rows > %d", lr.size(), c_.logit_rows);
   cache_->reserve(slot, end, s_);  // (KvFull before anything changed)
   M_ = M, B_ = B, R_ = int(lr.size()), prefill_ = prefill, verify_ = verify;
+  lslot_.resize(lr.size()), lpos_.resize(lr.size());  // (server.checkpoint_resend: last_save's row)
+  for (size_t r = 0; r < lr.size(); r++) lslot_[r] = rslot[size_t(lr[r])], lpos_[r] = pos[size_t(lr[r])];
   vpart_ = verify && spec && spec->part_only;  // P812: the round's accept from the parts (target() part)
   // P4795 off at run time with the whole-model cache made at load (a test's off arm): a prompt step starts from an empty
   // cache — every linear decoded once a step, as the two-layer cache does (stream order keeps earlier readers safe)
@@ -625,8 +625,9 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     // (+ attention's long-context bit: the G layers' decode form follows the step's largest position — glim-u2; and
     // P2931's halves from kAttnSplitPos — glspeed4)
     // (+ the FITQ kernel switches a process may flip — P1420 / P1421 / P1422: a variant's own graphs)
+    // (+ P2993 attn_dec_tree on a tree step: a variant's own graphs)
     const long fq = long(patch::on(patch::fitq_dkw)) | long(patch::on(patch::fitq_wseq)) << 1 |
-                    long(patch::on(patch::fitq_gluw)) << 2;
+                    long(patch::on(patch::fitq_gluw)) << 2 | long(tree_ && patch::on(patch::attn_dec_tree)) << 3;
     prog_.run(P, &graphs_, {long(prefill), M, B, R_, long(attn_dec_long(pmax_, kvh_, c_.kv_fmt)),
                             long(attn_dec_split(pmax_, kvh_)), long(vpart_), long(tree_), fq},
               patch::on(patch::graph_cache) ? size_t(c_.graph_cap) : size_t(32));
@@ -763,6 +764,25 @@ SpecTarget Engine::target() {
       comm_->all_gather_f32(static_cast<const float*>(a), static_cast<float*>(b), n / 4, s_);
     };
   }
+  if (comm_ && comm_->world() > 1) {  // P816 spec_agree (common core/spec round): rank 0's verify counts and verified
+    // drafts on every rank — the round's n ints all-gathered on the main stream (4 bytes a value, the rank order), rank
+    // 0's part back; the buffer grows to the largest round (every rank alike: the same n at the same call)
+    t.agree = [this](int* v, int n) {
+      const int W = comm_->world();
+      const size_t need = size_t(W + 1) * size_t(n) * 4;
+      if (need > agree_cap_) {
+        CUDA_CHECK(cudaStreamSynchronize(s_));
+        if (agree_buf_) CUDA_CHECK(cudaFree(agree_buf_));
+        CUDA_CHECK(cudaMalloc(&agree_buf_, need));
+        agree_cap_ = need;
+      }
+      int* send = agree_buf_ + size_t(W) * n;
+      CUDA_CHECK(cudaMemcpyAsync(send, v, size_t(n) * 4, cudaMemcpyHostToDevice, s_));
+      comm_->all_gather_f32(reinterpret_cast<const float*>(send), reinterpret_cast<float*>(agree_buf_), size_t(n), s_);
+      CUDA_CHECK(cudaMemcpyAsync(v, agree_buf_, size_t(n) * 4, cudaMemcpyDeviceToHost, s_));  // (rank 0's part)
+      CUDA_CHECK(cudaStreamSynchronize(s_));
+    };
+  }
   return t;
 }
 
@@ -773,6 +793,46 @@ long Engine::ckpt_restore(int slot, int id) {
   vslots_.clear();
   return q;
 }
+// server.checkpoint_resend (model.h): the state after a prompt's LAST step + that step's logit row of its last row
+bool Engine::last_save(int slot, int id) {
+  last_.erase(id);
+  if (slot < 0 || slot >= c_.slots) qlog::fail("ckpt", "last_save: slot %d", slot);
+  const long L = hist_.at(slot);
+  int r = -1;  // (the slot's logit row of the last step at L − 1: only right after a prompt step that ended at L)
+  if (prefill_ && !verify_ && !tree_)
+    for (size_t i = 0; i < lslot_.size(); i++)
+      if (lslot_[i] == slot && lpos_[i] == L - 1) r = int(i);
+  if (L < 1 || r < 0 || (tl_ && !tl_->idle())) {  // (a tail ran: the rows hold bias entries — not the head's own)
+    cache_->ckpt_drop(id);
+    return false;
+  }
+  if (!cache_->ckpt_save(slot, id, L, s_)) return false;
+  std::vector<float> lg(kVocab);
+  CUDA_CHECK(cudaMemcpyAsync(lg.data(), LOG_ + size_t(r) * kVocab, size_t(kVocab) * 4, cudaMemcpyDeviceToHost, s_));
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  last_[id] = {L, std::move(lg)};
+  return true;
+}
+
+long Engine::last_load(int slot, int id) {
+  const auto it = last_.find(id);
+  if (slot < 0 || slot >= c_.slots || it == last_.end() || cache_->ckpt_pos(id) != it->second.first ||
+      cache_->ckpt_slot(id) != slot)
+    return -1;
+  const long L = it->second.first;
+  const long q = ckpt_restore(slot, id);
+  if (q < 0) return q;
+  if (q != L) qlog::fail("ckpt", "last_load: buffer %d restored at %ld, saved at %ld", id, q, L);
+  // logit row 0: the LAST step's row as its head and gather left it, then the step's tail (step(): before anything
+  // draws from the rows) — the cold read's row whatever entries the slot gets later
+  CUDA_CHECK(cudaMemcpyAsync(LOG_, it->second.second.data(), size_t(kVocab) * 4, cudaMemcpyHostToDevice, s_));
+  R_ = 1;
+  lslot_.assign(1, slot), lpos_.assign(1, int(L - 1));
+  if (tl_ && !tl_->idle()) tl_->tail(LOG_, kVocab, 1, &slot, false, s_);
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  return L;
+}
+
 void Engine::disk_placed(int dst, long q) {
   if (dst < 0 || dst >= c_.slots || hist_.at(dst)) qlog::fail("prefix", "placed: slot %d holds %ld positions", dst, long(hist_.at(dst)));
   hist_[dst] = q;

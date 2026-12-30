@@ -111,6 +111,11 @@
 //                        before its arithmetic (its 32 reads were serial: y may alias g)
 //   P4792 attn_pf_qn     pf_g2.cuh: q's prep (norm, × 3.87, RoPE on S) in the prompt core from the projection's raw q —
 //                        attn_prep of a prompt step then writes K / V only; attn_core needs the step's rotary table (cs)
+//   P2993 attn_dec_tree  decode-kind core on a P813 tree verify step (AttnRows::wpos): the library's tree groups
+//                        (core.cuh kDecTree, both kernels) — a tree's chains share row tiles and chunks (the base: each
+//                        chain its own sequence — every side chain a whole row tile reading every chunk again); the
+//                        tiles below the tree's first position once for all its rows, the rest a chain at a time; each
+//                        row's partials the base's, bitwise (test_attn --tree)
 // Every decode-kind launch (M ≤ 64) is PDL when P380 dec_pdl is on. All launches are graph-capturable (no host sync,
 // rows from device arrays, workspaces from the caller).
 #pragma once
@@ -137,6 +142,8 @@ constexpr int kAttnDecLongBf16W2 = 65536;  // bf16 KV at kvh 1 (TP2): P2928 / P2
 // 24⌉ ≥ 16): shorter steps keep the base chunks and kernels (no step below it has a halved chunk)
 constexpr int kAttnSplitUnits = 16;
 constexpr int kAttnSplitPos = 64 * kAttnMaxCh * (kAttnSplitUnits - 1);  // 23,040
+// P2993 attn_dec_tree: warps of an S layer's decode-kind row tile on a tree verify step (G layers: P2910's rule)
+constexpr int kAttnTreeSWarps = 4;
 constexpr int kAttnFreqs = kAttnHd / 2;  // 64 RoPE frequencies
 constexpr float kAttnEps = 1e-5f;        // rms_norm_eps (the weightless qk-norm)
 constexpr float kAttnQScale = 3.87f;     // qk_scale_factor: muse's q_scale 43.7840518911 / √128 in fp32 (on q, prep)

@@ -146,12 +146,16 @@ class Engine {
   // P146 prefix checkpoints (core/cache.h: the rings are ring kinds — their rows below q copied)
   bool ckpt_on() const { return cache_->ckpt_on(); }
   void ckpt_init(int n) { cache_->ckpt_init(n, s_); }
-  bool ckpt_save(int slot, int id) { return cache_->ckpt_save(slot, id, hist_.at(slot), s_); }
+  bool ckpt_save(int slot, int id) {
+    last_.erase(id);
+    return cache_->ckpt_save(slot, id, hist_.at(slot), s_);
+  }
   // server.checkpoint_last (the binding's ckpt_save_at): right after a prompt's last step that read past q, the slot's
   // state at q — the rings' rows a later step from q reads are the ones a step ending at q leaves (each ring keeps
   // kAttnRing − kAttnWindow = 64 rows beyond its window, the drafter's more: a row past q lands in the slot of position
   // q − ring rows, outside every later window). More rows past q than that: false, the buffer emptied
   bool ckpt_save_at(int slot, int id, long q) {
+    last_.erase(id);
     const long h = hist_.at(slot);
     if (q < 1 || q > h || h - q > kAttnRing - kAttnWindow) {
       cache_->ckpt_drop(id);
@@ -163,7 +167,17 @@ class Engine {
   long ckpt_share(int dst, int id);
   // [prefix] (tests/bind/disk_bind.h): a reset slot whose caches a disk load filled up to q — its history, as ckpt_share
   void disk_placed(int dst, long q);
-  void ckpt_drop(int id) { cache_->ckpt_drop(id); }
+  void ckpt_drop(int id) { last_.erase(id), cache_->ckpt_drop(id); }
+  // server.checkpoint_resend (the binding's *opt* last_save / last_load, docs/iface.md §1.2; Mistral 5 Flash's form):
+  // last_save right after a LAST step that ended slot's prompt at L (the step's logit row of its last row, no
+  // spec_begin yet) — its state at L (every cache and ring as the step left them: the drafter's context rows of the
+  // prompt are in, DFlash-2 holds no other row) into buffer id, and that logit row (fp32 [kVocab], as the head and its
+  // gather left it) on the host beside it → false: buffer id empty (no such row, or a logit tail ran on the step's
+  // rows: logit_bias / tok_lp entries change them in place). last_load: buffer id restored into slot (ckpt_restore),
+  // the row put back as logit row 0 and the step's tail on it — spec_begin(slot, …, lrow 0) draws the first token and
+  // drafts of the cold read → L, or −1 (nothing changed)
+  bool last_save(int slot, int id);
+  long last_load(int slot, int id);
   long ckpt_pos(int id) const { return cache_->ckpt_pos(id); }
   int ckpt_slot(int id) const { return cache_->ckpt_slot(id); }
   size_t ckpt_need(long q) const { return cache_->ckpt_need(q); }
@@ -182,6 +196,12 @@ class Engine {
   void warm_end(double rounds_gib, long draft_made);  // the warm-up's graphs: the kept set (model.h of Nano)
   std::vector<double> mem_free();    // MemAvailable GiB of every rank (a collective); below the hard floor: no new graphs
   double mem_reclaim(const std::function<void()>& also = {});
+  // P3352's factor at the first start (server/lrbuild.py; model/lrhead.cc): attached on every rank or none (a
+  // collective; tag: lr_b.bin's sha256, 24 bits — ranks with different factors are logged) → "" or why not; the draft
+  // states' dump on (prefix, ring rows) / off ("": written to <prefix>.r<rank>.bin, the ring freed), its rows so far
+  std::string draft_lr(const std::string& dir, long tag);
+  void draft_gdump(const std::string& prefix, int cap);
+  long draft_gdump_rows();
   size_t kv_free() const { return cache_->free_chunks(); }
   size_t kv_total() const { return cache_->total_chunks(); }
   size_t kv_held(int slot) const { return cache_->held(slot); }
@@ -233,6 +253,8 @@ class Engine {
   int kvh_ = 1, qcols_ = 2048, qkvg_ = 4352, ffn_r_ = kFfn / 2, vocab_r_ = kVocab / 2;
   int row_kv_ = 256, row_ring_ = 512;  // bytes of a G layer's KV row (kv_fmt), of an S layer's (bf16: ring, kvw)
   std::unique_ptr<Weights> w_;
+  int* agree_buf_ = nullptr;  // P816 (target().agree): [world + 1][n] ints — gathered, then this rank's
+  size_t agree_cap_ = 0;
   std::unique_ptr<Comm> comm_;
   std::unique_ptr<PComm> pc_;
   cudaStream_t s_ = nullptr;
@@ -280,6 +302,11 @@ class Engine {
   std::vector<int> vrows_;
   // the step (host)
   int M_ = 0, B_ = 0, R_ = 0;
+  // the last step's logit rows: each one's slot and position (server.checkpoint_resend's last_save finds its row)
+  std::vector<int> lslot_, lpos_;
+  // server.checkpoint_resend (last_save): buffer id → (its position L, the LAST step's logit row) on the host; gone when
+  // the buffer is saved over or dropped through this class (ckpt_save, ckpt_save_at, ckpt_drop)
+  std::map<int, std::pair<long, std::vector<float>>> last_;
   int pmax_ = 0;  // the step's largest position (attention's long-context decode form: attn_dec_long)
   bool prefill_ = false, verify_ = false;
   bool vpart_ = false;  // P812 dist_sample: this verify keeps its head rows' vocabulary part (no gather; graph key)
@@ -331,6 +358,31 @@ class Engine {
   // stream —, the largest call's at load)
   void build_program_fitq();
   void fitq_head(const bf16* x, long ldx, int M, float* y, cudaStream_t s);
+  // the drafter's head hook (model.cc draft_load; model/lrhead.cc): this rank's raw logits of the draft rows — the head
+  // (fitq_head / the NVFP4 Lin), or P3352 dfl_lrhead's shortlist
+  void draft_head(const bf16* h, int M, float* out, cudaStream_t s);
+  // P3352 dfl_lrhead (the FITQ form; model/lrhead.cc): the factor A · (B · g) of the head (B = lr_b.bin of
+  // tools/draft_lowrank.py, A = the head's logits of B's rows, made at load), its top K a row (common kernels/lrhead
+  // lr_topsel), the head's own values of those columns (kernels/fitq fitq_rerank from the rows copy), −inf elsewhere
+  struct LrHead {
+    Lin a, a4, b;             // a [vocab_r_][R] bf16 · a4 its NVFP4 copy · b [R][6656] bf16
+    bool nv4 = false;         // the scores from a4 (else a)
+    uint8_t* rows = nullptr;  // fitq_rows_make of W_.head8
+    half* xh = nullptr;       // [cap][6656] the draft rows rotated (fitq_rotate)
+    bf16* u = nullptr;        // [cap][R]
+    float* sc = nullptr;      // [cap][vocab_r_] scores
+    int* idx = nullptr;       // [cap][K]
+    float *full = nullptr, *sc2 = nullptr;  // (test-only MG15_PROF_LRCHK: the full head's rows, the other form's scores)
+    int R = 0, K = 0, cap = 0;
+  } lr_;
+  // the factor's files in dir (lr_b.bin): commit false — checked only, true — read, A made, attached → "" or why not
+  std::string lr_load(const std::string& dir, bool commit);
+  void lr_attach_env();  // (the test hook MG15_DRAFT_LR=<dir>: lr_load at draft_load)
+  void lr_check(const bf16* h, int M, const float* out, cudaStream_t s);  // (test-only, MG15_PROF_LRCHK)
+  bf16* lr_gring_ = nullptr;  // draft_gdump's ring [lr_gcap_][6656] and its row count
+  unsigned* lr_gcnt_ = nullptr;
+  int lr_gcap_ = 0;
+  std::string lr_gpath_;
   uint8_t* fws_ = nullptr;
   size_t fws_bytes_ = 0;
   bool dc_all_ = false;  // P4795 at load: the decode cache holds every layer's prompt linears (model.cc)

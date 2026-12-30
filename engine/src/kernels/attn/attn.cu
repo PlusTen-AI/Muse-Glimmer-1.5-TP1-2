@@ -234,11 +234,13 @@ struct CoreArgs {
 // (Inkling's INT4 record form, muse's exact read-back: dev.cuh nv4_group); stages 2 prefill-kind, 3 decode-kind (Ergo's); no L2 prefetch ahead of the
 // ring (Ergo's)
 // SPL (P2931, G layers at kvh 1): decode-kind chunks as the library's two halves (kDecSplit 2)
-template <int KVH, bool SPL = false>
+// TREE (P2993 attn_dec_tree, a P813 tree verify step): the library's decode-kind tree groups (core.cuh kDecTree)
+template <int KVH, bool SPL = false, bool TREE = false>
 struct GlimGqa {
   using Args = CoreArgs;
   static constexpr int kG = kAttnGqa, kKvH = KVH, kTile = kAttnTile, kMaxCh = kAttnMaxCh;
   static constexpr int kDecSplit = SPL ? 2 : 0, kDecSplitMin = kAttnSplitUnits;
+  static constexpr bool kDecTree = TREE;
   static constexpr int kWindow = kAttnWindow, kRing = kAttnRing;
   static constexpr bool kLocalBf16 = false, kRel = false;
   static constexpr int kDRel = 0, kRelExtent = 0, kDecPf = 0;
@@ -412,10 +414,15 @@ void core_kvh(const AttnRows& rows, CoreArgs& a, bool full, AttnKind kind, cudaS
   // P2931 attn_dec_split: the G layers' decode-kind chunks at kvh 1 of ≥ kAttnSplitUnits units as two halves, on the
   // steps whose largest position reaches kAttnSplitPos (shorter steps: no chunk that long — the base policy and
   // kernels); TP1's two KV heads give a 1-sequence step its 48 CTAs already: no halves there
+  // P2993 attn_dec_tree: a P813 tree verify step's chains as the library's tree groups (one row tile and chunk set a
+  // tree; the same partials, bitwise)
+  const bool tree = rows.wpos && patch::on(patch::attn_dec_tree);
   if constexpr (KVH == 1) {
-    if (full && attn_dec_split(rows.pmax, KVH)) return dec_kvh<GlimGqa<1, true>, KVH, KF>(rows, a, full, s);
+    if (full && attn_dec_split(rows.pmax, KVH))
+      return tree ? dec_kvh<GlimGqa<1, true, true>, KVH, KF>(rows, a, full, s)
+                  : dec_kvh<GlimGqa<1, true>, KVH, KF>(rows, a, full, s);
   }
-  dec_kvh<Pol, KVH, KF>(rows, a, full, s);
+  tree ? dec_kvh<GlimGqa<KVH, false, true>, KVH, KF>(rows, a, full, s) : dec_kvh<Pol, KVH, KF>(rows, a, full, s);
 }
 
 template <class Pol, int KVH, int KF>
@@ -426,7 +433,8 @@ void dec_kvh(const AttnRows& rows, CoreArgs& a, bool full, cudaStream_t s) {
   const bool pdl = p380::on(M), pre = pdl && patch::on(patch::attn_dec_pre) && !rows.wpos;
   // P2910 attn_dec_tile: the row tile from the step's rows a sequence (⌈M / B⌉, or rows.est when B is padded) — a row
   // is 16 (token, head) rows = one warp: ≤ 4 → 4 warps, 5 → 5, more → 8 (1 CTA an SM); S layers keep 4
-  int nw = full ? attn_dec_warps(rows.est > 0 ? rows.est : (M + B - 1) / B) : 4;
+  constexpr bool TREE = gqa::tree_of<Pol>::v;
+  int nw = full ? attn_dec_warps(rows.est > 0 ? rows.est : (M + B - 1) / B) : TREE ? kAttnTreeSWarps : 4;
   if (g_attn_dec_nw) nw = g_attn_dec_nw;  // test override (test_attn: every variant at one shape)
   const int bound = ((kAttnGqa * M + 63) / 64 + B) * KVH * kAttnMaxCh;
   const int grid = std::min((nw > 5 ? 1 : 2) * num_sms(), bound);
@@ -440,7 +448,7 @@ void dec_kvh(const AttnRows& rows, CoreArgs& a, bool full, cudaStream_t s) {
   // 48 SMs) — each chunk's halves on a cluster's two CTAs, whatever the context or P2910's warps (the same partials
   // as every other form); FP8 / NVFP4 rows two tiles a turn with P2930
   bool cl = false;
-  if constexpr (gqa::split_of<Pol>::v != 0) {
+  if constexpr (gqa::split_of<Pol>::v != 0 && !TREE) {  // (tree groups: the in-turn halves only)
     cl = (g_attn_dec_cl ? g_attn_dec_cl > 0 : B == 1 && M <= 8) && patch::on(patch::attn_dec_turns);
   }
   auto go = [&](auto w) {
@@ -453,7 +461,7 @@ void dec_kvh(const AttnRows& rows, CoreArgs& a, bool full, cudaStream_t s) {
   // node C 12-19; NVFP4 rows, fewer bytes still: estimate, not measured yet; bf16 rows are at the bytes floor already
   // and lost 0–5 % with it)
   if (cl) {
-    if constexpr (gqa::split_of<Pol>::v != 0) {
+    if constexpr (gqa::split_of<Pol>::v != 0 && !TREE) {
       // clusters: as many as the step's jobs can use (≥ its jobs: every row tile × 24 chunks), one an SM pair at most
       const long jobs = long((kAttnGqa * M + 127) / 128 + B) * KVH * kAttnMaxCh;
       const int g2 = 2 * int(std::min<long>(jobs, num_sms() / 2));  // (≤ dec_x_bytes' clusters)

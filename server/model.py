@@ -94,25 +94,23 @@ ROUND_REST_MS_W = {1: ((1, 11.70), (4, 15.46), (8, 21.70))}
 # 2026-12-28-mg15-fitq-c4/measure2-w2.log. The rates stay the NVFP4 form's (the drafter's, measured against it). World 1
 # (12-28, mg15-rel, A alone, the merged 1.2.0 tree): the same measure at --seqs 1,4,8 (8 slots) — results/runs/
 # 2026-12-28-mg15-rel/measure-w1.log.
-ROUND_VERIFY_MS_FITQ_W = {1: {                                                                            # world 1
-    1: ((1, 75.25), (2, 78.28), (3, 78.84), (4, 79.38), (5, 80.13), (6, 80.70), (7, 81.26), (8, 81.82), (9, 83.19),
-        (10, 83.78), (11, 84.45), (12, 85.10), (13, 85.65), (14, 86.29), (15, 86.97), (16, 87.47)),
-    4: ((4, 80.98), (8, 83.38), (12, 86.02), (16, 88.56), (20, 111.22), (24, 112.39), (28, 113.43), (32, 114.36),
-        (36, 117.34), (40, 118.22), (44, 119.58), (48, 120.46), (52, 123.46), (56, 124.69), (60, 136.42), (64, 138.20)),
-    8: ((8, 85.88), (16, 90.84), (24, 114.56), (32, 116.83), (40, 119.66), (48, 122.38), (56, 126.64), (64, 139.99),
-        (72, 159.81), (80, 165.05), (88, 173.10), (96, 175.79), (104, 202.63), (112, 204.82), (120, 209.53),
-        (128, 211.62))},
-    2: {                                                                                                  # world 2
-    1: ((1, 40.90), (2, 40.80), (3, 40.75), (4, 40.85), (5, 40.74), (6, 40.82), (7, 40.95), (8, 40.93), (9, 41.14),
-        (10, 41.30), (11, 41.59), (12, 41.92), (13, 41.91), (14, 42.24), (15, 42.66), (16, 42.97)),
-    4: ((4, 41.25), (8, 41.80), (12, 42.91), (16, 43.66), (20, 46.52), (24, 47.62), (28, 48.99), (32, 49.89),
-        (36, 55.97), (40, 56.92), (44, 59.37), (48, 59.60), (52, 69.56), (56, 69.76), (60, 71.25), (64, 72.75)),
-    8: ((8, 43.65), (16, 45.24), (24, 49.09), (32, 51.37), (40, 57.23), (48, 60.40), (56, 71.38), (64, 73.64),
-        (72, 92.18), (80, 96.01), (88, 99.79), (96, 101.84), (104, 115.02), (112, 117.64), (120, 120.46), (128, 123.64)),
-    16: ((16, 48.14), (32, 54.05), (48, 62.73), (64, 76.41), (80, 98.11), (96, 104.13), (112, 120.11), (128, 126.14),
-         (144, 190.73), (160, 193.60), (176, 199.25), (192, 204.21), (208, 213.02), (224, 219.43), (240, 224.99),
-         (256, 230.92))}}
-ROUND_REST_MS_FITQ_W = {1: ((1, 12.96), (4, 17.01), (8, 22.80)), 2: ((1, 8.03), (4, 10.96), (8, 15.44), (16, 25.98))}
+# 12-30 (mg15-int: 1.2.6 + P2993 / P812 / P1427 / tt): every B row of both worlds measured again — step_prof --seqs
+# 1,4,8,16 (TP2) / 1,4,8 (TP1), 8K, prose + code after think (results/runs/2026-12-29-mg15-spd/final/2-w2.log, 2-w1.log;
+# rows and rest by final/gen_table.py)
+ROUND_VERIFY_MS_FITQ_W = {
+    1: {
+        1: ((1, 72.66), (2, 72.89), (3, 73.09), (4, 73.30), (5, 73.50), (6, 73.47), (7, 73.61), (8, 73.87), (9, 74.60), (10, 74.90), (11, 75.12), (12, 75.32), (13, 75.50), (14, 75.72), (15, 75.93), (16, 76.13)),
+        4: ((4, 75.70), (8, 76.48), (12, 77.64), (16, 78.42), (20, 80.75), (24, 81.68), (28, 82.81), (32, 83.86), (36, 88.69), (40, 89.58), (44, 98.11), (48, 99.31), (52, 110.87), (56, 112.89), (60, 115.04), (64, 116.81)),
+        8: ((8, 79.81), (16, 81.77), (24, 84.93), (32, 87.41), (40, 92.20), (48, 102.17), (56, 114.88), (64, 118.63), (72, 159.29), (80, 162.46), (88, 168.73), (96, 171.94), (104, 209.44), (112, 212.52), (120, 216.21), (128, 219.43)),
+    },
+    2: {
+        1: ((1, 38.26), (2, 38.33), (3, 38.50), (4, 38.58), (5, 38.86), (6, 38.81), (7, 38.75), (8, 39.04), (9, 39.49), (10, 39.79), (11, 40.08), (12, 40.36), (13, 40.95), (14, 41.28), (15, 41.75), (16, 41.74)),
+        4: ((4, 39.11), (8, 39.98), (12, 41.17), (16, 42.23), (20, 45.34), (24, 46.23), (28, 47.87), (32, 48.56), (36, 53.22), (40, 53.69), (44, 58.52), (48, 59.97), (52, 63.66), (56, 64.46), (60, 66.86), (64, 68.46)),
+        8: ((8, 42.47), (16, 44.78), (24, 47.98), (32, 50.24), (40, 54.50), (48, 59.92), (56, 65.26), (64, 69.39), (72, 93.69), (80, 97.40), (88, 101.05), (96, 103.44), (104, 117.94), (112, 120.25), (120, 123.27), (128, 125.82)),
+        16: ((16, 47.93), (32, 53.70), (48, 62.97), (64, 72.73), (80, 99.95), (96, 106.31), (112, 124.01), (128, 129.27), (144, 196.98), (160, 200.08), (176, 204.08), (192, 209.93), (208, 218.60), (224, 225.12), (240, 230.30), (256, 236.62)),
+    },
+}
+ROUND_REST_MS_FITQ_W = {1: ((1, 12.96), (4, 17.01), (8, 22.8)), 2: ((1, 8.03), (4, 10.96), (8, 15.44), (16, 25.98))}
 # r_1 … r_15: r_j = a_j / a_{j−1} from the emitted-length histogram of whole chains (every draft verified: no table,
 # P684 off; B 1 and 4, prose + code at the serving sampling, 576 sequence-rounds a world, 12-23) — each world its own
 # measurement (world 1 emitted 1…16 137/115/105/67/37/29/15/16/9/7/4/7/2/1/2/23, world 2 137/138/97/69/41/42/15/9/8/3/3/
@@ -165,6 +163,60 @@ def verify_note(S):
     fq = w in ROUND_VERIFY_MS_FITQ_W and weights_form(S)[0] == "fitq"
     return "verify lengths by the round-cost table (drafter rule 12-13; measured %s, world %d)" % (
         "12-28, the FITQ form" if fq else "12-23", w)
+
+
+# P3352 dfl_lrhead's factor (server/lrbuild.py, common — Mistral 5 Flash P3241's first-start build): the draft states'
+# principal directions B = lr_b.bin (tools/draft_lowrank.py over the calibration replies' draft rows); the engine makes A
+# from the pack's own head at attach (draft_lr). Cache key: the pack (its fitq_manifest.json's sha256) and the drafter's
+# sha256 (EXTRA_FILES); not published yet (LR_RELEASE None: a first start makes it, ~minutes, then every start reuses it)
+LR_PATCH, LR_TAG, LR_HIDDEN = "dfl_lrhead", "P3352", 6656
+LR_FILES = ("lr_b.bin",)
+LR_RELEASE = None
+
+
+def lr_key(model_dir, rank, world, fmt):
+    import hashlib
+    import os
+    with open(os.path.join(model_dir, "fitq_manifest.json"), "rb") as f:  # (the NVFP4 checkpoint: none — no factor)
+        pack = hashlib.sha256(f.read()).hexdigest()
+    return f"mg15-lr format {fmt} · pack {pack} · drafter {EXTRA_FILES[0]['sha256']} · rank {rank} world {world}"
+
+
+def lr_release_ok(model_dir, ident):
+    return False
+
+
+class _Eng:
+    """wrap's engine: every call forwarded, except draft_init — after it, P3352's factor attached or made
+    (server/lrbuild.py), on every rank in step"""
+
+    def __init__(self, eng, rank, S):
+        self._eng, self._rank, self._S = eng, rank, S
+
+    def __getattr__(self, name):
+        v = getattr(self._eng, name)
+        setattr(self, name, v)  # (the next lookup: a plain attribute)
+        return v
+
+    def draft_init(self, kind, args):
+        import os
+        import sys
+        f = self._eng.draft_init(kind, args)
+        import lrbuild
+        main = sys.modules.get("__main__")
+        md = getattr(getattr(main, "a", None), "model", None) or \
+            "/models/" + os.path.basename(str(self._S["paths"]["weights"]).rstrip("/"))  # (server/main.py --model)
+        lrbuild.run(self._eng, self._rank, self._S, md)
+        return f
+
+
+def wrap(eng, rank, S):
+    """MODEL (server/main.py): the engine calls of every rank through _Eng (P3352's factor at draft_init)"""
+    return _Eng(eng, rank, S)
+
+
+# MODEL (control.py): rank 0's log lines ./start.sh shows while it waits — the first start's factor (server/lrbuild.py)
+START_PROGRESS = r"^(.\[36m)?\[lr\]"
 
 
 KV_DTYPES = ("fp8", "nvfp4", "bf16")

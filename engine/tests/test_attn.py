@@ -63,8 +63,11 @@ first pass when --fmt names one form):
    against each chain's path verified alone as a plain chain through the default path: y bitwise (4 / 8 warps forced:
    core_k and the decode turns kernel; P2931's halves at kvh 1 from 23,040), the chain's kvw rows == the path chain's
    cache rows, prep's cache rows at the index positions == its kvw rows, attn_kv_move's commit of a kept path (also one
-   whose moves overlap) == those rows at p0 + j — at 300 / 3000 (S across the window) / 30000 (G chunks of 20 units),
-   both worlds, every G form + S once"""
+   whose moves overlap) == those rows at p0 + j — at 300 / 3000 (S across the window) / 9210 (the G layers' chains
+   straddle a tpc step) / 30000 (G chunks of 20 units) / 30074 (P2931's second half inside the tail tiles), both
+   worlds, every G form + S once; P2993 attn_dec_tree off and on (mg15-ta 12-29); then (unless --no-time) the tree
+   layer's ms (prep + core + fold graph, L2 flushed) off / on (S also on with 8 warps) at 8K and 128K, c1 (one
+   14-row tree) and c4 (4 × a 7-row tree), the default kv_dtype, vs the KV floor and the step's 13 G + 39 S"""
 import argparse
 import math
 import os
@@ -1260,7 +1263,9 @@ def test_tree(kvh, fmt):
     # 3 → 1, 4 → 2, 5 → 3 (move 1 reads position 3, move 3 writes it)
     trees = [([-1, 0, 1, 2, 3, 4, 5, 6, 7, 7, 2, 10, 0, 12], [0, 1, 2, 10, 11], 5),
              ([-1, 0, 1, 0, 3, 4], [0, 3, 4, 5], 0)]
-    for p0 in (300, 3000, 30000):
+    # (9210: tree 1's chains straddle the G layers' tpc step at 9216 — two groups; 30074 at kvh 1: P2931's second half
+    # starts inside the tree's tail tiles)
+    for p0 in (300, 3000, 9210, 30000, 30074):
         CTX, p0b = p0 + 64, p0 + 17
         for full in kinds(fmt):
             lfm = lf(full, fmt)
@@ -1315,7 +1320,8 @@ def test_tree(kvh, fmt):
                 m.rope(pos_t, slot_t, seq_t, INVF_D, cs, 0)
                 kvw = torch.zeros(M, rb(kvh, BF16), dtype=U8, device=dev)
                 ys = {}
-                for nw in (4, 8):
+                for tr, nw in ((False, 4), (False, 8), (True, 4), (True, 8)):  # (P2993 off / on)
+                    m.patch("attn_dec_tree", tr)
                     b = buf.clone()
                     q, k, v, g = split(b)
                     m.pmax(max(pos))
@@ -1327,7 +1333,8 @@ def test_tree(kvh, fmt):
                     m.dec_nw(0)
                     m.wpos(E)
                     torch.cuda.synchronize()
-                    ys[nw] = y
+                    ys[(tr, nw)] = y
+                m.patch("attn_dec_tree", True)
                 tt = f"{tag} {n0}+{nb} rows"
                 kvw = kvw.view(-1)[:M * RBy].view(M, RBy)  # (prep's and the core's rows: the layer form's bytes apart)
                 ck = torch.cat([cache_rows(0, wp[:n0])] + ([cache_rows(1, wp[n0:])] if nb else []))
@@ -1359,11 +1366,94 @@ def test_tree(kvh, fmt):
                     if not (okb and oky):
                         bad.append(f"rows {a0}–{e0 - 1}{'' if oky else ' y'}{'' if okb else ' K/V'}")
                     ndone += 1
-                check(tt + " == chains", not bad, f"{ndone} chains: each chain's y (4 / 8 warps) and K / V == its path "
-                      f"verified alone" + (": " + ", ".join(bad) if bad else ""))
+                check(tt + " == chains", not bad, f"{ndone} chains: each chain's y (P2993 off / on × 4 / 8 warps) and "
+                      f"K / V == its path verified alone" + (": " + ", ".join(bad) if bad else ""))
             m.pmax(-1)
             del fc, ring
             torch.cuda.empty_cache()
+
+
+def tree_rows(trees, p0s):
+    """trees: [parents] per slot (pre-order), p0s: each tree's first position → the tree step's AttnRows as model.cc
+    lays them out (pos at depth, wpos at index, the chains padded with empty ones to M) + est"""
+    pos, wp, slot, starts, base = [], [], [], [], 0
+    for sl, (par, p0) in enumerate(zip(trees, p0s)):
+        dep = []
+        for r, pr in enumerate(par):
+            dep.append(0 if pr < 0 else dep[pr] + 1)
+        pos += [p0 + d for d in dep]
+        wp += [p0 + i for i in range(len(par))]
+        slot += [sl] * len(par)
+        starts += [base + r for r in range(len(par)) if par[r] != r - 1]
+        base += len(par)
+    M = base
+    seq = starts + [M] * (M + 1 - len(starts))
+    return t32(pos), t32(slot), t32(seq), t32(wp), M, -(-M // len(trees))
+
+
+def tree_layer(fc, ring, trees, p0s, full, kvh, fmt):
+    """one decode-kind layer of a tree verify step (prep + core + fold) as a graph → ms fn"""
+    QC, KC = 2048 * kvh, 128 * kvh
+    pos, slot, seq, wp, M, est = tree_rows(trees, p0s)
+    buf = (2 * torch.randn(M, 2 * QC + 2 * KC, device=dev)).to(BF)
+    cs = torch.empty(M, 64, 2, device=dev)
+    y = torch.empty(M, QC, dtype=BF, device=dev)
+    ws = ws_for(M, kvh)
+    kvw = torch.zeros(M, rb(kvh, BF16), dtype=U8, device=dev)
+    m.rope(pos, slot, seq, INVF_D, cs, 0)
+    tab, rng = (fc.table, E) if full else (E, ring)
+    q, k, v, g = buf[:, :QC], buf[:, QC:QC + KC], buf[:, QC + KC:QC + 2 * KC], buf[:, QC + 2 * KC:]
+    lfm = lf(full, fmt)
+    m.pmax(int(pos.max().item()))
+
+    def layer():
+        m.wpos(wp)
+        m.prep(pos, slot, seq, q, k, v, full, kvh, lfm, tab, PR, rng, E if full else cs, q, kvw, 0)
+        m.core(pos, slot, seq, est, q, g, full, kvh, lfm, tab, PR, rng, kvw, ws, y, 0)
+        m.wpos(E)
+    f = graphed(layer)
+    m.pmax(-1)
+    keep = (pos, slot, seq, wp, buf, cs, y, kvw)
+    return lambda: (f(), keep)[0]
+
+
+# c1: tree 1 of test_tree (14 rows, 4 chains); c4: 4 slots of a 7-row tree (3 chains each, 28 rows)
+TREE_C1 = [-1, 0, 1, 2, 3, 4, 5, 6, 7, 7, 2, 10, 0, 12]
+TREE_C4 = [-1, 0, 1, 2, 3, 1, 0]
+
+
+def time_tree(kvh, fmt):
+    RBy, RS, F = rb(kvh, fmt), rb(kvh, BF16), FN[fmt]
+    fc = Full(4, 131072 + 64, kvh, fmt)
+    fc.fill_rand()
+    ring = rand_rows(4, RING, RS, fmt=BF16)
+    tot = {}
+    for ctx in (8192, 131072):
+        for lab, trees in (("c1", [TREE_C1]), ("c4", [TREE_C4] * 4)):
+            p0s = [ctx - 64] * len(trees)
+            M = sum(len(t) for t in trees)
+            for full in (True, False):
+                arms = [("off", False, 0), ("on", True, 0)] + ([] if full else [("on 8w", True, 8)])
+                t = {}
+                for name, on, nw in arms:
+                    m.patch("attn_dec_tree", on)
+                    m.dec_nw(nw)
+                    t[name] = timeit(tree_layer(fc, ring, trees, p0s, full, kvh, fmt))
+                    m.dec_nw(0)
+                m.patch("attn_dec_tree", True)
+                fl = len(trees) * (ctx if full else 2048) * (RBy if full else RS) / BW * 1e3
+                for k_, v_ in t.items():
+                    tot.setdefault((ctx, lab, k_), {})[full] = v_
+                say("ms", f"tree {F:>5} kvh{kvh} {'G' if full else 'S'} {ctx // 1024:>3}K {lab} (M {M:>2}): " +
+                    " · ".join(f"{k_} {v_:.4f}" for k_, v_ in t.items()) + f" ms · KV floor {fl:.4f} · on/off "
+                    f"{t['on'] / t['off']:.3f}×")
+            g = {k_: tot[(ctx, lab, k_)] for k_ in ("off", "on")}
+            s8 = tot[(ctx, lab, "on 8w")][False]
+            say("ms", f"tree {F:>5} kvh{kvh} step {ctx // 1024:>3}K {lab}: 13 G + 39 S off "
+                f"{13 * g['off'][True] + 39 * g['off'][False]:.3f} · on {13 * g['on'][True] + 39 * g['on'][False]:.3f}"
+                f" · on (S 8 warps) {13 * g['on'][True] + 39 * s8:.3f} ms")
+    del fc
+    torch.cuda.empty_cache()
 
 
 def time_split(kvh, fmt):
@@ -1408,6 +1498,9 @@ if a.tree:
     for fmt in FMTS:
         for kvh in KVHS:
             test_tree(kvh, fmt)
+    if not a.no_time:  # (P2993: the default kv_dtype's G rows; the S layers bf16)
+        for kvh in KVHS:
+            time_tree(kvh, FMTS[0])
     say("attn", "all ok" if not fails else f"FAILED: {', '.join(fails)}")
     sys.exit(1 if fails else 0)
 if a.split:
