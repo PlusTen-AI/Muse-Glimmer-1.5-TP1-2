@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.15 — 2026-12-31
+- common: README: banner at the top, Performance right after the summary
+- image `mg15-plus:e94aa3fa` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.14 — 2026-12-31
 - common: planner joins a lane shorter than the rank count at once (no 64-collective wrap); images compared across nodes by layer digests; steps holding image rows can be capped by the model
 - image `mg15-plus:e94aa3fa` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
