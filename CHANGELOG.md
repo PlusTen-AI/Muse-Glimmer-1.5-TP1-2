@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.10 — 2026-12-31
+- common: fix: TP1 starts again (a one-rank gather buffer was 2 floats short; TP2 unchanged)
+- image `mg15-plus:e94aa3fa` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.9 — 2026-12-31
 - common: less memory: EXL3 library loaded on first use, NCCL set up lazily (off by default), engine built uncompressed
 - image `mg15-plus:e94aa3fa` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
