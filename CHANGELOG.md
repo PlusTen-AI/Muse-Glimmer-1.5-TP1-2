@@ -2,6 +2,12 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.8 — 2026-12-30
+- common: the server's start objects are frozen out of Python's garbage collector (`gc.freeze`, as vLLM and SGLang do): no ~35 ms collector pauses between prompt chunks or inside a round.
+- common: long prompts tokenized in parallel pieces (the library's worker threads), the same ids.
+- common: `serve.local.toml` `[patches]` now reach the engine (they were read but not passed on; `XX_PATCHES` was the only way).
+- common: `bench_lite` sizes each prompt to the exact token count (an "8K" prompt was about 10.6K before).
+
 ## 1.2.7 — 2026-12-30
 - decode: tree attention (P2993), distributed sampling (P812: rounds −0.5…−1.9 ms), a refreshed round-cost table for TP2 and TP1.
 - prompts: FITQ A8 prompt GEMM (P1427): an 8K chunk TP2 1,860 → 1,840 ms, TP1 3,611 → 3,480 ms, bitwise.

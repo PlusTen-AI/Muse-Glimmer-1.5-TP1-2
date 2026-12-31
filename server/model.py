@@ -169,7 +169,7 @@ def verify_note(S):
 # principal directions B = lr_b.bin (tools/draft_lowrank.py over the calibration replies' draft rows); the engine makes A
 # from the pack's own head at attach (draft_lr). Cache key: the pack (its fitq_manifest.json's sha256) and the drafter's
 # sha256 (EXTRA_FILES); not published yet (LR_RELEASE None: a first start makes it, ~minutes, then every start reuses it)
-LR_PATCH, LR_TAG, LR_HIDDEN = "dfl_lrhead", "P3352", 6656
+LR_PATCH, LR_TAG, LR_HIDDEN = "dfl_lrhead", "P3370", 6656
 LR_FILES = ("lr_b.bin",)
 LR_RELEASE = None
 

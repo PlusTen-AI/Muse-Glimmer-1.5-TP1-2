@@ -27,50 +27,19 @@ but its quality falls short of the original, so the FITQ2 4.5 pack is the one to
 > **Installing this with an AI agent?** Point it at [AGENTS.md](AGENTS.md): every step, how to check it, and when to
 > stop and ask you. Agents: start there.
 
-<!-- NUMBERS: server/bench_lite.py --std, served defaults, effort max, the FITQ2 4.5 pack (the recommended weights).
-     1.2.1: engine 1.2.1 (2026-12-28; TP2 on one pair, TP1 on one Spark); 1.2.0 the same day, the same machines. Earlier
-     versions' numbers (Meta's NVFP4 checkpoint) are in the git history of this file. A new version adds a table and keeps
-     the earlier ones. -->
-**Engine 1.2.1** (faster prompt reading; decode unchanged — the same decode path, bit for bit, so its numbers are 1.2.0's;
-1.2.4's tree rounds (P813) are not in them)
-
-| Decode tok/s (8K context · effort max · T 1.0 · 2,048 tokens) | TP2 · 1 agent | TP2 · 4 at once (total) | TP1 · 1 agent | TP1 · 4 at once (total) |
-| :--- | ---: | ---: | ---: | ---: |
-| code | 90.6 | 256.3 | 45.1 | 120.7 |
-| JSON | **112.1** | **282.7** | **55.2** | **123.9** |
-| prose | 70.2 | 209.6 | 29.6 | 110.6 |
-
-| Prefill (a cold prompt · one request; the rows' prompts are ≈ 19.6K / 39.1K / 65.0K / 130.4K tokens) | TP2 · tok/s | TP2 · first token | TP1 · tok/s | TP1 · first token |
-| :--- | ---: | ---: | ---: | ---: |
-| 16K | **3,648** | 5.4 s | **2,099** | 9.3 s |
-| 32K | 3,619 | 10.8 s | 2,025 | 19.3 s |
-| 64K | 3,443 | 18.9 s | 1,913 | 34.0 s |
-| 128K | 3,032 | 43.0 s | 1,656 | 78.8 s |
+<!-- NUMBERS: server/bench_lite.py, 2026-12-30, engine 1.2.7, served defaults, effort max, the FITQ2 4.5 pack (the
+     recommended weights), T 1.0, seed 1, 8K context, full replies (cap 8192); TP2 on one pair, TP1 on one Spark; decode
+     and prefill each on a fresh start; the cold-prompt read is the 128K row of the prefill table (130,432 tokens TP2,
+     130,434 TP1), the next turn follows it (+8,325 new tokens, 94 % reused). -->
+| Muse-Glimmer-1.5 (FITQ2 4.5 · served defaults · effort max) | TP2 · two Sparks | TP1 · one Spark |
+| :--- | ---: | ---: |
+| reading a cold 128K-token prompt | **3,085 tok/s** · 42.3 s | **1,693 tok/s** · 77.1 s |
+| the next turn (+8,325 new tokens), first token | **4.60 s** | **7.15 s** |
+| one agent writing code, tok/s | **122.3** | **70.9** |
+| four agents at once, total, tok/s | **366.4** | **221.8** |
 
 **1M context per request · two Sparks: 16 requests at once, a shared KV pool of ≈ 21M tokens · one
 Spark: 8 at once, ≈ 7.5M tokens.**
-
-<details>
-<summary>Earlier: 1.2.0</summary>
-
-**Engine 1.2.0**
-
-| Decode tok/s (8K context · effort max · T 1.0 · 2,048 tokens) | TP2 · 1 agent | TP2 · 4 at once (total) | TP1 · 1 agent | TP1 · 4 at once (total) |
-| :--- | ---: | ---: | ---: | ---: |
-| code | 90.6 | 256.3 | 45.1 | 120.7 |
-| JSON | **112.1** | **282.7** | **55.2** | **123.9** |
-| prose | 70.2 | 209.6 | 29.6 | 110.6 |
-
-| Prefill (a cold prompt · one request) | TP2 · tok/s | TP2 · first token | TP1 · tok/s | TP1 · first token |
-| :--- | ---: | ---: | ---: | ---: |
-| 16K | **2,827** | 6.9 s | **1,846** | 10.6 s |
-| 32K | 2,799 | 14.0 s | 1,796 | 21.8 s |
-| 64K | 2,701 | 24.1 s | 1,718 | 37.8 s |
-| 128K | 2,403 | 54.3 s | 1,508 | 86.5 s |
-
-KV pool ≈ 25M tokens on two Sparks, ≈ 11M on one.
-
-</details>
 
 ```sh
 git clone https://github.com/PlusTen-AI/Muse-Glimmer-1.5-TP1-2.git \
@@ -84,7 +53,7 @@ cp serve.local.toml.example serve.local.toml   # weights; two Sparks: worker, CX
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.2.7** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.8** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -199,16 +168,26 @@ The FITQ2 4.5 pack changes the weights and their linears' activations (bold); th
 Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
 Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
 
-<!-- NUMBERS (continued): server/bench_lite.py --std, the same runs as the decode table at the top (1.2.0's; decode unchanged in 1.2.1). -->
-The tables at the top: `server/bench_lite.py --std` on one pair (TP2) and on one Spark (TP1), served defaults, the
-FITQ2 4.5 pack — answers of 2,048 tokens after an 8K-token context with effort max, then cold prompts of 16K to 128K
-read alone (16K: the median of three).
-
-| Drafts accepted (DFlash-2, up to 15 a round) | TP2 · 1 agent | TP2 · 4 at once | TP1 · 1 agent | TP1 · 4 at once |
+<!-- NUMBERS (continued): server/bench_lite.py, the same runs as the summary table (engine 1.2.7, 2026-12-30); the
+     prefill table from a prefill run on a fresh start; the tokens read are TP2's (TP1 reads up to 2 tokens more or fewer on the same
+     prompts); the 8K row re-measured at exactly 8,192 tokens on the 1.2.8 tree (2026-12-30). -->
+| Decode (bench_lite · 8K context · effort max · T 1.0 · seed 1) | TP2 · tok/s | TP2 · accepted drafts | TP1 · tok/s | TP1 · accepted drafts |
 | :--- | ---: | ---: | ---: | ---: |
-| code | 44 % | 55 % | 45 % | 63 % |
-| JSON | 46 % | 56 % | 51 % | 64 % |
-| prose | 37 % | 44 % | 34 % | 52 % |
+| 1 agent writing code | **122.3** | 53 % | **70.9** | 55 % |
+| 4 at once writing code (total) | **366.4** | 65 % | **221.8** | 62 % |
+| 1 agent writing prose | 74.6 | 42 % | 56.6 | 52 % |
+| 4 at once writing prose (total) | **259.9** | 57 % | **190.2** | 62 % |
+
+| Prefill (a cold prompt · one request · tokens read) | TP2 · tok/s | TP2 · first token | TP1 · tok/s | TP1 · first token |
+| :--- | ---: | ---: | ---: | ---: |
+| 8K · 8,192 | 3,167 | 2.59 s | **2,196** | 3.73 s |
+| 32K · 39,084 | **3,716** | 10.52 s | 2,085 | 18.75 s |
+| 64K · 64,998 | 3,514 | 18.49 s | 1,964 | 33.09 s |
+| 128K · 130,432 | 3,085 | 42.28 s | 1,693 | 77.05 s |
+| 256K · 260,549 | 2,424 | 107.47 s | 1,325 | 196.64 s |
+
+The next turn, after the 128K read (+8,325 new tokens, 94 % reused): first token in **4.60 s** on two Sparks, **7.15 s**
+on one.
 
 ## Requirements
 
