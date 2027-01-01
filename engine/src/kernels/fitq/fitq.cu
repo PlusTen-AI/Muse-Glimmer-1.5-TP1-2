@@ -5,7 +5,7 @@
 // pdl on (the library's default); dk = P1401 fitq_dk; dk64 = P1404 fitq_dk64; dkf = P1406 fitq_dkf; dk128 = P1407
 // fitq_dk128; dcs = P1408 fitq_dcs; dsw = P1409 fitq_dsw; pf8n = P1410 fitq_pf8n; dws = P1411 fitq_dws; dkw = P1420
 // fitq_dkw; wseq = P1421 fitq_wseq; gluw = P1422 fitq_gluw; wt64 = P1425
-// fitq_wt64; wcq = P1426 fitq_wcq; pf8m / pf8s = P1427 fitq_pf8m; whd = P1430 fitq_whd;
+// fitq_wt64; wcq = P1426 fitq_wcq; pf8m / pf8s = P1427 fitq_pf8m; whd = P1430 fitq_whd; wtp = P1450 fitq_wtp;
 // serve.toml
 // server.fitq_act (cfg.extra["fitq_act"], set once at init by fitq_set_act before the engine loads — lossy forms, the
 // common default a16; this model's serve.model.toml sets a8_prefill, the FITQ form decided 12-27: prompt chunks A8,
@@ -57,6 +57,12 @@ FitqModel fitq_model() {
   m.gluw = patch::on(patch::fitq_gluw);  // (P1422)
   m.wt64 = patch::on(patch::fitq_wt64), m.wcq = patch::on(patch::fitq_wcq);  // (P1425 / P1426)
   m.whd = patch::on(patch::fitq_whd);  // (P1430)
+  m.wtp = patch::on(patch::fitq_wtp);  // (P1450)
+  // P1434 (common FitqModel::wt_end): gemm_wt's PDL trigger after its epilogue — the calls behind a gemm_wt launch
+  // (P1450's next piece, the next member, the verify's next linears) start only once it has read its workspace (Flash's
+  // session28 m5f-pdl race: wv / wz rewrote wk's workspace under it; Glimmer shows no symptom — the same pattern latent
+  // in its 41–64-row gemm_wt calls)
+  m.wt_end = patch::on(patch::fitq_wt_end);
   m.pf8m = m.pf8s = patch::on(patch::fitq_pf8m);  // (P1427: the sums from 1.5 · 2^23 + the stage released in parts)
   m.pf_res = patch::on(patch::fitq_pf_res) ? kPfRes : 0;  // (P4796)
   return m;

@@ -2,6 +2,12 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.19 — 2027-01-01
+- speed: decode: TP1 rounds of four requests verify faster — the wide FFN gate / up at 41–64 rows run as gemm_wt column pieces (P1450 fitq_wtp): a verify step of 52–64 rows −6…−7 %, the same bits
+- P1434 fitq_wt_end available but off here: no symptom on this engine (TP1 + TP2, 5 repeats with PDL on = off) and +0.6…+1.6 ms a TP1 verify at 44–60 rows
+- common: server: `CONTINUE_ALIGN` (server/model.py, default 1: no change) — a slot whose history ends at its last prompt's end off a multiple of it is restored from its checkpoint instead of continued in place
+- image `mg15-plus:e94aa3fa` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.18 — 2027-01-01
 - speed: decode: a lone greedy reply whose rounds run long drafts 31 tokens a round (DFlash-2 over a 32-row block, P3390) and its trees take up to 32 rows (P4061) — structured JSON c1 +21 % TP1 / +12 % TP2, the same tokens
 - speed: decode: tree rounds past 32K positions too for a lone sequence (P4060) — at 64K c1 code +14 % / prose +15 % TP1, +7 % / +12 % TP2
