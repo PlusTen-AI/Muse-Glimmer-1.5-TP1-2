@@ -289,6 +289,12 @@ class Engine {
   bool tree_ = false;
   int ba_ = 0, bpad_ = 0;
   int *d_wpos_ = nullptr, *d_ass_ = nullptr;
+  // P2994 attn_dec_own (decode-kind steps): the G layers' view — the step's sequences (a tree step: its chains) cut
+  // where attn_dec_tpc steps, d_gss_ [M + 1] part starts padded to M, d_gsrc_ [M + 1] each part's key source (its
+  // chain's first row); own_: this step's G layers take it (a tree step with the patch on, or a plain decode-kind step
+  // with a straddle — then with d_wpos_ = the positions: prep's kvw copy, no P2900 early loads; the graph keys on it)
+  bool own_ = false;
+  int *d_gss_ = nullptr, *d_gsrc_ = nullptr;
   std::vector<int> vss_;  // the last decode-kind step's sequences' first rows (tree_commit's tap rows)
   StepInputs tin_;
   AttnKv* d_kvl_ = nullptr;
@@ -394,8 +400,8 @@ class Engine {
   double draft_budget_gib() const;
   std::vector<int> spec_lengths(const std::vector<SpecSeq*>& q) const;
   struct View;  // one kernel call's rows and sequence views (layer.cc)
-  View view(const PCtx& c) const;
-  AttnRows attn_rows(const View& v) const;
+  View view(const PCtx& c, bool glob = false) const;
+  AttnRows attn_rows(const View& v, bool glob = false) const;
   AttnKv attn_kv(int layer) const;
 };
 

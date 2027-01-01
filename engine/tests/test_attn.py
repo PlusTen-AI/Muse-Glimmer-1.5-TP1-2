@@ -67,7 +67,14 @@ first pass when --fmt names one form):
    straddle a tpc step) / 30000 (G chunks of 20 units) / 30074 (P2931's second half inside the tail tiles), both
    worlds, every G form + S once; P2993 attn_dec_tree off and on (mg15-ta 12-29); then (unless --no-time) the tree
    layer's ms (prep + core + fold graph, L2 flushed) off / on (S also on with 8 warps) at 8K and 128K, c1 (one
-   14-row tree) and c4 (4 × a 7-row tree), the default kv_dtype, vs the KV floor and the step's 13 G + 39 S"""
+   14-row tree) and c4 (4 × a 7-row tree), the default kv_dtype, vs the KV floor and the step's 13 G + 39 S
+11. --own (mg15-binv 01-01): only P2994 attn_dec_own — the G layers' decode-kind rows of a verify that straddles a
+   dec_tpc step (every 1,536 positions from 6,144), cut there as model.cc cuts them (parts, each part's key source its
+   chain's first row: AttnRows::src, wpos = the positions, kvw), against each row decoded alone (a 1-row step at its
+   position, its ancestors in the cache): y bitwise — a 16-row chain at 6,140 / 9,210 / 23,035 (P2931's halves from
+   23,040 at kvh 1) and test_tree's tree 1 at 9,212 (the spine and a side chain across 9,216), P2993 off / on × 4 / 8 warps; the base
+   (no cut) beside it (its rows below the step: not the 1-row rows — the bug); AttnRows::src = each sequence's own
+   first row == src absent, bitwise (decode 4 × 16, a tree, a prompt-kind S call): the library's old path"""
 import argparse
 import math
 import os
@@ -101,6 +108,9 @@ ap.add_argument("--pf-x", action="store_true", help="mg15-attnpf (P4790 / P4791 
                 "chunk @0 kvh 1 ms")
 ap.add_argument("--split", action="store_true", help="glspeed4 (P2931): only the G layers' decode-kind halves — fp64 "
                 "vs P2931 off, every form bitwise, alone == inside, kvh 2 on == off; then the G layer's ms off vs on")
+ap.add_argument("--own", action="store_true", help="mg15-binv (P2994): only the G layers' straddling verify rows, cut "
+                "at the dec_tpc step, vs each row decoded alone; src = own first rows == src absent")
+ap.add_argument("--own-tree", action="store_true", help="with --own: the tree case only")
 ap.add_argument("--tree", action="store_true", help="g54-tree-glim (P813): only the tree verify rows (AttnRows::wpos) "
                 "vs each chain verified alone, bitwise; attn_kv_move")
 a = ap.parse_args()
@@ -1373,6 +1383,167 @@ def test_tree(kvh, fmt):
             torch.cuda.empty_cache()
 
 
+def tpc_g(p):  # attn.h attn_dec_tpc (gqa core.cuh dec_tpc, non-local)
+    return max(4, (p // 64 + 1 + 23) // 24)
+
+
+def own_parts(pos, starts, M):
+    """model.cc's P2994 cut: each chain (starts) cut where tpc_g of its rows' positions steps → (seq, src) int32, padded
+    to M as model.cc pads them"""
+    bounds = starts + [M]
+    seq, src = [], []
+    for c in range(len(starts)):
+        a0, e0 = bounds[c], bounds[c + 1]
+        seq.append(a0), src.append(a0)
+        for r in range(a0 + 1, e0):
+            if tpc_g(pos[r]) != tpc_g(pos[r - 1]):
+                seq.append(r), src.append(a0)
+    cut = len(seq) > len(starts)
+    seq += [M] * (M + 1 - len(seq))
+    src += [0] * (M + 1 - len(src))
+    return t32(seq), t32(src), cut
+
+
+def test_own(kvh, fmt):
+    QC, KC = 2048 * kvh, 128 * kvh
+    W = 2 * QC + 2 * KC
+    lfm = fmt
+    RBy = rb(kvh, lfm)
+
+    def split(b):
+        return b[:, :QC], b[:, QC:QC + KC], b[:, QC + KC:QC + 2 * KC], b[:, QC + 2 * KC:]
+
+    def step(fc, pos, slot, seq, wp, src, est, buf, nw=0, tree=True):
+        """one decode-kind G layer call (prep + core) → y; wp / src None: absent"""
+        M = len(pos)
+        pos_t, slot_t = t32(pos), t32(slot)
+        b = buf.clone()
+        q, k, v, g = split(b)
+        kvw = torch.zeros(M, rb(kvh, BF16), dtype=U8, device=dev)
+        m.patch("attn_dec_tree", tree)
+        m.pmax(max(pos))
+        m.wpos(t32(wp) if wp is not None else E)
+        m.src(src if src is not None else E)
+        m.prep(pos_t, slot_t, seq, q, k, v, True, kvh, lfm, fc.table, PR, E, E, q, kvw if wp is not None else E, 0)
+        m.dec_nw(nw)
+        y = torch.full((M, QC), float("nan"), dtype=BF, device=dev)
+        m.core(pos_t, slot_t, seq, est, q, g, True, kvh, lfm, fc.table, PR, E, kvw if wp is not None else E,
+               ws_for(M, kvh), y, 0)
+        m.dec_nw(0), m.wpos(E), m.src(E), m.patch("attn_dec_tree", True), m.pmax(-1)
+        torch.cuda.synchronize()
+        return y
+
+    def alone(fc, buf_row, p):  # the 1-row decode step at p (its ancestors in the cache)
+        return step(fc, [p], [0], t32([0, 1]), None, None, 0, buf_row)
+
+    for p0 in () if a.own_tree else (6140, 9210, 23035):
+        n = 16
+        fc = Full(1, p0 + n + 64, kvh, lfm)
+        fc.write(0, gen_kv(0, p0 + n, kvh, lfm)[2][:p0])
+        gen = torch.Generator(device=dev).manual_seed(5 + p0 + kvh)
+        buf = (2 * torch.randn(n, W, device=dev, generator=gen)).to(BF)
+        pos = list(range(p0, p0 + n))
+        tag = f"own {FN[lfm]} kvh{kvh} G @{p0} 1×{n}"
+        seq_o, src_o, cut = own_parts(pos, [0], n)
+        ys = {(tr, nw): step(fc, pos, [0] * n, seq_o, pos, src_o, n, buf, nw, tr)
+              for tr in (False, True) for nw in (4, 8)}
+        y_base = step(fc, pos, [0] * n, t32([0, n]), None, None, 0, buf)  # (writes the rows into the cache too)
+        y1 = torch.cat([alone(fc, buf[j:j + 1], p0 + j) for j in range(n)])
+        bad = [j for j in range(n) if not all(same_bits(y[j:j + 1], y1[j:j + 1]) for y in ys.values())]
+        base_bad = [j for j in range(n) if not same_bits(y_base[j:j + 1], y1[j:j + 1])]
+        check(tag, cut and not bad, f"cut at {[r for r in seq_o.tolist()[1:] if r < n]} (tpc {tpc_g(p0)} → "
+              f"{tpc_g(p0 + n - 1)}): every row == its 1-row decode step (P2993 off / on × 4 / 8 warps)"
+              + (f" — rows {bad} differ" if bad else "") + f" · base (no cut): rows {base_bad} differ")
+        del fc
+
+    # tree 1 of test_tree at 9212 (the spine and the side chain 10–11, depths 3–4, cross 9216: that chain's part after
+    # the cut keeps its first row as the key source): each row == its path's row decoded alone (the path in the cache
+    # at p0 + depth)
+    par = [-1, 0, 1, 2, 3, 4, 5, 6, 7, 7, 2, 10, 0, 12]
+    p0, n0 = 9212, len(par)
+    dep = []
+    for r, pr in enumerate(par):
+        dep.append(0 if pr < 0 else dep[pr] + 1)
+    fc = Full(1, p0 + 64, kvh, lfm)
+    fc.write(0, gen_kv(0, p0 + 16, kvh, lfm)[2][:p0])
+    gen = torch.Generator(device=dev).manual_seed(77 + p0 + kvh)
+    buf = (2 * torch.randn(n0, W, device=dev, generator=gen)).to(BF)
+    pos = [p0 + d for d in dep]
+    wp = [p0 + i for i in range(n0)]
+    starts = [r for r in range(n0) if r == 0 or par[r] != r - 1]  # (row 0 starts the first chain)
+    seq_o, src_o, cut = own_parts(pos, starts, n0)
+    seq_t = t32(starts + [n0] * (n0 + 1 - len(starts)))
+    ys = {(tr, nw): step(fc, pos, [0] * n0, seq_o, wp, src_o, n0, buf, nw, tr) for tr in (False, True) for nw in (4, 8)}
+    y_id = step(fc, pos, [0] * n0, seq_t, wp, t32(starts + [0] * (n0 + 1 - len(starts))), n0, buf)
+    y_no = step(fc, pos, [0] * n0, seq_t, wp, None, n0, buf)
+    check(f"own {FN[lfm]} kvh{kvh} G tree src", same_bits(y_id, y_no), "tree 1 @9212 uncut: src = each chain's own "
+          "first row == src absent, bitwise")
+    bad = []
+    for r in range(n0):
+        anc, x = [], r
+        while x >= 0:
+            anc.append(x)
+            x = par[x]
+        anc.reverse()
+        for j, x in enumerate(anc[:-1]):  # the path's rows into the cache at p0 + j
+            alone(fc, buf[x:x + 1], p0 + j)
+        y1 = alone(fc, buf[r:r + 1], p0 + dep[r])
+        if not all(same_bits(y[r:r + 1], y1) for y in ys.values()):
+            bad.append(r)
+    check(f"own {FN[lfm]} kvh{kvh} G tree @{p0}", cut and not bad, f"{n0} rows, chains {starts} cut to "
+          f"{[x for x in seq_o.tolist() if x < n0]}: every row == its path's row decoded alone (P2993 off / on × 4 / 8 "
+          f"warps)" + (f" — rows {bad} differ" if bad else ""))
+    del fc
+
+    if a.own_tree:
+        return
+    # src = each sequence's own first row == src absent: decode 4 × 16 at 9000 (no straddle: no cut either way)
+    fc = Full(4, 9100, kvh, lfm)
+    for sl in range(4):
+        fc.write(sl, gen_kv(sl, 9000, kvh, lfm)[2])
+    pos, slot, seq = [], [], [0]
+    for sl in range(4):
+        pos += list(range(9000 - 16, 9000))
+        slot += [sl] * 16
+        seq.append(seq[-1] + 16)
+    buf = (2 * torch.randn(64, W, device=dev)).to(BF)
+    y_no = step(fc, pos, slot, t32(seq), None, None, 0, buf)
+    y_id = step(fc, pos, slot, t32(seq), None, t32(seq), 0, buf)
+    check(f"own {FN[lfm]} kvh{kvh} G 4×16 src", same_bits(y_id, y_no), "decode 4 × 16 @8984: src = own first rows == "
+          "src absent, bitwise")
+    del fc
+    torch.cuda.empty_cache()
+
+
+def test_own_pf(kvh):
+    """a prompt-kind S call (2 sequences, kvw: the chunk's rows) with src = own first rows == src absent"""
+    QC, KC = 2048 * kvh, 128 * kvh
+    ring = torch.zeros(2, RING, rb(kvh, BF16), dtype=U8, device=dev)
+    for sl, q0 in ((0, 3000), (1, 5000)):
+        ring_fill(ring, sl, gen_kv(sl, q0 + 64, kvh, BF16)[2], q0 - RING, q0)
+    pos, slot, seq = rows_of([(0, 3000, 200), (1, 5000, 301)])
+    M = pos.numel()
+    buf = (2 * torch.randn(M, 2 * QC + 2 * KC, device=dev)).to(BF)
+    cs = torch.empty(M, 64, 2, device=dev)
+    m.rope(pos, slot, seq, INVF_D, cs, 1)
+    out = []
+    for src in (E, seq.clone()):
+        b = buf.clone()
+        q, k, v, g = b[:, :QC], b[:, QC:QC + KC], b[:, QC + KC:QC + 2 * KC], b[:, QC + 2 * KC:]
+        kw = torch.zeros(M, rb(kvh, BF16), dtype=U8, device=dev)
+        r2 = ring.clone()
+        m.src(src)
+        m.prep(pos, slot, seq, q, k, v, False, kvh, BF16, E, PR, r2, cs, q, kw, 1)
+        y = torch.full((M, QC), float("nan"), dtype=BF, device=dev)
+        m.core_cs(cs)
+        m.core(pos, slot, seq, 0, q, g, False, kvh, BF16, E, PR, r2, kw, E, y, 1)
+        m.core_cs(E), m.src(E)
+        torch.cuda.synchronize()
+        out.append(y)
+    check(f"own kvh{kvh} S prompt src", same_bits(out[0], out[1]), "prompt-kind S 200 @3000 + 301 @5000: src = own "
+          "first rows == src absent, bitwise")
+
+
 def tree_rows(trees, p0s):
     """trees: [parents] per slot (pre-order), p0s: each tree's first position → the tree step's AttnRows as model.cc
     lays them out (pos at depth, wpos at index, the chains padded with empty ones to M) + est"""
@@ -1494,6 +1665,14 @@ def time_split(kvh, fmt):
     torch.cuda.empty_cache()
 
 
+if a.own:
+    for fmt in FMTS:
+        for kvh in KVHS:
+            test_own(kvh, fmt)
+    for kvh in () if a.own_tree else KVHS:
+        test_own_pf(kvh)
+    say("attn", "all ok" if not fails else f"FAILED: {', '.join(fails)}")
+    sys.exit(1 if fails else 0)
 if a.tree:
     for fmt in FMTS:
         for kvh in KVHS:

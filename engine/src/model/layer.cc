@@ -65,19 +65,22 @@ struct Engine::View {
   const int* seq;  // [B + 1] row offsets relative to r0
   int B;
 };
-Engine::View Engine::view(const PCtx& c) const {
+Engine::View Engine::view(const PCtx& c, bool glob) const {
   if (c.lane >= 0) return View{c.r0, c.n, d_lss_ + 2 * c.lane, 1};
+  if (glob && own_) return View{c.r0, c.n, d_gss_, M_};  // P2994: the parts at attn_dec_tpc's steps, padded to M
   if (tree_) return View{c.r0, c.n, d_ass_, bpad_};  // P813: the tree's chains (model.cc step), padded to M
   return View{c.r0, c.n, d_ss_, B_};
 }
-AttnRows Engine::attn_rows(const View& v) const {
+AttnRows Engine::attn_rows(const View& v, bool glob) const {
   AttnRows r;
   r.pos = d_pos_ + v.r0, r.slot = d_rslot_ + v.r0, r.seq = v.seq, r.M = v.n, r.B = v.B, r.est = 0;
   r.pmax = pmax_;  // the step's largest position (the step graph keys on attn_dec_long of it)
-  if (tree_) {  // P813: each row's cache position; P2910's tile from the step's rows a sequence (as its chain round's)
+  const bool own = glob && own_;  // P2994: the G layers' parts (a plain step's too: each row at its position, kvw)
+  if (tree_ || own) {  // P813: each row's cache position; P2910's tile from the step's rows a sequence (as its chain round's)
     r.wpos = d_wpos_ + v.r0;
     r.est = (M_ + B_ - 1) / B_;
   }
+  if (own) r.src = d_gsrc_ + v.r0;
   return r;
 }
 AttnKv Engine::attn_kv(int l) const {
@@ -155,8 +158,8 @@ void Engine::build_program() {
     o.causal = true;
     o.run = [=](const PCtx& c) {
       Bufs& b = *b_;
-      const View v = view(c);
-      const AttnRows rw = attn_rows(v);
+      const View v = view(c, glob);
+      const AttnRows rw = attn_rows(v, glob);
       const AttnKv kvv = attn_kv(c.layer);
       AttnW w;
       w.full = glob, w.kvh = kvh_;
@@ -427,8 +430,8 @@ void Engine::build_program_fitq() {
     if (solo) o.pf_at = 0;
     o.run = [=](const PCtx& c) {
       Bufs& b = *b_;
-      const View v = view(c);
-      const AttnRows rw = attn_rows(v);
+      const View v = view(c, glob);
+      const AttnRows rw = attn_rows(v, glob);
       const AttnKv kvv = attn_kv(c.layer);
       AttnW w;
       w.full = glob, w.kvh = kvh_;

@@ -30,6 +30,7 @@ float* F(const torch::Tensor& t) { return has(t) ? t.data_ptr<float>() : nullptr
 int g_pmax = -1;
 torch::Tensor g_cs;  // the rotary table core() passes (P4792's S layers; set by core_cs(), empty: null)  // the rows' pmax (attn_dec_long; −1: not given — the long-context form), set by pmax()
 torch::Tensor g_wpos;  // P813: every call's rows' cache positions (AttnRows::wpos; set by wpos(), empty: null)
+torch::Tensor g_src;   // P2994: every call's sequences' key sources (AttnRows::src; set by src(), empty: null)
 E::AttnRows rows_of(const torch::Tensor& pos, const torch::Tensor& slot, const torch::Tensor& seq, int est = 0) {
   TORCH_CHECK(pos.dtype() == torch::kInt32 && slot.dtype() == torch::kInt32 && seq.dtype() == torch::kInt32);
   E::AttnRows r;
@@ -38,6 +39,10 @@ E::AttnRows rows_of(const torch::Tensor& pos, const torch::Tensor& slot, const t
   if (has(g_wpos)) {
     TORCH_CHECK(g_wpos.dtype() == torch::kInt32 && g_wpos.numel() == pos.numel(), "wpos: int32 [M]");
     r.wpos = g_wpos.data_ptr<int>();
+  }
+  if (has(g_src)) {
+    TORCH_CHECK(g_src.dtype() == torch::kInt32 && g_src.numel() == seq.numel(), "src: int32 [B + 1]");
+    r.src = g_src.data_ptr<int>();
   }
   return r;
 }
@@ -114,6 +119,7 @@ int cl_max(int fmt) { return E::attn_dec_cl_max(fmt); }
 void pmax(int p) { g_pmax = p; }
 void core_cs(torch::Tensor cs) { g_cs = cs; }
 void wpos(torch::Tensor w) { g_wpos = w; }
+void src(torch::Tensor w) { g_src = w; }
 // P813 tree_commit's moves: moves [n, 3] int32 (slot, from, to) over the given layer views (G: a page table; S: a ring)
 void kv_move(std::vector<torch::Tensor> tables, int page_rows, std::vector<torch::Tensor> rings, int kvh, int fmt,
              torch::Tensor moves) {
@@ -145,6 +151,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pmax", &pmax);
   m.def("core_cs", &core_cs);
   m.def("wpos", &wpos);
+  m.def("src", &src);
   m.def("kv_move", &kv_move);
   m.attr("DEC_LONG_BF16_W2") = E::kAttnDecLongBf16W2;
   m.attr("RING") = E::kAttnRing;

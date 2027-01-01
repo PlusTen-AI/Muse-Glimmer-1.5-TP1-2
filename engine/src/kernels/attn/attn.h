@@ -184,7 +184,18 @@ struct AttnRows {
   // itself, in logical order — a chain verified alone reads the same bytes in the same tiles) and the cache below it;
   // no P2900 early tile loads (the cache rows below a chain's first position may be this step's)
   const int* wpos = nullptr;
+  // P2994 attn_dec_own (decode-kind G layers; null: every sequence its own key source): [B] sequence b's key source —
+  // the row whose position its keys in kvw start at (gqa core.cuh chain_src). model.cc cuts a sequence / chain where the
+  // decode chunking's dec_tpc steps (attn_dec_tpc below) so each row's chunks follow its OWN position, as a 1-row decode
+  // step's — the later part keeps the first part's row as its source (its keys: the chain's rows in kvw, the cache
+  // below)
+  const int* src = nullptr;
 };
+// the G layers' decode-kind chunk width at position p in 64-key units — gqa core.cuh dec_tpc for a non-local layer
+// (kTile 64, kMaxCh kAttnMaxCh): a row's chunks, and so its fold order and bits, follow it
+constexpr int attn_dec_tpc(int p) {
+  return (p / kAttnTile + 1 + kAttnMaxCh - 1) / kAttnMaxCh > 4 ? (p / kAttnTile + 1 + kAttnMaxCh - 1) / kAttnMaxCh : 4;
+}
 
 // the long-context decode form of the G layers (P2928 / P2929 / P2930) for a step whose largest position is pmax (−1:
 // not given → the long form), kvh KV heads, the G layers' format fmt: every length but bf16 at kvh 1 (from

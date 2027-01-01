@@ -280,13 +280,16 @@ void Engine::alloc_buffers() {
   // the step's inputs: the decode-size arrays first (a graph step copies one prefix: ids, pos, slots, starts, logit
   // rows, context rows, P813's cache positions and chain starts), then the prefill-size ones
   const size_t S = c_.slots, D = std::min<size_t>(kGraphRows, R), CR = sizeof(dsk::CtxRow);
-  si_.init({D * 4, D * 4, D * 4, (S + 1) * 4, LR * 4, D * CR, D * 4, (D + 1) * 4, R * 4, R * 4, R * 4,
-            kMaxLanes * 2 * 4, R * CR});
+  // (+ P2994's G parts and their key sources, decode-size too)
+  si_.init({D * 4, D * 4, D * 4, (S + 1) * 4, LR * 4, D * CR, D * 4, (D + 1) * 4, (D + 1) * 4, (D + 1) * 4, R * 4,
+            R * 4, R * 4, kMaxLanes * 2 * 4, R * CR});
   d_ss_ = reinterpret_cast<int*>(si_.at(3));
   d_lr_ = reinterpret_cast<int*>(si_.at(4));
   d_wpos_ = reinterpret_cast<int*>(si_.at(6));
   d_ass_ = reinterpret_cast<int*>(si_.at(7));
-  d_lss_ = reinterpret_cast<int*>(si_.at(11));
+  d_gss_ = reinterpret_cast<int*>(si_.at(8));
+  d_gsrc_ = reinterpret_cast<int*>(si_.at(9));
+  d_lss_ = reinterpret_cast<int*>(si_.at(13));
   // P813 tree_commit's inputs: the kept rows' tap rows [D], the cache moves [D][3]
   tin_.init({D * 4, D * 12});
   qlog::info("model", "rank %d · step buffers %.2f GiB (%zu rows, %zu logit rows)", c_.rank,
@@ -511,6 +514,30 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     ba_ = int(ass.size()), bpad_ = M;
     ass.resize(size_t(bpad_) + 1, M);
   }
+  // P2994 attn_dec_own: the G layers' decode-kind chunks follow each row's own position — every sequence (a tree step:
+  // every chain) cut where attn_dec_tpc of its rows' positions steps, each part's key source its chain's first row
+  // (AttnRows::src); taken by a tree step (its G view always the parts) or a plain step with a cut (the G layers then
+  // as a tree step's chains: wpos = the positions — prep's kvw copy, no P2900 early loads)
+  own_ = false;
+  std::vector<int> gss, gsrc;
+  if (!prefill && patch::on(patch::attn_dec_own)) {
+    const std::vector<int>& cs = tree_ ? ass : ss;
+    const int nc = tree_ ? ba_ : B;
+    bool cut = false;
+    for (int c = 0; c < nc; c++) {
+      const int a = cs[size_t(c)], e = cs[size_t(c) + 1];
+      gss.push_back(a), gsrc.push_back(a);
+      for (int r = a + 1; r < e; r++)
+        if (attn_dec_tpc(pos[size_t(r)]) != attn_dec_tpc(pos[size_t(r) - 1])) gss.push_back(r), gsrc.push_back(a), cut = true;
+    }
+    own_ = tree_ || cut;
+    if (own_) {
+      gss.resize(size_t(M) + 1, M), gsrc.resize(size_t(M) + 1, 0);  // (padded to M: empty parts)
+      if (!tree_) wpos = pos;
+    } else {
+      gss.clear(), gsrc.clear();
+    }
+  }
   for (int r : vrows_)  // vision: given rows in prompt steps, rows of this step
     if (!prefill || r < 0 || r >= M) qlog::fail("step", "given embedding row %d (M %d, prefill %d)", r, M, prefill);
   std::vector<int> lr;
@@ -566,10 +593,10 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   }
   // inputs: the decode-size row arrays for M ≤ kGraphRows, else the prefill-size ones
   const bool small = M <= D;
-  d_ids_ = reinterpret_cast<int*>(si_.at(small ? 0 : 8));
-  d_pos_ = reinterpret_cast<int*>(si_.at(small ? 1 : 9));
-  d_rslot_ = reinterpret_cast<int*>(si_.at(small ? 2 : 10));
-  d_meta_ = reinterpret_cast<dsk::CtxRow*>(si_.at(small ? 5 : 12));
+  d_ids_ = reinterpret_cast<int*>(si_.at(small ? 0 : 10));
+  d_pos_ = reinterpret_cast<int*>(si_.at(small ? 1 : 11));
+  d_rslot_ = reinterpret_cast<int*>(si_.at(small ? 2 : 12));
+  d_meta_ = reinterpret_cast<dsk::CtxRow*>(si_.at(small ? 5 : 14));
   // the scheduling: decode path (graph parts, prefetch), prefill lanes (world 2), else the eager table
   enum { kEager, kDec, kLanes } mode = kEager;
   PMode pm;
@@ -608,9 +635,11 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
                                {d_meta_, meta.data(), meta.size() * sizeof(dsk::CtxRow)},
                                {d_wpos_, wpos.data(), wpos.size() * 4},
                                {d_ass_, ass.data(), ass.size() * 4},
+                               {d_gss_, gss.data(), gss.size() * 4},
+                               {d_gsrc_, gsrc.data(), gsrc.size() * 4},
                                {d_lss_, lss.data(), lss.size() * 4}};
   const bool graph = mode == kDec && patch::on(patch::step_graph);
-  if (graph) si_.send_pinned(up, 8, size_t(si_.at(8) - si_.base()), s_);
+  if (graph) si_.send_pinned(up, 10, size_t(si_.at(10) - si_.base()), s_);
   else si_.send(up, int(sizeof up / sizeof up[0]), s_);
   if (nv_) {  // vision: the given rows, and per step row its row of E (itself) or −1
     std::vector<int> vm(M, -1);
@@ -625,9 +654,10 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     // (+ attention's long-context bit: the G layers' decode form follows the step's largest position — glim-u2; and
     // P2931's halves from kAttnSplitPos — glspeed4)
     // (+ the FITQ kernel switches a process may flip — P1420 / P1421 / P1422: a variant's own graphs)
-    // (+ P2993 attn_dec_tree on a tree step: a variant's own graphs)
+    // (+ P2993 attn_dec_tree on a tree step: a variant's own graphs; P2994: the G layers' parts view)
     const long fq = long(patch::on(patch::fitq_dkw)) | long(patch::on(patch::fitq_wseq)) << 1 |
-                    long(patch::on(patch::fitq_gluw)) << 2 | long(tree_ && patch::on(patch::attn_dec_tree)) << 3;
+                    long(patch::on(patch::fitq_gluw)) << 2 | long(tree_ && patch::on(patch::attn_dec_tree)) << 3 |
+                    long(own_) << 4;
     prog_.run(P, &graphs_, {long(prefill), M, B, R_, long(attn_dec_long(pmax_, kvh_, c_.kv_fmt)),
                             long(attn_dec_split(pmax_, kvh_)), long(vpart_), long(tree_), fq},
               patch::on(patch::graph_cache) ? size_t(c_.graph_cap) : size_t(32));

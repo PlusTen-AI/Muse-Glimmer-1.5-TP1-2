@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.17 — 2027-01-01
+- fix: a reply no longer changes with the other requests being served — P2994 attn_dec_own: a verify row's attention chunks come from its own position, not its round's last one (a round whose drafts crossed a multiple of 1,536 from 6,144 rounded that row differently, and the drafts a round gets depend on the batch); draft rounds now give plain greedy decoding's tokens
+- common: server: a re-sent request with logprobs or logit_bias reuses the prompt's saved end state, so it gets the same reply as the first send (it recomputed the last prompt token in another step form)
+- image `mg15-plus:e94aa3fa` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.16 — 2026-12-31
 - common: link: the worker's awake child process removed — no second CPU core kept spinning while serving (only engines with server.link_spin_ms on had it)
 - image `mg15-plus:e94aa3fa` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
