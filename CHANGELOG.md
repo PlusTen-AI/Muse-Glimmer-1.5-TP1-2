@@ -2,6 +2,13 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.18 — 2027-01-01
+- speed: decode: a lone greedy reply whose rounds run long drafts 31 tokens a round (DFlash-2 over a 32-row block, P3390) and its trees take up to 32 rows (P4061) — structured JSON c1 +21 % TP1 / +12 % TP2, the same tokens
+- speed: decode: tree rounds past 32K positions too for a lone sequence (P4060) — at 64K c1 code +14 % / prose +15 % TP1, +7 % / +12 % TP2
+- speed: first token: a burst of requests is read together (prefill_gather_idle_ms 3, prefill_gather_ms 30) — 8 at once: first token −15 … −34 % on average
+- common: server: `response_format` together with `tools` is no longer refused (400): with `tool_choice` required or a named tool the call is forced and the schema set aside; with `auto` on engines that guide calls the reply is either a call or the schema's JSON
+- image `mg15-plus:e94aa3fa` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.17 — 2027-01-01
 - fix: a reply no longer changes with the other requests being served — P2994 attn_dec_own: a verify row's attention chunks come from its own position, not its round's last one (a round whose drafts crossed a multiple of 1,536 from 6,144 rounded that row differently, and the drafts a round gets depend on the batch); draft rounds now give plain greedy decoding's tokens
 - common: server: a re-sent request with logprobs or logit_bias reuses the prompt's saved end state, so it gets the same reply as the first send (it recomputed the last prompt token in another step form)

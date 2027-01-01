@@ -1,0 +1,11 @@
+{
+ "note": "sparkmodelbench's decode lanes (decode5.py forms: code / prose / structured), effort low, --replies (one fresh reply a request, --ctx 0) at T 0",
+ "requests": [
+  "Implement a compact, production-quality Go package for one concurrency-safe TTL cache with Get, Set and lazy expiry. Include an injectable clock, constructor validation, and table-driven tests using a fake clock. Include a boundary test at 37 seconds. Return only one implementation code block and one test code block, each with its filename, and no prose. Keep the complete answer below 1,100 words.",
+  "Implement a compact, production-quality Go package for one concurrency-safe sliding window rate limiter with AllowN and Reset. Include an injectable clock, constructor validation, and table-driven tests using a fake clock. Include a boundary test at 64 seconds. Return only one implementation code block and one test code block, each with its filename, and no prose. Keep the complete answer below 1,100 words."
+ ],
+ "effort": "low",
+ "sampling": {
+  "temperature": 0
+ }
+}

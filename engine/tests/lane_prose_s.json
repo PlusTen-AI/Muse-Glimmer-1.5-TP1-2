@@ -1,0 +1,8 @@
+{
+ "note": "sparkmodelbench's decode lanes (decode5.py forms: code / prose / structured), effort low, --replies (one fresh reply a request, --ctx 0) at the serving sampling",
+ "requests": [
+  "Write a thoughtful internal engineering memo of roughly 700 words. A team of 9 engineers with a monthly budget of USD 42,000 must decide whether to use managed databases or operate them internally. Weave cost, latency, reliability, opportunity cost, and reversibility into natural prose. Make a clear recommendation, acknowledge uncertainty, and avoid lists.",
+  "Write a thoughtful internal engineering memo of roughly 700 words. A team of 14 engineers with a monthly budget of USD 67,000 must decide whether to cache API results at the edge or scale the origin. Weave cost, latency, reliability, opportunity cost, and reversibility into natural prose. Make a clear recommendation, acknowledge uncertainty, and avoid lists."
+ ],
+ "effort": "low"
+}

@@ -23,7 +23,8 @@
 #                   fp8, 3,328 B on each node world 2 (heads split); nvfp4 3,744 / 1,872 B; bf16 13,312 / 6,656 B
 #                   (server/model.py TOKEN_BYTES)
 #   server.checkpoints  each a copy of a slot's window rings at its position (the global layers' rows stay)
-#   decode.draft    DFlash-2 (the checkpoint's assistant, W4A16 NVFP4): a block of 15 drafts a round; how many a round
+#   decode.draft    DFlash-2 (the checkpoint's assistant, W4A16 NVFP4): a block of 15 drafts a round (31 for a lone greedy
+#                   reply whose rounds run long: P3390); how many a round
 #                   verifies: the drafter rule (12-13)
 #
 # serve.toml's server.checkpoint_inside stays off (its common default) until the engine meets docs/iface.md §1.2
@@ -69,12 +70,16 @@ memory_idle_reclaim_s = 60
 # prompts read together share prefill calls (serve.toml server.prefill_pack): a prompt row has the same bits whatever
 # rows and sequences share its step and wherever its pieces are cut (the binding's kind table is by kind only; checked
 # packed / cut vs alone 12-19, engine/tests/pack_check.py at world 1 on D and world 2 on A–B — the prefill lanes of a
-# lone sequence included: last-row logits, first token, greedy drafts, a decode step's logits, bitwise). No gather
-# wait (server.prefill_gather_idle_ms 0, 12-30 — was 40, the 12-14 idle floor; Mistral 5 Flash's 12-29 rule): a lone
-# request on an idle server is read at once; prompts that came while another's read runs share the next call. Same
-# output (only the calls change)
+# lone sequence included: last-row logits, first token, greedy drafts, a decode step's logits, bitwise). A burst's
+# prompts in one read (Mistral 5 Flash's / DSV4.1's form, 01-01): the HTTP front makes one prompt after another, so with
+# no wait a burst's first is read alone and the rest wait behind its step and its first round (ops D 01-01 TP1
+# timing.log, 8 requests of ~267 tokens in the same ms: 1 × 232 ms, 7 × 1,790 ms first token; c4 1 × 340, 3 × 1,140) —
+# prefill_gather_idle_ms 3 holds an idle server's first read that long for them (a lone request waits it too; 12-30
+# idle 40 cost a lone prompt 39 ms, 0 → 3 here), prefill_gather_ms 30 then holds it while a request the front is
+# making could still join (a lone request does not wait for that). Same output (only the calls change)
 prefill_pack = true
-prefill_gather_idle_ms = 0
+prefill_gather_idle_ms = 3
+prefill_gather_ms = 30
 # the FITQ form's activations (serve.toml server.fitq_act; server/model.py FITQ_ACT): prompt chunks A8 (int8 per row and
 # 128-block of the rotated activation, FORMAT.md §4 — the pack's own activation route), decode / verify / draft and the
 # head A16 — the form decided 12-27 for the FITQ pack: the reply's tokens computed as A16, the prompt's numbers (its KV,

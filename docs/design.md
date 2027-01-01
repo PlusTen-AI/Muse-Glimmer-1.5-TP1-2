@@ -196,7 +196,8 @@ output passes a weightless RMSNorm first (media rows are taken as they come from
 - **Drafter**: the checkpoint's DFlash-2 assistant — 5 layers over a block of 16 (the last accepted token and 15 mask
   rows, attention non-causal within a 2,048 window), its context rows from the target's residual after layers 1 / 13 /
   25 / 37 / 49, the target's embedding and head; a candidate selector (rank 256, the top 16 of the head) walks the
-  block to 15 drafts. Its linears run at a call's whole M (P3340); its drafting is one CUDA graph a shape (P751).
+  block to 15 drafts (P3390: a 32-row block — 31 drafts — for a call of one greedy sequence averaging ≥ 12 tokens a round).
+  Its linears run at a call's whole M (P3340); its drafting is one CUDA graph a shape (P751).
 - **Draws**: greedy sequences take the walk's argmax; sampled ones draw from the selector's softmax and keep its q
   rows, and the target accepts by the standard rule with block verification — the official stacks' acceptance for this
   drafter.

@@ -111,6 +111,10 @@ ap.add_argument("--split", action="store_true", help="glspeed4 (P2931): only the
 ap.add_argument("--own", action="store_true", help="mg15-binv (P2994): only the G layers' straddling verify rows, cut "
                 "at the dec_tpc step, vs each row decoded alone; src = own first rows == src absent")
 ap.add_argument("--own-tree", action="store_true", help="with --own: the tree case only")
+ap.add_argument("--own-at", default="6140,9210,23035", help="with --own: the straddling chains' first positions")
+ap.add_argument("--own-n", type=int, default=16, help="with --own: the straddling chains' rows (P3390: 32)")
+ap.add_argument("--own-tree-at", default="9212", help="with --own: the tree case's first positions (4 below a dec_tpc "
+                "step: 6,144 + 1,536k)")
 ap.add_argument("--tree", action="store_true", help="g54-tree-glim (P813): only the tree verify rows (AttnRows::wpos) "
                 "vs each chain verified alone, bitwise; attn_kv_move")
 a = ap.parse_args()
@@ -1436,8 +1440,8 @@ def test_own(kvh, fmt):
     def alone(fc, buf_row, p):  # the 1-row decode step at p (its ancestors in the cache)
         return step(fc, [p], [0], t32([0, 1]), None, None, 0, buf_row)
 
-    for p0 in () if a.own_tree else (6140, 9210, 23035):
-        n = 16
+    for p0 in () if a.own_tree else [int(x) for x in a.own_at.split(",") if x]:
+        n = a.own_n
         fc = Full(1, p0 + n + 64, kvh, lfm)
         fc.write(0, gen_kv(0, p0 + n, kvh, lfm)[2][:p0])
         gen = torch.Generator(device=dev).manual_seed(5 + p0 + kvh)
@@ -1459,8 +1463,16 @@ def test_own(kvh, fmt):
     # tree 1 of test_tree at 9212 (the spine and the side chain 10–11, depths 3–4, cross 9216: that chain's part after
     # the cut keeps its first row as the key source): each row == its path's row decoded alone (the path in the cache
     # at p0 + depth)
+    for p0 in [int(x) for x in a.own_tree_at.split(",") if x]:
+        own_tree_at(p0, kvh, lfm, W, step, alone)
+    if a.own_tree:
+        return
+    own_src4(kvh, lfm, W, step)
+
+
+def own_tree_at(p0, kvh, lfm, W, step, alone):
     par = [-1, 0, 1, 2, 3, 4, 5, 6, 7, 7, 2, 10, 0, 12]
-    p0, n0 = 9212, len(par)
+    n0 = len(par)
     dep = []
     for r, pr in enumerate(par):
         dep.append(0 if pr < 0 else dep[pr] + 1)
@@ -1476,7 +1488,7 @@ def test_own(kvh, fmt):
     ys = {(tr, nw): step(fc, pos, [0] * n0, seq_o, wp, src_o, n0, buf, nw, tr) for tr in (False, True) for nw in (4, 8)}
     y_id = step(fc, pos, [0] * n0, seq_t, wp, t32(starts + [0] * (n0 + 1 - len(starts))), n0, buf)
     y_no = step(fc, pos, [0] * n0, seq_t, wp, None, n0, buf)
-    check(f"own {FN[lfm]} kvh{kvh} G tree src", same_bits(y_id, y_no), "tree 1 @9212 uncut: src = each chain's own "
+    check(f"own {FN[lfm]} kvh{kvh} G tree src @{p0}", same_bits(y_id, y_no), f"tree 1 @{p0} uncut: src = each chain's own "
           "first row == src absent, bitwise")
     bad = []
     for r in range(n0):
@@ -1495,8 +1507,8 @@ def test_own(kvh, fmt):
           f"warps)" + (f" — rows {bad} differ" if bad else ""))
     del fc
 
-    if a.own_tree:
-        return
+
+def own_src4(kvh, lfm, W, step):
     # src = each sequence's own first row == src absent: decode 4 × 16 at 9000 (no straddle: no cut either way)
     fc = Full(4, 9100, kvh, lfm)
     for sl in range(4):

@@ -47,6 +47,7 @@ namespace PLUS_NS {
 
 constexpr int kDflHidden = 6656, kDflVocab = 202048, kDflTargetLayers = 52;
 constexpr int kDflLayers = 5, kDflTaps = 5, kDflBlock = 16, kDflDrafts = kDflBlock - 1, kDflMask = 201818;
+constexpr int kDflBlockMax = 32;  // P3390 dfl_block32: the block a draft forward runs (the checkpoint's kDflBlock or this)
 constexpr int kDflTapLayer[kDflTaps] = {1, 13, 25, 37, 49};  // target layers whose output residual is a tap
 // context rows a ctx call at most: a prompt chunk's last ring_rows() (2176: the only rows a later block reads — the
 // ring keeps the newest) + one verify step's (≤ 64 a call when the model feeds per step)
@@ -65,7 +66,8 @@ struct Dflash2 {
     std::string file;
     int rank = 0, world = 1;
     PComm* comm = nullptr;  // world > 1
-    int slots = 1;          // sequences a draft call at most (16 · slots rows a call)
+    int slots = 1;          // sequences a draft call at most (block · slots rows a call)
+    int block = kDflBlock;  // rows a sequence a draft forward: the checkpoint's 16, or kDflBlockMax (P3390)
     int ctx_rows = kDflCtxRows;
     // not read (12-21): the ring's K / V are bf16 whatever [model] kv_dtype says (muse-inference's drafter cache)
     bool kv_fp8 = false;

@@ -326,6 +326,10 @@ void Engine::draft_load() {
   Dflash2::Init in;
   in.file = file, in.rank = c_.rank, in.world = c_.world, in.comm = pc_.get(), in.slots = c_.slots;
   in.ctx_rows = kDflCtxRows;  // (its rings' K / V bf16 whatever kv_dtype: muse's DFlash-2 KV, model/dflash.h)
+  // P3390 dfl_block32: a 32-row block — only when init's logit rows hold every slot's 32 verify rows (the server's
+  // DRAFTS 31: server/model.py), else the checkpoint's 16; not beside P3370's factor (its rows by the 16-row block)
+  in.block = patch::on(patch::dfl_block32) && c_.logit_rows >= c_.slots * kDflBlockMax ? kDflBlockMax : kDflBlock;
+  if (in.block != kDflBlock && patch::on(patch::dfl_lrhead)) qlog::fail("dflash", "P3390 dfl_block32 with P3370 dfl_lrhead");
   dsk::Hooks hk;
   hk.embed = [this](const int* tok, int B, bf16* out, cudaStream_t s) {
     if (W_.fitq) {  // the FITQ form: the int8row rows raw (no embed_norm), the same all-reduce
@@ -367,17 +371,44 @@ dsk::Switches Engine::sw() const {
   return w;
 }
 
+// P3390 dfl_block32: a draft call takes the 32-row block when a greedy sequence's recent rounds emit ≥ kLongBlockAt
+// tokens (Tortoise's rule: an average of accepted tokens ≥ 12 → the 24-token chain) — each slot's rounds from its
+// positions between calls (a round's tokens = this call's anchor − the last one's; a jump: a new request, back to 0),
+// averaged e ← (e + tokens) / 2. Drawn sequences verify ≤ 15 drafts (model/dfl_len.h), so they never ask for it. Host
+// only, from the calls' positions (every rank the same). Only the drafts change: a greedy reply's tokens are the same.
+bool Engine::long_block(const std::vector<SpecSeq*>& q) {
+  if (dblock() <= kDflBlock) return false;
+  // (a call of one sequence only: at B 4 the 32-row block's drafts and verify rows cost more than its tokens —
+  // TP2 greedy code 545.2 → 490.9 tok/s, draft 10.2 → 14.5 ms, verify rows 43.5 → 55.9; session28 glim g2-tp2.log)
+  if (dlast_.size() != size_t(c_.slots)) dlast_.assign(size_t(c_.slots), -1), dema_.assign(size_t(c_.slots), 0.f);
+  bool on = false;
+  for (const SpecSeq* s : q) {
+    if (s->slot < 0 || s->slot >= c_.slots) continue;
+    int& lp = dlast_[size_t(s->slot)];
+    float& e = dema_[size_t(s->slot)];
+    const int d = s->pos - lp;
+    e = lp >= 0 && d > 0 && d <= kDflBlockMax + 1 ? 0.5f * (e + float(d)) : 0.f;
+    lp = s->pos;
+    on |= !(s->temp > 0.f) && e >= kLongBlockAt;
+  }
+  return on && q.size() == 1;
+}
+
 void Engine::set_cost(const DflCost& c) {
   cost_ = c;
   // P813's table: draft_init's, with no rows past what a chain round of B sequences can verify (16 · B: the measured
   // widths — past them the table is its last segment extended, and the verify's cost steps there, e.g. TP1 FITQ B 4
   // 16 → 20 rows +22.7 ms, are not in it)
-  tcost_ = TreeCost{};
+  tcost_ = tcost32_ = TreeCost{};
   if (!c.on()) return;
   tcost_.rmax = c.rmax, tcost_.ms = c.ms;
+  tcost32_ = tcost_;
   const int W = c.rmax + 1, nb = int(c.ms.size()) / W;
-  for (int B = 1; B <= nb; B++)
+  for (int B = 1; B <= nb; B++) {
     for (int R = B * kDflBlock + 1; R < W; R++) tcost_.ms[size_t(B - 1) * W + R] = INFINITY;
+    // P4061: B 1 to 32 rows (server/model.py's B 1 widths measured to 32, 01-01), the others as tcost_
+    for (int R = (B == 1 ? 32 : B * kDflBlock) + 1; R < W; R++) tcost32_.ms[size_t(B - 1) * W + R] = INFINITY;
+  }
 }
 
 // P813's side rows of a sequence: the layout's chains (rows each the child of the row before) must each start below a
@@ -431,6 +462,7 @@ std::vector<int> Engine::spec_lengths(const std::vector<SpecSeq*>& q) const {
     return n;
   std::vector<TreeRowSeq> t(q.size());
   std::vector<char> on(q.size(), 0);
+  const bool long_tree = patch::on(patch::tree_long) && q.size() == 1;  // (P4060: a lone sequence's round — as measured)
   for (size_t b = 0; b < q.size(); b++) {
     SpecSeq& s = *q[b];
     TreeRowSeq& r = t[b];
@@ -441,11 +473,17 @@ std::vector<int> Engine::spec_lengths(const std::vector<SpecSeq*>& q) const {
     // without penalties or P808 masks (core/spec: those verify their chain)
     const Spec::QDraw& w = spec->qd.at(size_t(s.slot));
     on[b] = s.qp.size() == s.drafts.size() && s.drafts.size() <= size_t(kDflLenMax) && s.src_ok &&
-            !(w.prob && !(w.t == s.temp)) && s.pos + kMaxSeqRows < kTreeMaxPos && !s.penal() && !spec->gm_on(s.slot);
-    r.drafts = on[b] ? int(s.drafts.size()) : n[b];  // (not a tree: its chain only — no walk rows past it)
+            !(w.prob && !(w.t == s.temp)) && (long_tree || s.pos + kMaxSeqRows < kTreeMaxPos) && !s.penal() &&
+            !spec->gm_on(s.slot);
+    // (not a tree: its chain only — no walk rows past it; a drawn sequence's walk within its first kDflProbMax drafts:
+    // P3390's 16th … 31st drawn drafts are not verified — the 16-row block's rows)
+    r.drafts = on[b] ? int(std::min(s.drafts.size(), size_t(r.prob ? kDflProbMax : kDflLenMax))) : n[b];
     r.side = on[b] && !s.side.tok.empty() ? &s.side : nullptr;
   }
-  const std::vector<TreeRowPick> pk = tree_rows(t, tcost_);
+  // P4061: a lone greedy sequence's round to 32 rows (its chain too under P3390's 32-row block); a drawn one, and every
+  // round of more sequences, to 16 · B as before
+  const bool r32 = patch::on(patch::tree_rows32) && q.size() == 1 && !(q[0]->temp > 0.f);
+  const std::vector<TreeRowPick> pk = tree_rows(t, r32 ? tcost32_ : tcost_);
   for (size_t b = 0; b < q.size(); b++) {
     if (!on[b]) continue;
     q[b]->spine_walk = pk[b].walk, q[b]->side_use = pk[b].side;
@@ -767,7 +805,11 @@ SpecTarget Engine::target() {
     commit(sl, keep);
   };
   if (dfl_) {
-    t.draft = [this](const std::vector<SpecSeq*>& q) { dfl_->d.draft(q, spec, c_.ctx, s_, sw()); };
+    t.draft = [this](const std::vector<SpecSeq*>& q) {
+      dsk::Switches w = sw();
+      w.block16 = !long_block(q);  // (P3390: a load block of 32 — else not read)
+      dfl_->d.draft(q, spec, c_.ctx, s_, w);
+    };
     t.lengths = [this](const std::vector<SpecSeq*>& q) { return spec_lengths(q); };
     // P813 (whatever the patch now: the drafter fills SpecSeq::side only while it is on — sw() — so a round without
     // side rows calls verify / commit as before)
@@ -926,7 +968,7 @@ void Engine::warm() {
     if (b > Bs.back() && b <= c_.slots) Bs.push_back(b);
   for (int B : Bs) {
     std::vector<int> Ns{1};
-    if (dfl_) Ns.push_back(kDflBlock);
+    if (dfl_) Ns.push_back(dblock());
     if (dfl_ && B == 1) Ns.insert(Ns.end(), {kMaxSeqRows / 2, kMaxSeqRows});  // (copy rounds: one request alone)
     for (int rows : Ns) {
       const bool ver = rows > 1;

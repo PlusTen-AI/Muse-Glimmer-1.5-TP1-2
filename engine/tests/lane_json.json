@@ -1,0 +1,11 @@
+{
+ "note": "sparkmodelbench's decode lanes (decode5.py forms: code / prose / structured), effort low, --replies (one fresh reply a request, --ctx 0) at T 0",
+ "requests": [
+  "Return a JSON array containing 50 objects. Each object must have exactly the integer fields size and area, where size runs from 4 through 53 and area is size multiplied by itself. Output only valid JSON with no Markdown fence or commentary.",
+  "Return a JSON array containing 50 objects. Each object must have exactly the integer fields width and cells, where width runs from 37 through 86 and cells is width multiplied by itself. Output only valid JSON with no Markdown fence or commentary."
+ ],
+ "effort": "low",
+ "sampling": {
+  "temperature": 0
+ }
+}

@@ -69,6 +69,10 @@ constexpr int kGraphRows = 256;    // decode-path steps (P201 graphs, P530 concu
 // of a round's ms [estimate: bytes at 273 GB/s against the 8K rounds, TP1 ~95, TP2 ~50 ms] — the table no longer
 // prices a side row, so the rounds stay chains there
 constexpr long kTreeMaxPos = 32768;
+constexpr float kLongBlockAt = 12.f;  // P3390: a greedy slot's average tokens a round that asks for the 32-row block
+// P4060 tree_long (default on): no such bound — P2993's tree groups read the keys below the tree's first position once for every
+// chain of a row tile (the reason above gone: a side chain no longer reads the G rows again), so a tree round's cost past
+// 32K is its chain's plus its rows' own tiles; tree rounds at every position (P2994's own-position cut at each chain)
 // P813: a side node's value factor in the rows rule (core/tree.h TreeRowSeq::side_scale): the measured acceptance of
 // DFlash-2 side rows over their conf (0.35–0.39 on Glimmer's prose / code lattices, g54-tree 12-28 replay)
 constexpr float kTreeSideScale = 0.37f;
@@ -138,6 +142,7 @@ class Engine {
   SpecTarget target();
   bool drafter() const { return dfl_ != nullptr; }
   int drafts() const { return dfl_ ? dfl_->d.drafts() : 0; }
+  int dblock() const { return dfl_ ? dfl_->d.drafts() + 1 : kDflBlock; }  // a draft forward's block (P3390: 16 or 32)
   Dflash2* dflash() { return dfl_.get(); }
   void set_cost(const DflCost& c);  // draft_init's round-cost table (empty: per-sequence rule)
   dsk::Switches sw() const;         // P751 / P3108 / P3110 / P3109 / P684 / P809 / P813
@@ -282,6 +287,10 @@ class Engine {
   std::unique_ptr<Dflash2> dfl_;
   DflCost cost_;
   TreeCost tcost_;  // P813: cost_'s table for core/tree.h tree_rows — R past a B's measured 16·B rows: +inf
+  std::vector<int> dlast_;    // P3390: each slot's last draft anchor
+  std::vector<float> dema_;   // P3390: each slot's average tokens a round
+  bool long_block(const std::vector<SpecSeq*>& q);  // P3390: this call's block 32 (model.cc)
+  TreeCost tcost32_;  // P4061 tree_rows32: the same with a lone sequence's rows to 32 (B 1's widths measured to 32)
   // P813 tree verify steps (step(…, tree)): the attention's view — the step's sequences as chains (d_ass_ [Ba_ + 1]
   // row starts, padded with empty chains to bpad_ — a function of M: the graph keys on M, not the chains), each row's
   // cache position d_wpos_ [M]; tree_commit's inputs (tin_: the kept rows' tap rows, the cache moves) and every layer's

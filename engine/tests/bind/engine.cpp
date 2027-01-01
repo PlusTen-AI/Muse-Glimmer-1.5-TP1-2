@@ -83,8 +83,10 @@ py::dict init(const py::dict& cfg) {
   if (k.world != 1 && k.world != 2)
     qlog::fail("init", "world %d: Muse Glimmer 1.5's engine runs on 2 ranks or 1 GPU (server/model.py WORLDS)", k.world);
   if (k.draft && k.draft_kind != "dflash2") qlog::fail("init", "drafter %s (this engine: dflash2)", k.draft_kind.c_str());
-  if (k.draft && k.draft_n != kDflDrafts)
-    qlog::fail("init", "%d drafts a round (the DFlash-2 block makes %d: server/model.py DRAFTS)", k.draft_n, kDflDrafts);
+  // (P3390 dfl_block32: the 32-row block's 31 — server/model.py DRAFTS follows the patch)
+  const int nd_want = patch::on(patch::dfl_block32) ? kDflBlockMax - 1 : kDflDrafts;
+  if (k.draft && k.draft_n != nd_want)
+    qlog::fail("init", "%d drafts a round (the DFlash-2 block makes %d: server/model.py DRAFTS)", k.draft_n, nd_want);
   if (!off_word(k.get("prefill_8bit", "off")))
     qlog::fail("init", "prefill_8bit \"%s\": no 8-bit prompt chunks in this engine (server/model.py PREFILL_8BIT)",
                k.get("prefill_8bit").c_str());

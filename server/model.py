@@ -20,6 +20,27 @@ WORLDS = (1, 2)
 # knob: the head has block_size 16 and slot 0 re-presents the last accepted token"). How many a round verifies is the
 # drafter rule's (12-13: by the sequences and the drafter's confidence, the round-cost table — s2d / S5)
 DRAFTS = 15
+
+
+def _patch_on(name):
+    """a patch's state as the engine takes it: patches.def's default, then XX_PATCHES (the launcher sets it from
+    [patches]; the last word for a name wins)"""
+    import os
+    import names     # (server/names.py, stdlib only)
+    import settings  # (server/settings.py, stdlib only)
+    on = bool(settings.patch_names().get(name, False))
+    for w in os.environ.get(names.env("PATCHES"), "").split(","):
+        w = w.strip()
+        if w.lstrip("+-") == name:
+            on = not w.startswith("-")
+    return on
+
+
+# P3390 dfl_block32: the drafter's forward over a 32-row block — 31 drafts a round (greedy sequences verify up to 31,
+# sampled ones up to 15: the engine's model/dfl_len.h); the engine checks DRAFTS against the patch at init
+BLOCK32 = _patch_on("dfl_block32")
+if BLOCK32:
+    DRAFTS = 31
 # the drafter (init's cfg.draft.kind, draft_init's kind): the checkpoint's DFlash-2 assistant (EXTRA_FILES below);
 # without its files the server decodes plainly (patch dflash2 off)
 DRAFTER = "dflash2"
@@ -96,15 +117,19 @@ ROUND_REST_MS_W = {1: ((1, 11.70), (4, 15.46), (8, 21.70))}
 # 2026-12-28-mg15-rel/measure-w1.log.
 # 12-30 (mg15-int: 1.2.6 + P2993 / P812 / P1427 / tt): every B row of both worlds measured again — step_prof --seqs
 # 1,4,8,16 (TP2) / 1,4,8 (TP1), 8K, prose + code after think (results/runs/2026-12-29-mg15-spd/final/2-w2.log, 2-w1.log;
-# rows and rest by final/gen_table.py)
+# rows and rest by final/gen_table.py). B 1 past 16 rows (P3390 / P4061: a lone sequence's 17 … 32; 01-01 mg15-spd28,
+# step_prof --rows 16 … 32 at 8K, its 16 rows 76.10 against the table's 76.13 — session28 glim/logs/g2-tp1.log; world 2
+# the same run's 16 rows 41.32 against 41.74: its points + 0.42 — glim/logs/g2-tp2.log)
 ROUND_VERIFY_MS_FITQ_W = {
     1: {
-        1: ((1, 72.66), (2, 72.89), (3, 73.09), (4, 73.30), (5, 73.50), (6, 73.47), (7, 73.61), (8, 73.87), (9, 74.60), (10, 74.90), (11, 75.12), (12, 75.32), (13, 75.50), (14, 75.72), (15, 75.93), (16, 76.13)),
+        1: ((1, 72.66), (2, 72.89), (3, 73.09), (4, 73.30), (5, 73.50), (6, 73.47), (7, 73.61), (8, 73.87), (9, 74.60), (10, 74.90), (11, 75.12), (12, 75.32), (13, 75.50), (14, 75.72), (15, 75.93), (16, 76.13),
+            (18, 78.32), (20, 78.81), (22, 79.44), (24, 79.94), (26, 80.90), (28, 81.18), (30, 81.48), (32, 81.93)),
         4: ((4, 75.70), (8, 76.48), (12, 77.64), (16, 78.42), (20, 80.75), (24, 81.68), (28, 82.81), (32, 83.86), (36, 88.69), (40, 89.58), (44, 98.11), (48, 99.31), (52, 110.87), (56, 112.89), (60, 115.04), (64, 116.81)),
         8: ((8, 79.81), (16, 81.77), (24, 84.93), (32, 87.41), (40, 92.20), (48, 102.17), (56, 114.88), (64, 118.63), (72, 159.29), (80, 162.46), (88, 168.73), (96, 171.94), (104, 209.44), (112, 212.52), (120, 216.21), (128, 219.43)),
     },
     2: {
-        1: ((1, 38.26), (2, 38.33), (3, 38.50), (4, 38.58), (5, 38.86), (6, 38.81), (7, 38.75), (8, 39.04), (9, 39.49), (10, 39.79), (11, 40.08), (12, 40.36), (13, 40.95), (14, 41.28), (15, 41.75), (16, 41.74)),
+        1: ((1, 38.26), (2, 38.33), (3, 38.50), (4, 38.58), (5, 38.86), (6, 38.81), (7, 38.75), (8, 39.04), (9, 39.49), (10, 39.79), (11, 40.08), (12, 40.36), (13, 40.95), (14, 41.28), (15, 41.75), (16, 41.74),
+            (18, 43.85), (20, 44.20), (22, 44.74), (24, 45.20), (26, 45.93), (28, 46.38), (30, 46.89), (32, 47.51)),
         4: ((4, 39.11), (8, 39.98), (12, 41.17), (16, 42.23), (20, 45.34), (24, 46.23), (28, 47.87), (32, 48.56), (36, 53.22), (40, 53.69), (44, 58.52), (48, 59.97), (52, 63.66), (56, 64.46), (60, 66.86), (64, 68.46)),
         8: ((8, 42.47), (16, 44.78), (24, 47.98), (32, 50.24), (40, 54.50), (48, 59.92), (56, 65.26), (64, 69.39), (72, 93.69), (80, 97.40), (88, 101.05), (96, 103.44), (104, 117.94), (112, 120.25), (120, 123.27), (128, 125.82)),
         16: ((16, 47.93), (32, 53.70), (48, 62.97), (64, 72.73), (80, 99.95), (96, 106.31), (112, 124.01), (128, 129.27), (144, 196.98), (160, 200.08), (176, 204.08), (192, 209.93), (208, 218.60), (224, 225.12), (240, 230.30), (256, 236.62)),
@@ -149,12 +174,27 @@ def draft_args(S):
     slots = int(S["server"]["slots"])
     dc = S.get("decode", {})  # (decode.copy_shared: a shared round's copies reach the logit rows — max(slots × (drafts
     # + 1), copy_rows); the table's values for R ≤ slots × (drafts + 1) are the same either way)
-    rmax = dspark_cost.rmax_of(slots, DRAFTS, dc.get("copy_rows", 0) if dc.get("copy") and dc.get("copy_shared") else 0)
+    # (P3390: the table's rows stay slots × 16 — the measured widths' reach; a sequence's 17 … 32 rows fit inside it)
+    rmax = dspark_cost.rmax_of(slots, min(DRAFTS, 15), dc.get("copy_rows", 0) if dc.get("copy") and dc.get("copy_shared") else 0)
     vm, rm = ROUND_VERIFY_MS_W.get(w, ROUND_VERIFY_MS), ROUND_REST_MS_W.get(w, ROUND_REST_MS)
     if w in ROUND_VERIFY_MS_FITQ_W and weights_form(S)[0] == "fitq":  # (the FITQ form's own steps)
         vm, rm = ROUND_VERIFY_MS_FITQ_W[w], ROUND_REST_MS_FITQ_W[w]
+    if BLOCK32:
+        vm = _b1_to_32(vm)
     return {"round_cost": dspark_cost.round_cost(slots, rmax, vm, rm), "rmax": rmax,
             "rate": list(DRAFT_RATES_W.get(w, DRAFT_RATES)), "th": list(DRAFT_TH)}
+
+
+def _b1_to_32(vm):
+    """P3390 (until its own B 1 widths past 16 are measured): B 1's 17 … 32 verify rows priced as B 4's step of the same
+    rows less B 4's excess at 16 rows (the same M through the linears; B 1 past its measured 16 otherwise extends its last
+    segment, ~0.2 ms a row — the steps at 17 … 32 rows are B 4's)"""
+    one, four = list(vm[1]), vm.get(4)
+    if not four or max(r for r, _ in one) >= 32:
+        return vm
+    e = dict(four)[16] - dict(one)[16]
+    one += [(r, round(ms - e, 2)) for r, ms in four if 16 < r <= 32]
+    return {**vm, 1: tuple(one)}
 
 
 def verify_note(S):

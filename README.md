@@ -53,7 +53,7 @@ cp serve.local.toml.example serve.local.toml   # weights; two Sparks: worker, CX
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.2.17** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.18** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Performance
 
@@ -94,7 +94,7 @@ on one.
   Deterministic and batch-invariant: the same token gets the same bits, whatever else is running.
 - **Official serving, as is.** The model's own chat template token for token, the Muse reasoning and tool parsers
   with tool arguments typed by their schema as Meta's server types them, Meta's DFlash-2 drafter (up to its 15 drafts
-  a round), the card's sampling defaults (T 1.0, top-p 0.95, top-k 64), images and video.
+  a round; 31 for a lone greedy reply whose rounds run long), the card's sampling defaults (T 1.0, top-p 0.95, top-k 64), images and video.
 - **Built for GB10.** Meta's own engine stops at SM120 and does not run on GB10; here every kernel is written for the
   Spark — the FITQ linears at every row count, the NVFP4 FFN on the FP4 tensor cores (W4A4), the sliding-window and
   global attention, the DFlash-2 drafter, the vision tower.
@@ -259,7 +259,8 @@ with `top_logprobs`.
 `response_format` (`json_object` / `json_schema`; `/v1/responses` `text.format`) holds the answer to the schema by a
 grammar (xgrammar, vLLM's structured-output backend): with thinking on, the reasoning messages stay free and the grammar
 starts at the answer's own message header. Beside `tools`, `tool_choice` `auto` puts the schema's grammar in the place
-of the calls (TensorFold's rule); with `required` or a named function it is a 400. vLLM's `stop_token_ids` and
+of the calls (this model has no call grammar to offer beside it); with `required` or a named function the call is
+forced as without it. vLLM's `stop_token_ids` and
 `min_tokens` are served too.
 Design and checks: [docs/design.md](docs/design.md),
 the model's math: [docs/model.md](docs/model.md).

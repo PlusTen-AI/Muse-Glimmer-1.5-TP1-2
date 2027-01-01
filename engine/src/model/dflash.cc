@@ -111,6 +111,9 @@ void Dflash2::load(const Init& in, const dsk::Hooks& hooks, cudaStream_t s) {
   }
   const std::string bad = cfg_check(j);
   if (!bad.empty()) qlog::fail("dflash", "%s/config.json: %s", dir.c_str(), bad.c_str());
+  // P3390: the forward's block (the checkpoint's block_size checked above; the same weights over more mask rows)
+  if (in.block != kDflBlock && in.block != kDflBlockMax) qlog::fail("dflash", "block %d (%d or %d)", in.block, kDflBlock, kDflBlockMax);
+  c.block = in.block;
   dsk::Drafter::Init di;
   di.cfg = c, di.rank = in.rank, di.world = in.world, di.comm = in.comm, di.slots = in.slots;
   di.max_rows = std::max(64, c.block * in.slots);

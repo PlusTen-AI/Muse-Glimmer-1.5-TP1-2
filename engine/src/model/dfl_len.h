@@ -27,7 +27,10 @@
 
 namespace PLUS_NS {
 
-constexpr int kDflLenMax = 15;  // drafts a sequence at most (the block's mask rows; the rates' length)
+constexpr int kDflLenMax = 31;   // drafts a sequence at most (the block's mask rows — P3390's 32-row block; the rates' length)
+constexpr int kDflProbMax = 15;  // a drawn (T > 0) sequence's verified drafts at most: the sampled accepts' depth
+                                 // (common kernels/sample P016 kBvMax, P019 / P812 kSparseMaxK) — as the 16-row block
+constexpr int kDflRuleMax = 15;  // the per-sequence stopping rule's drafts at most (core/spec.h SpecRule th: 16 entries)
 
 struct DflLenSeq {
   const float* qp = nullptr;  // the drafts' q probabilities (drafts of them)
@@ -59,7 +62,7 @@ inline std::vector<int> dfl_lengths(const std::vector<DflLenSeq>& q, const DflCo
   int R = B;
   float E = float(B);  // every sequence emits a token (its first verify row's); a copy's rows whole
   for (int b = 0; b < B; b++) {
-    n[b] = std::max(0, q[b].copy ? q[b].drafts : std::min(q[b].drafts, kDflLenMax));
+    n[b] = std::max(0, q[b].copy ? q[b].drafts : std::min(q[b].drafts, q[b].prob ? kDflProbMax : kDflLenMax));
     if (q[b].cap > 0 && (q[b].copy || !q[b].prob)) n[b] = std::max(0, std::min(n[b], q[b].cap - 1));
     if (q[b].copy) R += n[b], E += float(n[b]);
   }
@@ -68,6 +71,7 @@ inline std::vector<int> dfl_lengths(const std::vector<DflLenSeq>& q, const DflCo
     for (int b = 0; b < B; b++) {  // each sequence by its own stopping rule (draft 1 always)
       if (q[b].copy) continue;
       const float* t = !q[b].prob && thg ? thg : th;
+      n[b] = std::min(n[b], kDflRuleMax);  // (th / thg: 16 entries; a 16-row block's drafts all fit)
       int k = std::min(n[b], 1);
       float pr = 1.f;
       while (k < n[b]) {
