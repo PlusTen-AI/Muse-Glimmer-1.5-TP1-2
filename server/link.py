@@ -38,6 +38,13 @@ def _frame(obj):
 
 
 CLOSE_FRAME = _frame(("__close__", ()))  # (Mirror.close's frame: a SpinReader's watcher looks for it)
+# server/crumbs.py (server.breadcrumbs): a rank's last activity, once a second, on the link beside the calls — frames
+# ("__crumbs__", (rank, text)) rank 0 sends in its call stream (Mirror.side) and a worker sends back on its connection
+# (the only thing a worker sends after hello); on_crumbs(rank, text) keeps them (None: dropped). GONE_HOOK(msg): called
+# by gone() first (the breadcrumb dump).
+CRUMBS = "__crumbs__"
+on_crumbs = None
+GONE_HOOK = None
 
 
 def _send(s, obj):
@@ -122,21 +129,37 @@ def hello(s, rank, digest):
 def gone(msg):
     """The other rank is gone: say so and leave at once — this rank may be stuck in a collective with it, and the
     process exit releases the GPU, NCCL and RDMA resources."""
+    if GONE_HOOK is not None:
+        try:
+            GONE_HOOK(msg)
+        except Exception:  # (the dump must not keep this rank from leaving)
+            pass
     qlog.error("link", msg)
     sys.stdout.flush()
     os._exit(1)
 
 
 def watch(s, closing, on_gone):
-    """Rank 0: a worker sends nothing after hello, so a read returns only when its link closes. Unless we are closing
-    it ourselves, call on_gone() (in that watcher thread). s: the connections (a list, or one socket)."""
+    """Rank 0: a worker sends nothing after hello but its breadcrumb frames (CRUMBS, kept by on_crumbs), so a read
+    returns nothing else until its link closes. Unless we are closing it ourselves, call on_gone() (in that watcher
+    thread). s: the connections (a list, or one socket)."""
     def run(x, r):
-        try:
-            d = x.recv(1)
-        except OSError:
-            d = b""
+        f, bad = x.makefile("rb"), False
+        while True:
+            try:
+                m = _recv(f)
+            except (OSError, EOFError, pickle.UnpicklingError, struct.error):
+                m = None
+            if m is None:
+                break
+            if isinstance(m, tuple) and len(m) == 2 and m[0] == CRUMBS:
+                if on_crumbs is not None:
+                    on_crumbs(*m[1])
+                continue
+            bad = True
+            break
         if not closing.is_set():
-            on_gone(f"rank {r} is gone (link closed)" if not d else f"rank {r} sent unexpected data")
+            on_gone(f"rank {r} is gone (link closed)" if not bad else f"rank {r} sent unexpected data")
     for i, x in enumerate(s if isinstance(s, (list, tuple)) else [s]):
         threading.Thread(target=run, args=(x, i + 1), daemon=True, name=f"link-watch{i + 1}").start()
 
@@ -160,6 +183,10 @@ def reader(f, sock=None, spin_ms=0):
             if m is None:
                 gone("rank 0 is gone (link dropped) — stopping")
                 return  # (gone() returned: only a test's stand-in does)
+            if m[0] == CRUMBS:  # (rank 0's last activity: kept, not a call)
+                if on_crumbs is not None:
+                    on_crumbs(*m[1])
+                continue
             calls.put(m)
             if m[0] == "__close__":
                 return
@@ -172,7 +199,7 @@ IDLE_S = 2.0  # SpinReader: the server counts as idle when its last call (not in
 # [prefix] job's poll) are not "calls" for the idle timer: after one of them while idle the engine thread blocks at once
 # instead of spinning server.link_spin_ms (an idle server spins nothing). Steps refresh the timer (a watch read between
 # two rounds changes nothing for them).
-QUIET = frozenset({"mem_free", "mem_reclaim", "disk_poll"})
+QUIET = frozenset({"mem_free", "mem_reclaim", "disk_poll", "__crumbs__"})
 
 
 class SpinReader:
@@ -212,6 +239,14 @@ class SpinReader:
         return True
 
     def get(self):
+        while True:  # (rank 0's breadcrumb frames: kept, not calls — the next frame read at once)
+            m = self._get()
+            if m[0] != CRUMBS:
+                return m
+            if on_crumbs is not None:
+                on_crumbs(*m[1])
+
+    def _get(self):
         try:
             if not self._fill(4):
                 return ("__close__", ())  # (gone() returned: only a test's stand-in does)
@@ -259,22 +294,32 @@ class Mirror:
 
     def __init__(self, eng, s):
         self.eng, self.s = eng, list(s) if isinstance(s, (list, tuple)) else [s]
+        self.lock = threading.Lock()  # (the calls and side()'s frames: whole frames on each connection)
 
     def __getattr__(self, name):
         fn = getattr(self.eng, name)
 
         def call(*args):
             b = _frame((name, args))
-            for x in self.s:
-                x.sendall(b)
+            with self.lock:
+                for x in self.s:
+                    x.sendall(b)
             return fn(*args)
         return call
 
+    def side(self, obj):
+        """a frame that is not a call (CRUMBS) to every other rank, between two calls"""
+        b = _frame(obj)
+        with self.lock:
+            for x in self.s:
+                x.sendall(b)
+
     def close(self):
         b = CLOSE_FRAME
-        for x in self.s:
-            x.sendall(b)
-            x.close()
+        with self.lock:
+            for x in self.s:
+                x.sendall(b)
+                x.close()
 
 
 def replay(eng, calls):

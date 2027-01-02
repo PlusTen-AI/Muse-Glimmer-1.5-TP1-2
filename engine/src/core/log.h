@@ -30,9 +30,22 @@ QLOG_FN(info, "")
 QLOG_FN(ok, "")
 #undef QLOG_FN
 
+// called by fail() with its message before the exit (core/crumbs.cc: the last-activity dump); none by default
+inline void (*&fatal_hook())(const char*) {
+  static void (*h)(const char*) = nullptr;
+  return h;
+}
 [[noreturn]] inline void fail(const char* tag, const char* fmt, ...) {
+  char buf[512];
   va_list ap; va_start(ap, fmt);
+  va_list aq; va_copy(aq, ap);
   line(color() ? "\033[31m" : "", tag, fmt, ap); va_end(ap);
+  if (auto h = fatal_hook()) {
+    const int n = std::snprintf(buf, sizeof buf, "[%s] ", tag);
+    vsnprintf(buf + n, sizeof buf - size_t(n), fmt, aq);
+    h(buf);
+  }
+  va_end(aq);
   std::exit(1);
 }
 

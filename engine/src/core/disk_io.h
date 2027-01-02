@@ -31,6 +31,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/crumbs.h"
 #include "core/disk_fmt.h"
 #include "core/log.h"
 #include "core/names.h"
@@ -109,12 +110,14 @@ class Jobs {
 
   void save(std::vector<OutFile> files) {
     begin();
+    plus_crumbs::eng(plus_crumbs::kDiskSave, int32_t(files.size()));
     out_ = std::move(files);
     coord_ = std::thread([this] { run_save(); });
   }
   // seg_dst(j): where segment j's rows go; seg_want: a segment's expected fields (b = the segment size)
   void load(InFile point, std::function<std::vector<Dev>(int)> seg_dst, std::string seg_dir, dfmt::Header seg_want) {
     begin();
+    plus_crumbs::eng(plus_crumbs::kDiskLoad, int32_t(point.dst.size()));
     in_ = std::move(point), seg_dst_ = std::move(seg_dst), seg_dir_ = std::move(seg_dir), seg_want_ = std::move(seg_want);
     coord_ = std::thread([this] { run_load(); });
   }
@@ -214,6 +217,7 @@ class Jobs {
   void end(bool good) {
     secs_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count();
     st_ = good && ok() ? kDone : kFailed;
+    plus_crumbs::eng(plus_crumbs::kDiskEnd, good && ok() ? 2 : 3);
   }
   void remove_made() {
     for (const auto& f : made_) unlink(f.c_str());

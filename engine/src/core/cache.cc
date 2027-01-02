@@ -5,6 +5,7 @@
 #include <cstring>
 #include <numeric>
 
+#include "core/crumbs.h"
 #include "core/log.h"
 #include "model/patches.h"
 
@@ -396,6 +397,7 @@ void Caches::move(int slot, long q, uint8_t* ck, bool save, cudaStream_t s) {
 }
 
 bool Caches::ckpt_save(int slot, int id, long q, cudaStream_t s) {
+  plus_crumbs::eng(plus_crumbs::kCkptSave, slot, id, int32_t(q));
   if (disk_guard) disk_guard(-1, id, 0);
   auto& e = ck_.at(id);
   // a buffer still mapped for this checkpoint's bytes is overwritten in stream order, its chunks kept (no unmap / map /
@@ -468,6 +470,7 @@ size_t Caches::share_copies(long q) const {  // (rings: q's rows + slack mapped 
 }
 
 long Caches::ckpt_restore(int slot, int id, long hist, cudaStream_t s) {
+  plus_crumbs::eng(plus_crumbs::kCkptRestore, slot, id, int32_t(hist));
   auto& e = ck_.at(id);
   const long q = e.pos;
   if (e.slot != slot || q < 0 || q > hist)
@@ -540,6 +543,7 @@ long Caches::ckpt_restore(int slot, int id, long hist, cudaStream_t s) {
 }
 
 long Caches::ckpt_share(int dst, int id, long src_hist, cudaStream_t s) {
+  plus_crumbs::eng(plus_crumbs::kCkptShare, dst, id);
   const auto& e = ck_.at(id);
   const int src = e.slot;
   const long q = e.pos;

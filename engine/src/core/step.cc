@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "core/crumbs.h"
 #include "core/log.h"
 #include "core/stage.h"
 
@@ -68,6 +69,7 @@ void L2Prefetch::join() {
 
 // ---- step-graph cache -----------------------------------------------------------------------------------------------
 void GraphCache::clear() {
+  if (const size_t h = held()) plus_crumbs::eng(plus_crumbs::kLetGo, int32_t(h), 1);
   for (auto& g : g_) {
     for (cudaGraphExec_t x : g.exec)
       if (x) cudaGraphExecDestroy(x);
@@ -86,6 +88,7 @@ size_t GraphCache::drop_unpinned() {
       if (x) cudaGraphExecDestroy(x);
     g.exec.clear(), g.made = false, g.calls = 0, g.nodes = 0, n++;
   }
+  if (n) plus_crumbs::eng(plus_crumbs::kLetGo, int32_t(n), 1);
   if (!frozen_) g_.erase(std::remove_if(g_.begin(), g_.end(), [](const Ent& g) { return !g.pin; }), g_.end());
   return n;
 }
@@ -116,6 +119,7 @@ size_t GraphCache::run(const std::vector<long>& key, int nparts, size_t cap, cud
   if (it == g_.end()) {  // first time: eagerly
     if (g_.size() >= cap) {
       auto lru = std::min_element(g_.begin(), g_.end(), [](const Ent& a, const Ent& b) { return a.used < b.used; });
+      if (lru->made) plus_crumbs::eng(plus_crumbs::kLetGo, 1, 0);
       for (cudaGraphExec_t x : lru->exec) CUDA_CHECK(cudaGraphExecDestroy(x));  // (a launch in flight completes first)
       g_.erase(lru);
     }
@@ -128,6 +132,8 @@ size_t GraphCache::run(const std::vector<long>& key, int nparts, size_t cap, cud
   GraphCalls& gc = graph_calls();
   const bool fresh = !it->made;  // (the launch below runs the calls the capture counted)
   if (!it->made) {
+    plus_crumbs::eng(plus_crumbs::kCapture, key.size() > 0 ? int32_t(key[0]) : 0, key.size() > 1 ? int32_t(key[1]) : 0,
+                     key.size() > 2 ? int32_t(key[2]) : 0);
     const auto t0 = std::chrono::steady_clock::now();
     const unsigned long long c0 = gc.issued ? gc.issued() : 0;
     for (int p = 0; p < nparts; p++) {
@@ -144,6 +150,7 @@ size_t GraphCache::run(const std::vector<long>& key, int nparts, size_t cap, cud
       it->exec.push_back(x);
     }
     it->made = true, it->nodes = nodes;
+    plus_crumbs::eng(plus_crumbs::kCaptured, int32_t(nodes), int32_t(held()));
     it->calls = gc.issued ? gc.issued() - c0 : 0;
     ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     all_ms_ += ms_, made_++;

@@ -71,6 +71,9 @@ Scenes:
   world4   the same with 4 ranks (a ring's world), the workers reading through link.SpinReader (server.link_spin_ms)
   linkdrop link.SpinReader: calls in order through the spin and the blocking read; a clean close is no drop (also while
            the engine thread is inside its call), a link dropped inside a call or between calls leaves
+  crumbs   server.breadcrumbs: while healthy the ranks send their last activity to each other and nothing is written
+           (no [peer] line, no file); a dropped worker link → rank 0's one bounded dump (≤ 40 lines: the worker's last
+           calls and its own, the file written); a worker's dump carries rank 0's; off: untracked, nothing sent or written
   world1   one rank (cluster.world 1, server/main.py's rank-0 path with no workers): link.hello / Mirror over no
            connections, the same scheduler rounds (copy, checkpoint restore); mem_free has 1 value
   media    a model's media hooks (a stand-in server/media.py): place for every placement (its plan, or None — the slot's
@@ -4623,13 +4626,100 @@ def scene_msgs():
               f"a cut call: closed with what went out, max_tokens ({sm['stop_reason']})")
 
 
+
+def scene_crumbs():
+    """server.breadcrumbs (server/crumbs.py over link.py, world 2 on socketpairs, the fake engine: the Python rings):
+    while both ranks serve, each sends its last activity once a second (here every 0.05 s) and nothing is written —
+    no [peer] line, no breadcrumb file; when the worker's link drops, rank 0's dump comes once (≤ 40 lines): the
+    worker's last calls (as it sent them) and rank 0's own, the file fsync'd; a worker that sees rank 0 gone dumps rank
+    0's activity; breadcrumbs off: calls untracked, no sends, no dump"""
+    import tempfile
+    import crumbs
+    s0, lost, g0, h0, c0 = crumbs.SEND_S, [], link.gone, link.GONE_HOOK, link.on_crumbs
+    crumbs.SEND_S = 0.05
+    link.gone = lost.append
+    tmp = tempfile.mkdtemp()
+    try:
+        a, b = socket.socketpair()
+        dig = {"settings": "s", "sources": "x"}
+        box = {}
+
+        def worker():
+            e = FakeEngine("rank1")
+            f = link.hello(b, 1, dig)
+            e.init(iface.cfg("/models/fake", "/work/table.tsv", 1, 2, "10.0.0.1", 29000, 2, 8192, 256, 10, True,
+                             {"kind": "fake", "n": 4}))
+            cw = crumbs.Crumbs(e, 1, f"{tmp}/breadcrumbs-rank1.log", True)
+            box["w"] = cw
+            cw.start(lambda t: b.sendall(link._frame((link.CRUMBS, (1, t)))))
+            box["n"] = link.replay(cw.track(e), link.reader(f, b, 0))
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        link.hello([a], 0, dig)
+        e0 = FakeEngine("rank0")
+        e0.init(iface.cfg("/models/fake", "/work/table.tsv", 0, 2, "10.0.0.1", 29000, 2, 8192, 256, 10, True,
+                          {"kind": "fake", "n": 4}))
+        c = crumbs.Crumbs(e0, 0, f"{tmp}/breadcrumbs-rank0.log", True)
+        # (one process holds both ranks here: each frame to the rank it was sent to — in a server, one Crumbs a process)
+        link.on_crumbs = lambda r, txt: (box["w"] if r == 0 else c).file_peer(r, txt)
+        closing, gone = threading.Event(), []
+        link.watch([a], closing, gone.append)
+        m = link.Mirror(c.track(e0), [a])
+        c.start(lambda txt: m.side((link.CRUMBS, (0, txt))))
+        for _ in range(6):
+            m.reset(0)
+            m.mem_free()
+            time.sleep(0.05)
+        t_end = time.time() + 2.0
+        while not (c.peers and box.get("w") is not None and box["w"].peers) and time.time() < t_end:
+            time.sleep(0.02)
+        check(1 in c.peers and "reset" in c.peers[1][0], f"rank 0 holds no worker activity: {c.peers}")
+        check(0 in box["w"].peers and "mem_free" in box["w"].peers[0][0], "the worker holds no rank-0 activity")
+        healthy = [x for x in LINES if x.startswith("[peer]")]
+        check(not healthy and not os.listdir(tmp), f"written while healthy: {healthy[:2]} {os.listdir(tmp)}")
+        # the worker's link drops (no close frame): rank 0's watcher sees it, rank 0 dumps once
+        b.shutdown(socket.SHUT_RDWR)
+        t_end = time.time() + 2.0
+        while not gone and time.time() < t_end:
+            time.sleep(0.02)
+        check(gone and "rank 1 is gone" in gone[0], f"the drop was not seen: {gone}")
+        c.dump(f"{gone[0]} — last activity:")
+        c.dump("again")
+        d = [x for x in LINES if x.startswith("[peer]")]
+        check(len(d) == 1, f"{len(d)} dumps (want 1)")
+        body = d[0].split("\n")
+        check("rank 1 is gone" in body[0] and any("rank 1's last activity" in x for x in body)
+              and any("call reset" in x for x in body) and any("rank 0's (this one)" in x for x in body)
+              and any("call mem_free" in x for x in body), f"the dump: {body[:6]}")
+        check(len(body) <= 40, f"the dump has {len(body)} lines (≤ 40)")
+        check(os.path.exists(f"{tmp}/breadcrumbs-rank0.log"), "no breadcrumb file after the dump")
+        # the worker: rank 0's link gone → its dump carries rank 0's last activity
+        t.join(2.0)
+        cw = box["w"]
+        cw.dump("rank 0 is gone (link dropped) — last activity:")
+        wd = [x for x in LINES if x.startswith("[peer]") and "rank 0 is gone" in x]
+        check(wd and "rank 0's last activity" in wd[0] and "call mem_free" in wd[0], f"the worker's dump: {wd[:1]}")
+        # off: untracked, no sends, no dump
+        n0 = len(LINES)
+        off = crumbs.Crumbs(e0, 0, f"{tmp}/off.log", False)
+        check(off.track(e0) is e0, "breadcrumbs off: the engine still wrapped")
+        off.start(lambda txt: lost.append(("sent", txt)))
+        time.sleep(0.15)
+        off.dump("nothing")
+        check(not any(isinstance(x, tuple) for x in lost) and len(LINES) == n0 and not os.path.exists(f"{tmp}/off.log"),
+              "breadcrumbs off: something was sent or written")
+    finally:
+        crumbs.SEND_S, link.gone, link.GONE_HOOK, link.on_crumbs = s0, g0, h0, c0
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
 SCENES = {"copyjoin": scene_copyjoin, "mediacap": scene_mediacap, "align": scene_align, "contalign": scene_contalign, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "last": scene_last, "resend": scene_resend, "packpos": scene_packpos, "firstrnd": scene_firstrnd, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "forcedopen": scene_forcedopen, "header": scene_header, "grammar": scene_grammar, "drain": scene_drain, "world1": lambda: scene_world(1), "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "linkdrop": scene_linkdrop, "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
           "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "api": scene_api, "reclaim": scene_reclaim, "idlerecl": scene_idlerecl, "idlepoll": scene_idlepoll, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
           "stagger4": scene_stagger4, "sharedprefix": scene_sharedprefix, "pool8": scene_pool8,
           "drounds": scene_drounds, "idlefloor": scene_idlefloor, "engines": scene_engines, "more": scene_more,
-          "dsv": scene_dsv, "tail": scene_tail, "resp": scene_resp, "msgs": scene_msgs, "toolstream": scene_toolstream, "rfbg": scene_rfbg, "disk": scene_disk, "front": scene_front}
+          "dsv": scene_dsv, "tail": scene_tail, "resp": scene_resp, "msgs": scene_msgs, "toolstream": scene_toolstream, "rfbg": scene_rfbg, "disk": scene_disk, "front": scene_front, "crumbs": scene_crumbs}
 XFAIL = {}  # scene → the known bug it shows (one line)
 
 

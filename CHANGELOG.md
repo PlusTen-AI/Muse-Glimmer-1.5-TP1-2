@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.24 — 2027-01-02
+- common: server: last-activity breadcrumbs — a short dump of each rank's last steps when a peer is lost or on a fatal exit (server.breadcrumbs, on; nothing written while healthy)
+- image `mg15-plus:e94aa3fa` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.23 — 2027-01-02
 - common: README: prefill tables from the SparkModelBench P6 prefill lane
 - image `mg15-plus:e94aa3fa` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

@@ -24,6 +24,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/crumbs.h"
 #include "core/log.h"
 #include "core/names.h"
 #include "kernels/comm/rdma_ar_dev.cuh"
@@ -617,6 +618,7 @@ struct RdmaAR::Impl {
         qlog::fail("rdma", "%s RDMA WRITE failed: %s", rail[r].name.c_str(), ibv_wc_status_str(wc[i].status));
       rail[r].outstanding -= int(wc[i].wr_id);  // WQEs this completion covers
     }
+    if (n > 0) plus_crumbs::wire(plus_crumbs::kRdmaReaped, r, n, rail[r].outstanding);
   }
 
   // data WRITE (src → peer dst); then, if flag ≥ 0, an inline 8-byte WRITE of seq to the peer's flag slot (same QP).
@@ -767,6 +769,7 @@ struct RdmaAR::Impl {
           if (k == 0) watch.n = 0, watch.seq = seq, watch.t = clk::now();
           if (flag >= 0 && flag < 2 * kMaxChunks) watch.flag[watch.n++] = flag;
         }
+        if (k == 0) plus_crumbs::wire(plus_crumbs::kRdmaCall, int32_t(seq), 0, int32_t(len >> 10));
         if ((mode & kDbZc) && k == 0 && !zc_ready(seq)) return;  // P707: both streams at the put (stop: false)
         if (probe_on.load(std::memory_order_relaxed)) {
           const auto t = clk::now();
@@ -778,6 +781,7 @@ struct RdmaAR::Impl {
           post(int((seq + k) % nr), src, dst, len, flag, seq, mode);
         }
         if (last) {
+          plus_crumbs::wire(plus_crumbs::kRdmaPosted, int32_t(seq), k + 1);
           if ((mode & kDbZc) && !zc_done(seq)) return;  // P707: this rank's sources read → `sent` (stop: false)
           break;
         }

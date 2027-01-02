@@ -241,6 +241,12 @@ drain_seconds = 30      # ./stop.sh: how long running requests get to finish
 # thread's stack and (rank 0) a /metrics snapshot — and the server keeps waiting (nothing is killed). A thread that
 # wakes every few seconds and two stores an engine call: no cost on the steps. 0 = off. A model turns it on.
 stall_s = 0
+# Last-activity breadcrumbs (server/crumbs.py, core/crumbs.h): each rank keeps its last engine calls and engine events
+# (steps, graph captures, checkpoint / [prefix] jobs, drafts, RDMA calls) in fixed memory rings and sends the last few
+# to the other ranks once a second over the command link; when a peer is gone or the engine fails, one bounded dump
+# (≤ ~40 lines: the peer's last activity and this rank's) goes to the serve log and results/serve/breadcrumbs-rank<r>.log
+# (fsync'd). Nothing is written while all is well. Log only: the same outputs. false = off.
+breadcrumbs = true
 # (development) every rank writes each engine call — start, wall ms, name, rows — to results/serve/calls<rank>.log
 # (server/calltrace.py): where a request's time goes between the HTTP front's marks (timing.log) and the engine. Off for
 # serving.

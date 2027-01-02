@@ -39,6 +39,7 @@ import names  # noqa: E402
 import settings  # noqa: E402
 import stall  # noqa: E402
 import calltrace  # noqa: E402
+import crumbs  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--rank", type=int, required=True)
@@ -323,6 +324,16 @@ def close_engine(eng, who):
     t.cancel()
 
 
+def start_crumbs(eng, rank, send):
+    """server.breadcrumbs (server/crumbs.py): this rank's last activity in memory, sent to the other ranks once a second
+    (send), the peers' kept — printed once (bounded) when a peer is gone or the engine fails; nothing written otherwise"""
+    c = crumbs.Crumbs(eng, rank, f"{LOG}/breadcrumbs-rank{rank}.log", bool(sv["breadcrumbs"]))
+    link.on_crumbs = c.file_peer
+    link.GONE_HOOK = lambda msg: c.dump(f"{msg.replace(' — stopping', '')} — last activity:")
+    c.start(send)
+    return c
+
+
 # ---- the workers (rank 1 … world − 1) -----------------------------------------------------------------------------
 if a.rank > 0:
     sock = link.accept(peers[a.rank - 1], cl["link_port"])
@@ -331,10 +342,10 @@ if a.rank > 0:
     init_engine(eng, a.rank)
     # (model.INIT_CALLS, draft_init, then kv_pool_init come from rank 0 as its first calls)
     W = stall.start(eng, a.rank, sv["stall_s"])  # server.stall_s: a call without progress logged (0: off)
+    CR = start_crumbs(eng, a.rank, lambda t: sock.sendall(link._frame((link.CRUMBS, (a.rank, t)))))
     freeze_heap(a.rank)
-    n = link.replay((W.track if W else (lambda x: x))(calltrace.wrap(model.wrap(eng, a.rank, S) if WRAP else eng,
-                                                                     sv["call_trace"], f"{LOG}/calls{a.rank}.log")),
-                    calls)
+    n = link.replay(CR.track((W.track if W else (lambda x: x))(calltrace.wrap(
+        model.wrap(eng, a.rank, S) if WRAP else eng, sv["call_trace"], f"{LOG}/calls{a.rank}.log"))), calls)
     close_engine(eng, "serve")
     qlog.ok("serve", f"rank {a.rank} stopped · {n:,} engine calls")
     sys.stdout.flush()
@@ -365,10 +376,13 @@ while not http.started:
     time.sleep(0.05)
 
 sched = None
+CR = None  # (server/crumbs.py, once the engine is loaded)
 closing = threading.Event()
 
 
 def peer_gone(msg):
+    if CR is not None:  # (before the requests' errors: the breadcrumbs of the moment)
+        CR.dump(f"{msg} — last activity:")
     front.state = "failed"
     if sched is not None:
         sched.fail_all(f"the server stopped: {msg}")
@@ -408,8 +422,10 @@ chat.media_tokens = MEDIA_TOKENS
 if hasattr(chat, "settings"):  # MODEL (optional): a Chat that reads settings of its own (e.g. serve.model.toml [sampling])
     chat.settings(S)
 W = stall.start(eng, 0, sv["stall_s"], sv["port"])  # server.stall_s: a call without progress logged (0: off)
-m = link.Mirror((W.track if W else (lambda x: x))(calltrace.wrap(model.wrap(eng, 0, S) if WRAP else eng,
-                                                                 sv["call_trace"], f"{LOG}/calls0.log")), socks)
+m = link.Mirror(None, socks)
+CR = start_crumbs(eng, 0, lambda t: m.side((link.CRUMBS, (0, t))) if socks else None)
+m.eng = CR.track((W.track if W else (lambda x: x))(calltrace.wrap(model.wrap(eng, 0, S) if WRAP else eng,
+                                                                  sv["call_trace"], f"{LOG}/calls0.log")))
 for f in model.INIT_CALLS:  # MODEL: extra engine calls after init (both ranks)
     t0 = time.time()
     getattr(m, f)()

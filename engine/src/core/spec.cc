@@ -1,4 +1,5 @@
 // spec.cc — speculative rounds: verify, accept, commit, next drafts (contract: spec.h).
+#include "core/crumbs.h"
 #include "core/spec.h"
 
 #include <algorithm>
@@ -639,7 +640,11 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
     q.src_ok = true;
   }
   CUDA_CHECK(cudaEventRecord(ev_[3], s_));
-  if (draft_next) tg.draft(seqs);
+  if (draft_next) {  // (core/crumbs.h: every engine's drafter, whichever it is)
+    plus_crumbs::eng(plus_crumbs::kDraft, int(seqs.size()));
+    tg.draft(seqs);
+    plus_crumbs::eng(plus_crumbs::kDraftDone);
+  }
   time_round(B, M);
   return out;
 }
@@ -743,7 +748,11 @@ std::vector<int> Spec::copy(const SpecTarget& tg, SpecSeq& q, const std::vector<
   q.src_ok = true;
   CUDA_CHECK(cudaEventRecord(ev_[3], s_));
   const bool on = follow >= 0 && nacc == k && kp == M && t.back() == follow;  // the copy goes on: no drafts
-  if (draft_next && !on) tg.draft({&q});
+  if (draft_next && !on) {
+    plus_crumbs::eng(plus_crumbs::kDraft, 1);
+    tg.draft({&q});
+    plus_crumbs::eng(plus_crumbs::kDraftDone);
+  }
   time_round(1, M);
   return t;
 }

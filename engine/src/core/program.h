@@ -297,6 +297,7 @@ class Program {
   std::vector<int> auto_cuts(int first = 2, double grow = 3.0) const;
 
  private:
+  bool crumb_quiet_ = false;  // core/crumbs.h: inside run()'s graph cache (its eager run is run()'s step)
   struct Buf {
     std::string name;
     void* p;

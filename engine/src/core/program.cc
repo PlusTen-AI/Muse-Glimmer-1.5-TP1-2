@@ -11,6 +11,7 @@
 #include <set>
 #include <sstream>
 
+#include "core/crumbs.h"
 #include "core/log.h"
 #include "core/names.h"
 #include "core/stage.h"
@@ -920,6 +921,15 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
 // ---- execution ------------------------------------------------------------------------------------------------------
 void Program::exec(const Plan& P, int part) {
   using It = Plan::Item;
+  const bool crumb = part < 0 && !crumb_quiet_;  // (core/crumbs.h: a whole step, not a graph part's capture)
+  if (crumb) plus_crumbs::eng(plus_crumbs::kStep, P.M, P.lanes ? 2 : 0, int(P.parts.size()));
+  struct Done {
+    bool on;
+    int M;
+    ~Done() {
+      if (on) plus_crumbs::eng(plus_crumbs::kStepDone, M);
+    }
+  } done{crumb, P.M};
   std::vector<int> tk(size_t(P.tickets), -1);
   const int rank = comm_ ? comm_->rank() : 0, world = comm_ ? comm_->world() : 1;
   const int p0 = part < 0 ? 0 : part, p1 = part < 0 ? int(P.parts.size()) : part + 1;
@@ -1004,7 +1014,11 @@ void Program::exec(const Plan& P, int part) {
 void Program::run(const Plan& p, GraphCache* g, std::vector<long> k, size_t cap) {
   if (!g || p.lanes) return exec(p, -1);
   k.push_back(key(p));
+  plus_crumbs::eng(plus_crumbs::kStep, p.M, 1, parts(p));  // (a first or held key runs eagerly inside: not again)
+  crumb_quiet_ = true;
   g->run(k, parts(p), cap, main_, [&] { exec(p, -1); }, [&](int q) { exec(p, q); });
+  crumb_quiet_ = false;
+  plus_crumbs::eng(plus_crumbs::kStepDone, p.M);
 }
 
 // ---- reading --------------------------------------------------------------------------------------------------------
