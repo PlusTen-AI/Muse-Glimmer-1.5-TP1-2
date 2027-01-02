@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.20 — 2027-01-02
+- fix: TP2: a lone long prompt no longer stops the engine with `the A8 operand in X not taken (1 rows)` — a prompt step whose lanes left a last lane of 1–3 rows (e.g. the 6,401-row fill of a 15,617-token prompt) now runs those rows in the lane before it, the same bits
+- image `mg15-plus:e94aa3fa` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.19 — 2027-01-01
 - speed: decode: TP1 rounds of four requests verify faster — the wide FFN gate / up at 41–64 rows run as gemm_wt column pieces (P1450 fitq_wtp): a verify step of 52–64 rows −6…−7 %, the same bits
 - P1434 fitq_wt_end available but off here: no symptom on this engine (TP1 + TP2, 5 repeats with PDL on = off) and +0.6…+1.6 ms a TP1 verify at 44–60 rows

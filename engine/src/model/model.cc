@@ -653,6 +653,15 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       const int want = std::clamp(e && *e ? std::atoi(e) : (M >= 4096 ? 4 : 2), 2, kMaxLanes);
       lanes_.plan(M, want, 64);
       lanes_.odd_last = true;  // (P261: the last lane's rows need not split evenly; kRowSlack rows past the step)
+      // P4739's A8 step (aq_): every call takes ≥ 65 rows (layer.cc's q ‖ k ‖ v ‖ gate / gate ‖ up on the operand in X —
+      // common fitq's prompt GEMM, pf_n: M > kDecMaxM 64). Lanes::plan leaves a last lane of the step's rest past
+      // want lanes: 1 … 3 rows at M = 256j + 1 … 3 (≥ 4096, four lanes of M / 4) or 1 row at M = 128j + 1 (two lanes) —
+      // e.g. a served fill of 6,401 rows (8,192 + 6,401 + 1,024 of a 15,617-token prompt, P146's point 1,024 before its
+      // end) — whose calls the A8 GEMM does not take ('the A8 operand in X not taken (1 rows)', SparkModelBench P6 c4,
+      // A–B 01-02). Such a lane joins the one before it: its rows run the prompt GEMM like every other prompt row
+      // (lanes are the sub-steps a later chunk would be — a row's bits do not depend on its lane), the last lane odd
+      // as Lanes::odd_last already allows. Other steps' lanes unchanged
+      if (aq_ && lanes_.n() >= 3 && lanes_.rows(lanes_.n() - 1) <= 64) lanes_.b.erase(lanes_.b.end() - 2);
       if (lanes_.n() >= 2) {
         mode = kLanes, pm.lanes = &lanes_, pm.sp = patch::on(patch::pf_sp);
         if (patch::on(patch::pf_wave)) {  // (P713: the wavefront order — lane k XX_PF_WAVE segments, default 1, behind k − 1)
