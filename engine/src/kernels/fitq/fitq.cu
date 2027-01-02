@@ -65,6 +65,9 @@ FitqModel fitq_model() {
   m.wt_end = patch::on(patch::fitq_wt_end);
   m.pf8m = m.pf8s = patch::on(patch::fitq_pf8m);  // (P1427: the sums from 1.5 · 2^23 + the stage released in parts)
   m.pf_res = patch::on(patch::fitq_pf_res) ? kPfRes : 0;  // (P4796)
+  // P1442: the decode cache from 512 rows (the A8 prompt step's floor, model.cc aq_) — P146's last steps and TP2's
+  // sub-2,048-row lanes through gemm8r_k as the 8,192-row chunks' 2,048-row lanes
+  if (patch::on(patch::fitq_dc_rows)) m.dc_min_rows = 512;
   return m;
 }
 

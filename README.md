@@ -29,11 +29,10 @@ but its quality falls short of the original, so the FITQ2 4.5 pack is the one to
 
 <!-- NUMBERS: server/bench_lite.py, 2026-12-30, engine 1.2.7, served defaults, effort max, the FITQ2 4.5 pack (the
      recommended weights), T 1.0, seed 1, 8K context, full replies (cap 8192); TP2 on one pair, TP1 on one Spark; decode
-     and prefill each on a fresh start; the cold-prompt read is the 128K row of the prefill table (130,432 tokens TP2,
-     130,434 TP1), the next turn follows it (+8,325 new tokens, 94 % reused). -->
+     and prefill each on a fresh start; the cold-prompt read is the 128K row of the prefill table (131,072 tokens), the next turn follows it (+8,325 new tokens, 94 % reused). -->
 | Muse-Glimmer-1.5 (FITQ2 4.5 · served defaults · effort max) | TP2 · two Sparks | TP1 · one Spark |
 | :--- | ---: | ---: |
-| reading a cold 128K-token prompt | **3,085 tok/s** · 42.3 s | **1,693 tok/s** · 77.1 s |
+| reading a cold 128K-token prompt | **3,214 tok/s** · 40.8 s | **1,759 tok/s** · 74.5 s |
 | the next turn (+8,325 new tokens), first token | **4.60 s** | **7.15 s** |
 | one agent writing code, tok/s | **122.3** | **70.9** |
 | four agents at once, total, tok/s | **366.4** | **221.8** |
@@ -53,7 +52,7 @@ cp serve.local.toml.example serve.local.toml   # weights; two Sparks: worker, CX
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.2.21** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.2.22** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Performance
 
@@ -62,7 +61,7 @@ Benchmark figures that mean nothing in real use, such as short runs with reasoni
 
 <!-- NUMBERS (continued): server/bench_lite.py, the same runs as the summary table (engine 1.2.7, 2026-12-30); the
      prefill table from a prefill run on a fresh start; the tokens read are TP2's (TP1 reads up to 2 tokens more or fewer on the same
-     prompts); the 8K row re-measured at exactly 8,192 tokens on the 1.2.8 tree (2026-12-30). -->
+     prompts); the prefill table re-measured 2027-01-02 on the plus main tree (P1442 fitq_dc_rows 512 + P4731 pf_lanes1k): bench_lite --only prefill, prompts sized exactly (TP1's 32K is 32,767 tokens), C–D pair. -->
 | Decode (bench_lite · 8K context · effort max · T 1.0 · seed 1) | TP2 · tok/s | TP2 · accepted drafts | TP1 · tok/s | TP1 · accepted drafts |
 | :--- | ---: | ---: | ---: | ---: |
 | 1 agent writing code | **122.3** | 53 % | **70.9** | 55 % |
@@ -72,11 +71,11 @@ Benchmark figures that mean nothing in real use, such as short runs with reasoni
 
 | Prefill (a cold prompt · one request · tokens read) | TP2 · tok/s | TP2 · first token | TP1 · tok/s | TP1 · first token |
 | :--- | ---: | ---: | ---: | ---: |
-| 8K · 8,192 | 3,167 | 2.59 s | **2,196** | 3.73 s |
-| 32K · 39,084 | **3,716** | 10.52 s | 2,085 | 18.75 s |
-| 64K · 64,998 | 3,514 | 18.49 s | 1,964 | 33.09 s |
-| 128K · 130,432 | 3,085 | 42.28 s | 1,693 | 77.05 s |
-| 256K · 260,549 | 2,424 | 107.47 s | 1,325 | 196.64 s |
+| 8K · 8,192 | 4,047 | 2.02 s | **2,344** | 3.49 s |
+| 32K · 32,768 | **4,094** | 8.00 s | 2,259 | 14.50 s |
+| 64K · 65,536 | 3,780 | 17.34 s | 2,057 | 31.86 s |
+| 128K · 131,072 | 3,214 | 40.78 s | 1,759 | 74.53 s |
+| 256K · 262,144 | 2,484 | 105.54 s | 1,363 | 192.34 s |
 
 The next turn, after the 128K read (+8,325 new tokens, 94 % reused): first token in **4.60 s** on two Sparks, **7.15 s**
 on one.

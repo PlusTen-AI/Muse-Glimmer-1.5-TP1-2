@@ -647,7 +647,9 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       pm.l2pf = patch::on(patch::l2pf) && (c_.world > 1 || patch::on(patch::l2pf_solo));  // (P4890: world 1's points)
       if (pm.l2pf) prog_.l2().configure(std::getenv(PLUS_ENV("L2PF")));  // "attn,ffn MiB[,delay µs[,GB/s]]"
       if (patch::on(patch::graph_split)) pm.cuts = prog_.auto_cuts(2, 3.0);
-    } else if (c_.world > 1 && prefill && B == 1 && M >= 2048 && patch::on(patch::pf_lanes)) {
+    } else if (c_.world > 1 && prefill && B == 1 && M >= (patch::on(patch::pf_lanes1k) ? 1024 : 2048) &&
+               patch::on(patch::pf_lanes)) {
+      // (P4731: from 1,024 rows — P146's 1,024-row last step, a fill of 1,024 … 2,047 rows; two lanes below 4096)
       // (world 1: no collectives to hide — the eager table; Ergo's rule: four lanes from 4096 rows, two below)
       const char* e = std::getenv(PLUS_ENV("PF_LANES"));
       const int want = std::clamp(e && *e ? std::atoi(e) : (M >= 4096 ? 4 : 2), 2, kMaxLanes);
