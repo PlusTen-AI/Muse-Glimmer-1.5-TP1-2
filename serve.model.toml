@@ -106,7 +106,11 @@ checkpoint_resend = true
 # bits whatever its piece — engine/tests/pack_check.py, glim u5 12-19)
 prefill_shortest = 4
 decode_chunk = 4096
-decode_rounds = 1
+# two decode rounds after each piece (01-02): the reply parser holds a trailing " to" one round (it may open a
+# ` to=NAME` header), so with one round a held round pushed the visible text a whole piece later — c4 max stall two
+# pieces. SparkModelBench P6 c4 (3 rounds each, medians): TP1 47.53 → 48.15 s wall, max stall 3.58 → 1.88 s; TP2
+# 31.18 → 31.13 s, 2.59 → 1.34 s (higher c4 score both; the other prompts' first token +0.4…+1.4 s)
+decode_rounds = 2
 pool_full = "preempt"
 
 [prefix]

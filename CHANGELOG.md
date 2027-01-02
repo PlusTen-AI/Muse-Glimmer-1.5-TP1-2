@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.21 — 2027-01-02
+- smoother streams under load: two decode rounds after each prompt piece while other replies decode (decode_rounds 2) — a round whose text the reply parser held no longer waits a whole piece; SparkModelBench P6 c4 longest stall TP1 3.58 → 1.88 s, TP2 2.59 → 1.34 s, the wall the same (TP2) / +0.6 s (TP1), the same output
+- image `mg15-plus:e94aa3fa` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.20 — 2027-01-02
 - fix: TP2: a lone long prompt no longer stops the engine with `the A8 operand in X not taken (1 rows)` — a prompt step whose lanes left a last lane of 1–3 rows (e.g. the 6,401-row fill of a 15,617-token prompt) now runs those rows in the lane before it, the same bits
 - image `mg15-plus:e94aa3fa` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
