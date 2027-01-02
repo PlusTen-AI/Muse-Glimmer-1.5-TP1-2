@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.23 — 2027-01-02
+- common: README: prefill tables from the SparkModelBench P6 prefill lane
+- image `mg15-plus:e94aa3fa` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.2.22 — 2027-01-02
 - speed: prefill: a served prompt's shorter steps (the last 1,024 rows, TP2 lanes under 2,048 rows) read the A8 prompt GEMMs' cached weights, and TP2 runs 1,024–2,047-row steps in lanes (P1442, P4731): TP2 8K 3,252 → 4,280 tok/s, 32K 3,843 → 4,132, TP1 8K 2,307 → 2,398 — the same bits
 - image `mg15-plus:e94aa3fa` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
